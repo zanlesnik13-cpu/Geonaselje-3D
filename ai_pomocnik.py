@@ -32,6 +32,7 @@ from mcda_primernost import (
     MCDA_PRESETS,
     run_mcda_analysis,
 )
+from opn_primerjava import run_opn_comparison
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
@@ -642,7 +643,7 @@ def _route_geonaselje_local(
 
     if any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij")):
         action = "model_3d"
-    elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "primerj")):
+    elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "primerj", "skladnost", "neizkoriscen", "konflikt")):
         action = "compare_opn"
     elif any(k in norm for k in mcda_triggers) or bool(weights_override) or ("exclude_forest" in constraints_override):
         action = "run_mcda"
@@ -683,6 +684,10 @@ def _route_geonaselje_local(
     else:
         action = "chat_qa"
 
+    include_mixed_cu = not any(k in norm for k in ("brez cu", "izkljuci cu", "brez centraln", "exclude cu"))
+    m_thr = re.search(r"(?:prag|threshold)[^0-9]{0,12}(\d{2})", norm)
+    suitability_threshold = float(m_thr.group(1)) if m_thr and 40 <= int(m_thr.group(1)) <= 90 else 65.0
+
     place_name = detected_place["name"] if detected_place else (active_label or "Šempeter–Vrtojba")
     return {
         "action": action,
@@ -693,6 +698,8 @@ def _route_geonaselje_local(
         "preset_name": preset_name,
         "weights_override": weights_override,
         "constraints_override": constraints_override,
+        "suitability_threshold": suitability_threshold,
+        "include_mixed_cu": include_mixed_cu,
         "language": lang,
         "router_engine": "local",
         "used_model": "Lokalni usmerjevalnik",
@@ -811,6 +818,8 @@ def route_geonaselje_message(
             "preset_name": preset_name,
             "weights_override": w_over,
             "constraints_override": c_over,
+            "suitability_threshold": local_route["suitability_threshold"],
+            "include_mixed_cu": local_route["include_mixed_cu"],
             "language": lang,
             "router_engine": "gemini",
             "used_model": res["used_model"],
@@ -822,19 +831,21 @@ def route_geonaselje_message(
 
 
 # ---------------------------------------------------------------------------
-# GeoNaselje 3D Plan Executor (Spatial Factors + Full MCDA Orchestration)
+# GeoNaselje 3D Plan Executor (Spatial Factors + MCDA + OPN Orchestration)
 # ---------------------------------------------------------------------------
 def execute_geonaselje_plan(
     route: dict[str, Any],
     *,
     active_bundle: dict[str, Any] | None = None,
     active_mcda: dict[str, Any] | None = None,
+    active_opn: dict[str, Any] | None = None,
+    opn_gdf: Any = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
     default_resolution_m: float | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute a routed GeoNaselje 3D action (loading D96/TM spatial factors and/or running MCDA)."""
+    """Execute a routed GeoNaselje 3D action (Spatial factors, MCDA, and/or OPN concordance)."""
     action = str(route.get("action") or "chat_qa")
     place = route.get("place")
 
@@ -842,8 +853,10 @@ def execute_geonaselje_plan(
         return {
             "bundle": active_bundle,
             "mcda_result": active_mcda,
+            "opn_result": active_opn,
             "loaded_new": False,
             "ran_mcda": False,
+            "ran_opn": False,
             "action": action,
             "focus_layer": route.get("focus_layer", "solar_index"),
             "module_note": "",
@@ -886,42 +899,55 @@ def execute_geonaselje_plan(
         loaded_new = True
 
     mcda_result = active_mcda if not loaded_new else None
+    opn_result = active_opn if not loaded_new else None
     ran_mcda = False
+    ran_opn = False
     module_note = ""
 
-    if action == "run_mcda" and bundle is not None:
+    if action in {"run_mcda", "compare_opn"} and bundle is not None:
+        if action == "run_mcda" or mcda_result is None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.88, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
+                except Exception:
+                    pass
+            preset_key = route.get("preset_name") or "balanced"
+            preset = MCDA_PRESETS.get(preset_key, MCDA_PRESETS["balanced"])
+            weights = dict(preset["weights"])
+            for k, v in (route.get("weights_override") or {}).items():
+                if k in CRITERIA_KEYS:
+                    weights[k] = float(v)
+
+            constraints = dict(preset["constraints"])
+            for k, v in (route.get("constraints_override") or {}).items():
+                if k in DEFAULT_CONSTRAINTS:
+                    constraints[k] = v
+
+            mcda_result = run_mcda_analysis(
+                bundle,
+                weights=weights,
+                constraints=constraints,
+                min_area_ha=1.0,
+                min_score=70.0,
+                top_n=5,
+                preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
+            )
+            ran_mcda = True
+
+    if action == "compare_opn" and bundle is not None and mcda_result is not None:
         if progress_cb is not None:
             try:
-                progress_cb(0.92, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
+                progress_cb(0.95, "Izvajam primerjavo skladnosti in odstopanj z občinskim prostorskim načrtom (OPN)...")
             except Exception:
                 pass
-        preset_key = route.get("preset_name") or "balanced"
-        preset = MCDA_PRESETS.get(preset_key, MCDA_PRESETS["balanced"])
-        weights = dict(preset["weights"])
-        for k, v in (route.get("weights_override") or {}).items():
-            if k in CRITERIA_KEYS:
-                weights[k] = float(v)
-
-        constraints = dict(preset["constraints"])
-        for k, v in (route.get("constraints_override") or {}).items():
-            if k in DEFAULT_CONSTRAINTS:
-                constraints[k] = v
-
-        mcda_result = run_mcda_analysis(
+        opn_result = run_opn_comparison(
             bundle,
-            weights=weights,
-            constraints=constraints,
-            min_area_ha=1.0,
-            min_score=70.0,
-            top_n=5,
-            preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
+            mcda_result,
+            opn_gdf=opn_gdf,
+            suitability_threshold=float(route.get("suitability_threshold", 65.0)),
+            include_mixed_cu=bool(route.get("include_mixed_cu", True)),
         )
-        ran_mcda = True
-    elif action == "compare_opn":
-        module_note = (
-            "Prostorski dejavniki so naloženi. Primerjava z občinskim OPN in namensko rabo prostora "
-            "bo na voljo v modulu Primerjava z OPN (3. del)."
-        )
+        ran_opn = True
     elif action == "model_3d":
         module_note = (
             "Teren (DMR) in obstoječe stavbe iz OSM so pripravljeni. Interaktivna 3D zasnova novega "
@@ -931,8 +957,10 @@ def execute_geonaselje_plan(
     return {
         "bundle": bundle,
         "mcda_result": mcda_result,
+        "opn_result": opn_result,
         "loaded_new": loaded_new,
         "ran_mcda": ran_mcda,
+        "ran_opn": ran_opn,
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -946,14 +974,13 @@ _GEONASELJE_NARRATIVE_PROMPT = """Si vrhunski slovenski geodet in urbanist v apl
 
 Pravila pisanja odgovora:
 1. Piši jasno, strokovno, jedrnato in strukturirano v **slovenščini** (razen če uporabnik piše v angleščini).
-2. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `flood_hazard_score`, `suitability_score`, `exclude_forest`, `master_grid`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze.
-3. Ko so podani rezultati večkriterijske analize (MCDA), jasno predstavi:
-   - uporabljene uteži kriterijev (v %),
-   - trde omejitve (masko izključitve) in koliko hektarjev izključi posamezna omejitev,
-   - natančne površine razredov primernosti (ha in % območja v D96/TM),
-   - primerjavo najboljših kandidatnih območij (#1 do #5: površina, ocena, naklon, osončenost, oddaljenost do cest in storitev),
-   - metodološko opombo o izvoru podatkov (uradni sloji vs. avtomatski satelitski/DEM/OSM modeli).
-4. Struktura odgovora naj bo pregledna, z jasnimi naslovi in kratkim urbanističnim priporočilom za naslednji korak.
+2. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `suitability_score`, `opn_validated_pct`, `jaccard_iou_pct`, `exclude_forest`, `master_grid`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze.
+3. Ko so podani rezultati večkriterijske analize (MCDA), predstavi uporabljene uteži (%), trde omejitve (ha), površine razredov primernosti (ha in %) ter primerjavo najboljših kandidatnih območij.
+4. Ko so podani rezultati primerjave z OPN, jasno predstavi:
+   - ali gre za uradni občinski OPN ali za informativni proxy OPN,
+   - natančne metrične kazalnike (skladnost OPN v %, pokritost modela z OPN v %, površine skladnih območij, neizkoriščenega potenciala in konfliktov v ha ter indeks prekrivanja IoU),
+   - glavne vzroke konfliktov in najboljša območja neizkoriščenega potenciala,
+   - strokovno urbanistično interpretacijo vzrokov za odstopanja med fizikalno-infrastrukturnim modelom in OPN (varstvo najboljših kmetijskih zemljišč K1, lastniška struktura, varstvena območja Natura 2000 in kulturna dediščina, strateške prioritete občine in demografski načrti).
 """
 
 
@@ -1009,9 +1036,39 @@ def _build_mcda_context_text(mcda_result: dict[str, Any] | None) -> str:
     )
 
 
+def _build_opn_context_text(opn_result: dict[str, Any] | None) -> str:
+    if not isinstance(opn_result, dict) or not opn_result.get("metrics"):
+        return ""
+    m = opn_result["metrics"]
+    causes = [
+        f"  - {c['vzrok']}: {c['area_ha']:.1f} ha ({c['pct_conflict']:.1f} % konfliktov)"
+        for c in (opn_result.get("conflict_causes") or [])
+        if c["area_ha"] > 0
+    ]
+    pots = [
+        f"  - {z['label']}: {z['area_ha']:.2f} ha, povprečna ocena {z['mean_score']:.1f}/100"
+        for z in (opn_result.get("top_potential_zones") or [])[:5]
+    ]
+    return (
+        "\nREZULTATI PRIMERJAVE Z OBČINSKIM PROSTORSKIM NAČRTOM (OPN, D96/TM):\n"
+        f"Vir sloja OPN: {opn_result['opn_source_label']} (način: {opn_result['opn_source_mode']})\n"
+        f"Prag primernosti modela: {opn_result['suitability_threshold']:.0f}/100\n"
+        f"Stanovanjska zemljišča OPN: {m['opn_residential_ha']:.1f} ha; primerno po modelu: {m['model_suitable_ha']:.1f} ha\n"
+        f"Skladno (OPN + Model): {m['concordant_ha']:.1f} ha\n"
+        f"Neizkoriščen potencial (ni v OPN + model primerno): {m['potential_ha']:.1f} ha\n"
+        f"Konflikt / odstopanje (v OPN + model neprimerno/izključeno): {m['conflict_ha']:.1f} ha\n"
+        f"Delež stanovanjskih površin OPN, potrjenih z modelom: {m['opn_validated_pct']:.1f} %\n"
+        f"Delež najprimernejših površin modela, že zajetih v OPN: {m['model_covered_by_opn_pct']:.1f} %\n"
+        f"Indeks prostorskega prekrivanja (IoU): {m['jaccard_iou_pct']:.1f} %\n"
+        + ("Glavni vzroki konfliktov:\n" + "\n".join(causes) + "\n" if causes else "")
+        + ("Največja območja neizkoriščenega potenciala:\n" + "\n".join(pots) + "\n" if pots else "")
+    )
+
+
 def _build_bundle_context_text(
     bundle: dict[str, Any] | None,
     mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
 ) -> str:
     if not isinstance(bundle, dict) or not bundle.get("master_grid"):
         return "Trenutno ni naloženega nobenega prostorskega območja."
@@ -1041,7 +1098,7 @@ def _build_bundle_context_text(
         f"Plazljivost ({bundle.get('landslide_provenance')}): "
         f"{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')} površine s povišanim tveganjem\n"
     )
-    return base + _build_mcda_context_text(mcda_result)
+    return base + _build_mcda_context_text(mcda_result) + _build_opn_context_text(opn_result)
 
 
 def _generate_local_geonaselje_reply(
@@ -1049,6 +1106,7 @@ def _generate_local_geonaselje_reply(
     bundle: dict[str, Any] | None,
     *,
     mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
     module_note: str = "",
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
@@ -1057,12 +1115,62 @@ def _generate_local_geonaselje_reply(
             "### Dobrodošli v GeoNaselje 3D\n"
             "Izberite občino v levem meniju (npr. **Šempeter–Vrtojba** ali **Ravne na Koroškem**) "
             "ali vnesite poljubno vprašanje o lokaciji v Sloveniji, pa bom samodejno pripravil "
-            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki in MCDA analizo."
+            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki, MCDA analizo in primerjavo z OPN."
         )
 
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
     place = mg.get("municipality_label", "Izbrano območje")
+
+    if isinstance(opn_result, dict) and opn_result.get("metrics") and route.get("action") == "compare_opn":
+        m = opn_result["metrics"]
+        is_off = opn_result["opn_source_mode"] == "official"
+        src_note = (
+            f"Primerjava temelji na **uradnem sloju OPN ({opn_result['opn_source_label']})**."
+            if is_off
+            else (
+                "Primerjava trenutno temelji na **informativnem proxy sloju OPN** (obstoječa pozidava + 50 m pas). "
+                "Za končno strokovno presojo naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP)."
+            )
+        )
+        causes = [c for c in (opn_result.get("conflict_causes") or []) if c["area_ha"] > 0]
+        causes_str = ", ".join(f"{c['vzrok']} ({c['area_ha']:.1f} ha)" for c in causes[:3]) or "ni izrazitih konfliktov"
+        pots = opn_result.get("top_potential_zones") or []
+
+        lines = [
+            f"### Primerjava skladnosti in odstopanj z OPN: {place}",
+            f"{src_note} Vse površine so izračunane v metričnem sistemu **D96/TM (EPSG:3794)** pri pragu primernosti **{opn_result['suitability_threshold']:.0f}/100**.",
+            "",
+            "#### Ključni kazalniki skladnosti",
+            (
+                f"- **Skladno (OPN + Model):** **{m['concordant_ha']:.1f} ha** — model potrjuje "
+                f"**{m['opn_validated_pct']:.1f} %** vseh stanovanjskih površin OPN kot primernih, "
+                f"medtem ko je **{m['model_covered_by_opn_pct']:.1f} %** najprimernejših površin modela že zajetih v OPN "
+                f"(indeks prostorskega prekrivanja IoU: **{m['jaccard_iou_pct']:.1f} %**)."
+            ),
+            f"- **Neizkoriščen potencial:** **{m['potential_ha']:.1f} ha** zemljišč je po naravnih in infrastrukturnih merilih primernih, vendar trenutno niso opredeljena kot stanovanjska v OPN.",
+            f"- **Konflikti / odstopanja:** **{m['conflict_ha']:.1f} ha** stanovanjskih površin OPN model ocenjuje kot neprimernih ali omejenih — glavni vzroki: {causes_str}.",
+        ]
+
+        if pots:
+            lines.append("")
+            lines.append("#### Največja območja neizkoriščenega potenciala")
+            for p in pots[:3]:
+                lines.append(f"- **{p['label']}:** **{p['area_ha']:.2f} ha**, povprečna ocena **{p['mean_score']:.1f} / 100**.")
+
+        lines.extend(
+            [
+                "",
+                "#### Urbanistična interpretacija odstopanj",
+                (
+                    "Odstopanja med večkriterijskim modelom in veljavnim OPN so pričakovana in pomembna za strokovno presojo. "
+                    "Občinski prostorski načrt poleg fizikalnih in infrastrukturnih dejavnikov upošteva tudi **varstvo najboljših kmetijskih zemljišč (K1)**, "
+                    "**lastniško strukturo**, **varstvena območja (Natura 2000, kulturna dediščina)**, demografske projekcije ter dolgoročne strateške prioritete občine. "
+                    "Območja neizkoriščenega potenciala zato predstavljajo zgolj strokovno izhodišče za nadaljnje preverjanje pri prihodnjih spremembah OPN."
+                ),
+            ]
+        )
+        return "\n".join(lines)
 
     if isinstance(mcda_result, dict) and mcda_result.get("summary"):
         s = mcda_result["summary"]
@@ -1154,8 +1262,8 @@ def _generate_local_geonaselje_reply(
         lines.extend(
             [
                 "",
-                "Nadaljujte z vprašanjem za **večkriterijsko analizo primernosti (MCDA)** (npr. *»Poišči najboljše lokacije za novo naselje«*) "
-                "ali odprite zavihek **⚖️ 3. Večkriterijska analiza (MCDA)** za interaktivno prilagajanje uteži.",
+                "Nadaljujte z vprašanjem za **večkriterijsko analizo primernosti (MCDA)** ali **primerjavo z OPN** "
+                "(npr. *»Primerjaj primernost prostora z OPN«*).",
             ]
         )
 
@@ -1168,6 +1276,7 @@ def generate_geonaselje_reply(
     *,
     bundle: dict[str, Any] | None = None,
     mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
     module_note: str = "",
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
@@ -1182,6 +1291,7 @@ def generate_geonaselje_reply(
                 route,
                 bundle,
                 mcda_result=mcda_result,
+                opn_result=opn_result,
                 module_note=module_note,
             ),
             "used_model": "Lokalni analizator (brez API ključa)",
@@ -1191,7 +1301,7 @@ def generate_geonaselje_reply(
             "focus_layer": route.get("focus_layer", "solar_index"),
         }
 
-    ctx_text = _build_bundle_context_text(bundle, mcda_result=mcda_result)
+    ctx_text = _build_bundle_context_text(bundle, mcda_result=mcda_result, opn_result=opn_result)
     note_block = f"\nDodatna opomba sistema: {module_note}" if module_note else ""
     recent_hist = ""
     if history:
@@ -1238,6 +1348,7 @@ def generate_geonaselje_reply(
                 route,
                 bundle,
                 mcda_result=mcda_result,
+                opn_result=opn_result,
                 module_note=module_note,
             ),
             "used_model": "Lokalni analizator (API nedosegljiv)",

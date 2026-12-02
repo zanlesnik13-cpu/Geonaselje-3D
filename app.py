@@ -49,12 +49,19 @@ from mcda_primernost import (
     normalize_weights,
     run_mcda_analysis,
 )
+from opn_primerjava import (
+    CONCORDANCE_CLASSES,
+    CONCORDANCE_RGBA_MAP,
+    render_geonaselje_print_map,
+    run_opn_comparison,
+)
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
     SPATIAL_LAYER_SPECS,
     WORLDCOVER_CLASSES,
     WORLDCOVER_RGBA_MAP,
+    _load_vector_from_source,
     detect_local_official_files,
     detect_municipality_by_coords,
     geocode_slovenia_place,
@@ -289,6 +296,14 @@ def _init_session_state() -> None:
         "mcda_preset_key": "balanced",
         "mcda_min_area_ha": 1.0,
         "selected_candidate_site": None,
+        # Part 3: OPN Comparison state
+        "opn_result": None,
+        "opn_run_id": None,
+        "opn_uploaded_gdf": None,
+        "opn_uploaded_name": "",
+        "opn_threshold": 65.0,
+        "opn_include_cu": True,
+        "opn_opacity": 0.60,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -1010,6 +1025,380 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Part 3: OPN Concordance Visuals & Interactive Workspace 4 Studio
+# ---------------------------------------------------------------------------
+def _render_opn_kpi_strip(opn_res: dict[str, Any]) -> None:
+    m = opn_res["metrics"]
+    html = f"""
+    <div class="gn-kpi-grid">
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Skladnost OPN</div>
+        <div class="gn-kpi-value" style="color:#0F766E;">{m['opn_validated_pct']:.1f} %</div>
+        <div class="gn-kpi-sub">Model potrjuje OPN ({m['opn_residential_ha']:.1f} ha)</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Skladno (OPN + Model)</div>
+        <div class="gn-kpi-value">{m['concordant_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">Pokritost modela: {m['model_covered_by_opn_pct']:.1f} %</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Neizkoriščen potencial</div>
+        <div class="gn-kpi-value" style="color:#2563EB;">{m['potential_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">Ni v OPN + Model primerno</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Konflikt / Odstopanje</div>
+        <div class="gn-kpi-value" style="color:#E11D48;">{m['conflict_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">OPN + Model neprimerno</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Indeks prekrivanja (IoU)</div>
+        <div class="gn-kpi-value">{m['jaccard_iou_pct']:.1f} %</div>
+        <div class="gn-kpi-sub">Prag primernosti ≥ {opn_res['suitability_threshold']:.0f}</div>
+      </div>
+    </div>
+    """
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def _render_opn_legend() -> None:
+    items = []
+    for cid in (1, 2, 3, 4):
+        spec = CONCORDANCE_CLASSES[cid]
+        items.append(
+            f"<span style='display:inline-flex;align-items:center;gap:5px;margin-right:12px;font-size:12px;color:#334155;'>"
+            f"<span style='width:12px;height:12px;border-radius:3px;background:{spec['hex']};display:inline-block;border:1px solid #cbd5e1;'></span>"
+            f"{spec['short_sl']}</span>"
+        )
+    st.markdown(
+        f"<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:7px 12px;margin-top:4px;'>{''.join(items)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment
+def _render_opn_map_fragment(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
+    opn_res: dict[str, Any],
+    run_id: str,
+    *,
+    widget_prefix: str = "opn",
+    default_opacity: float = 0.60,
+) -> None:
+    """Interactive Leaflet 4-class OPN Concordance Map (height=470, Fullscreen + overlay toggles)."""
+    mg = bundle["master_grid"]
+
+    c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
+    with c1:
+        opacity = st.slider(
+            "Prosojnost karte skladnosti",
+            min_value=0.20,
+            max_value=0.85,
+            value=float(default_opacity),
+            step=0.05,
+            key=f"{widget_prefix}_op_{run_id}",
+        )
+    with c2:
+        basemap = st.selectbox(
+            "Podlaga",
+            options=["satellite", "osm", "topo"],
+            format_func=lambda x: {"satellite": "Satelit (Esri)", "osm": "OpenStreetMap", "topo": "Topografska"}[x],
+            key=f"{widget_prefix}_bm_{run_id}",
+        )
+    with c3:
+        show_pins = st.checkbox("Prikaži točke potenciala in kandidatov", value=True, key=f"{widget_prefix}_pins_{run_id}")
+
+    cache: dict[str, Any] = st.session_state["overlay_cache"]
+    ckey = f"opn:{run_id}:conc"
+    if ckey in cache:
+        uri, bounds = cache[ckey]
+    else:
+        uri, bounds = raster_to_map_overlay_png(
+            opn_res["concordance_class"],
+            src_epsg="EPSG:3794",
+            is_rgb=False,
+            discrete_rgba_map=CONCORDANCE_RGBA_MAP,
+            max_width=1400,
+        )
+        cache[ckey] = (uri, bounds)
+
+    overlays = [
+        {
+            "name": "🏛️ Skladnost z OPN (4 razredi)",
+            "image": uri,
+            "bounds": bounds,
+            "opacity": float(opacity),
+            "show": True,
+            "zindex": 12,
+        }
+    ]
+
+    fmap = build_satellite_slippy_map(
+        center_lat=mg["center_lat"],
+        center_lon=mg["center_lon"],
+        basemap_mode=basemap,
+        overlay_layers=overlays,
+        aoi_bbox_4326=mg["bbox_4326"],
+        aoi_bbox_3794=mg["bbox_3794"],
+        aoi_metric_crs="EPSG:3794",
+        aoi_outline_label=f"Območje OPN primerjave ({mg['municipality_label']}, D96/TM)",
+        height=470,
+        lang="sl",
+    )
+
+    # Optional official OPN residential outlines
+    res_gj = opn_res.get("residential_geojson") or {}
+    if res_gj.get("features"):
+        fg_opn = folium.FeatureGroup(name="📐 Meje stanovanjskih površin OPN", show=True)
+        folium.GeoJson(
+            res_gj,
+            style_function=lambda _f: {
+                "color": "#0F172A",
+                "weight": 1.4,
+                "fillOpacity": 0.0,
+            },
+        ).add_to(fg_opn)
+        fg_opn.add_to(fmap)
+
+    if show_pins:
+        pots = opn_res.get("top_potential_zones") or []
+        if pots:
+            fg_pot = folium.FeatureGroup(name="🔵 Top neizkoriščeni potenciali", show=True)
+            for p in pots:
+                clat, clon = p["centroid_wgs84"]
+                pin_html = (
+                    f"<div style='background:#2563EB;color:#FFFFFF;border:2px solid #FFFFFF;"
+                    f"border-radius:999px;width:26px;height:26px;line-height:22px;text-align:center;"
+                    f"font-weight:700;font-size:11px;box-shadow:0 2px 5px rgba(15,23,42,0.35);'>P{p['rank']}</div>"
+                )
+                folium.Marker(
+                    location=[clat, clon],
+                    icon=folium.DivIcon(html=pin_html, icon_size=(26, 26), icon_anchor=(13, 13)),
+                    tooltip=f"<b>{p['label']}</b><br>Površina: {p['area_ha']:.2f} ha<br>MCDA ocena: {p['mean_score']:.1f}/100",
+                ).add_to(fg_pot)
+            fg_pot.add_to(fmap)
+
+        cands = (mcda_res or {}).get("candidate_sites") or []
+        if cands:
+            fg_mcda = folium.FeatureGroup(name="🎯 Top-5 MCDA kandidatov", show=False)
+            for c in cands:
+                clat, clon = c["centroid_wgs84"]
+                pin_html = (
+                    f"<div style='background:#0F766E;color:#FFFFFF;border:2px solid #FFFFFF;"
+                    f"border-radius:999px;width:26px;height:26px;line-height:22px;text-align:center;"
+                    f"font-weight:700;font-size:11px;'>#{c['rank']}</div>"
+                )
+                folium.Marker(
+                    location=[clat, clon],
+                    icon=folium.DivIcon(html=pin_html, icon_size=(26, 26), icon_anchor=(13, 13)),
+                    tooltip=f"<b>{c['label']}</b><br>Površina: {c['area_ha']:.2f} ha<br>Ocena: {c['mean_score']:.1f}/100",
+                ).add_to(fg_mcda)
+            fg_mcda.add_to(fmap)
+
+    st_folium(
+        fmap,
+        height=470,
+        width=None,
+        use_container_width=True,
+        returned_objects=[],
+        key=f"{widget_prefix}_folium_{run_id}_{basemap}_{show_pins}",
+    )
+    _render_opn_legend()
+
+
+@st.fragment
+def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any]) -> None:
+    """Interactive Workspace 4 Studio: OPN Concordance Matrix, Conflict Causes, and 300 DPI Report Exports."""
+    # Inline OPN uploader synced with session state
+    up_col, ctrl1, ctrl2 = st.columns([1.8, 1.2, 1.0])
+    with up_col:
+        inline_opn = st.file_uploader(
+            "📂 Naloži uradni OPN (.geojson / .gpkg / .zip)",
+            type=["geojson", "gpkg", "zip"],
+            key="ws4_inline_opn_upload",
+        )
+        if inline_opn is not None and inline_opn.name != st.session_state["opn_uploaded_name"]:
+            parsed_gdf = _load_vector_from_source(inline_opn.getvalue(), inline_opn.name)
+            if parsed_gdf is not None:
+                st.session_state["opn_uploaded_gdf"] = parsed_gdf
+                st.session_state["opn_uploaded_name"] = inline_opn.name
+            else:
+                st.error("Datoteke OPN ni bilo mogoče prebrati. Preverite format (.geojson, .gpkg ali .zip Shapefile).")
+    with ctrl1:
+        thresh = st.slider(
+            "Prag primernosti modela (0–100)",
+            min_value=45.0,
+            max_value=85.0,
+            step=5.0,
+            key="opn_threshold",
+        )
+    with ctrl2:
+        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
+        include_cu = st.checkbox("Vključi centralne dejavnosti (CU)", key="opn_include_cu")
+
+    eff_opn_gdf = st.session_state.get("opn_uploaded_gdf")
+    if eff_opn_gdf is None:
+        eff_opn_gdf = (bundle.get("vectors") or {}).get("opn_gdf")
+
+    opn_res = run_opn_comparison(
+        bundle,
+        mcda_res,
+        opn_gdf=eff_opn_gdf,
+        suitability_threshold=float(thresh),
+        include_mixed_cu=bool(include_cu),
+    )
+    run_sig = f"{st.session_state['bundle_id']}_{st.session_state.get('mcda_run_id', 'm')}_{int(thresh)}_{int(include_cu)}_{opn_res['opn_source_mode']}_{st.session_state['opn_uploaded_name']}"
+    st.session_state["opn_result"] = opn_res
+    st.session_state["opn_run_id"] = run_sig
+
+    # Clear Provenance Banner
+    if opn_res["opn_source_mode"] == "official":
+        st.success(f"✅ **Uradni sloj OPN (NRP) aktiven** — stolpec oznak: `{opn_res['nrp_column']}`.")
+    else:
+        st.info(
+            "ℹ️ Trenutno je aktiven **informativni proxy OPN** (iz obstoječe pozidave + 50 m pas). "
+            "Za končno analizo seminarske naloge naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP)."
+        )
+
+    _render_opn_kpi_strip(opn_res)
+    _render_opn_map_fragment(bundle, mcda_res, opn_res, run_sig, widget_prefix="ws4_opn", default_opacity=0.60)
+
+    # Analytical Charts & Tables (2 columns)
+    col_l, col_r = st.columns(2, gap="large")
+    with col_l:
+        cls_rows = opn_res["class_rows"]
+        fig_conc = go.Figure(
+            go.Bar(
+                y=[r["short_sl"] for r in cls_rows],
+                x=[r["area_ha"] for r in cls_rows],
+                orientation="h",
+                marker_color=[r["hex"] for r in cls_rows],
+                text=[f"{r['area_ha']:.1f} ha ({r['pct_aoi']:.1f} %)" for r in cls_rows],
+                textposition="auto",
+            )
+        )
+        fig_conc.update_layout(
+            title=dict(text="Matrika skladnosti z OPN [ha]", font=dict(size=13, color="#0F172A")),
+            height=240,
+            margin=dict(l=10, r=15, t=34, b=10),
+            paper_bgcolor="#FFFFFF",
+            plot_bgcolor="#FFFFFF",
+            xaxis=dict(title="Površina [ha]", gridcolor="#E2E8F0"),
+            yaxis=dict(automargin=True),
+        )
+        st.plotly_chart(fig_conc, use_container_width=True)
+
+        causes = [c for c in opn_res["conflict_causes"] if c["area_ha"] > 0]
+        if causes:
+            fig_c = go.Figure(
+                go.Bar(
+                    y=[c["vzrok"] for c in causes],
+                    x=[c["area_ha"] for c in causes],
+                    orientation="h",
+                    marker_color="#E11D48",
+                    text=[f"{c['area_ha']:.1f} ha ({c['pct_conflict']:.1f} %)" for c in causes],
+                    textposition="auto",
+                )
+            )
+            fig_c.update_layout(
+                title=dict(text="Vzroki konfliktov (OPN stanovanjsko vs. model)", font=dict(size=13, color="#0F172A")),
+                height=230,
+                margin=dict(l=10, r=15, t=34, b=10),
+                paper_bgcolor="#FFFFFF",
+                plot_bgcolor="#FFFFFF",
+                xaxis=dict(title="Površina [ha]", gridcolor="#E2E8F0"),
+                yaxis=dict(automargin=True),
+            )
+            st.plotly_chart(fig_c, use_container_width=True)
+
+    with col_r:
+        st.markdown("##### Tabela skladnosti (D96/TM)")
+        conc_df = pd.DataFrame(
+            [
+                {
+                    "Razred skladnosti": r["short_sl"],
+                    "Površina [ha]": r["area_ha"],
+                    "Površina [km²]": r["area_km2"],
+                    "Delež [%]": r["pct_aoi"],
+                }
+                for r in opn_res["class_rows"]
+            ]
+        )
+        st.dataframe(conc_df, use_container_width=True, hide_index=True)
+
+        if opn_res["nrp_breakdown"]:
+            st.markdown("##### Razčlenitev po namenski rabi OPN (NRP)")
+            st.dataframe(pd.DataFrame(opn_res["nrp_breakdown"]), use_container_width=True, hide_index=True)
+
+        pots = opn_res["top_potential_zones"]
+        if pots:
+            st.markdown("##### 🔵 Top neizkoriščeni potenciali")
+            pot_df = pd.DataFrame(
+                [
+                    {
+                        "#": f"P{p['rank']}",
+                        "Površina [ha]": p["area_ha"],
+                        "MCDA ocena": p["mean_score"],
+                        "D96/TM (E, N)": f"{p['centroid_d96'][0]:.0f}, {p['centroid_d96'][1]:.0f}",
+                    }
+                    for p in pots
+                ]
+            )
+            st.dataframe(pot_df, use_container_width=True, hide_index=True)
+
+    # Publication Export Bar (300 DPI PNG / PDF + GeoTIFF + CSV)
+    st.markdown("#### 🖨️ Izvoz kart (300 DPI, D96/TM) in podatkov za poročilo")
+    slug = bundle["master_grid"]["municipality_key"] or "slovenija"
+    e1, e2, e3, e4, e5 = st.columns(5)
+    with e1:
+        png_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", fmt="png")
+        st.download_button(
+            "🖨️ Karta OPN (.png)",
+            data=png_opn,
+            file_name=f"geonaselje_opn_{slug}_300dpi.png",
+            mime="image/png",
+            use_container_width=True,
+        )
+    with e2:
+        pdf_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", fmt="pdf")
+        st.download_button(
+            "📄 Karta OPN (.pdf)",
+            data=pdf_opn,
+            file_name=f"geonaselje_opn_{slug}_300dpi.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
+    with e3:
+        png_mcda = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="mcda", fmt="png")
+        st.download_button(
+            "🖨️ Karta MCDA (.png)",
+            data=png_mcda,
+            file_name=f"geonaselje_mcda_{slug}_300dpi.png",
+            mime="image/png",
+            use_container_width=True,
+        )
+    with e4:
+        tif_opn = export_to_geotiff_bytes(opn_res["concordance_class"].astype(np.float32))
+        st.download_button(
+            "💾 Rastrska (.tif)",
+            data=tif_opn,
+            file_name=f"geonaselje_opn_skladnost_{slug}_d96tm.tif",
+            mime="image/tiff",
+            use_container_width=True,
+        )
+    with e5:
+        csv_opn = conc_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "💾 Matrika (.csv)",
+            data=csv_opn,
+            file_name=f"geonaselje_opn_matrika_{slug}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Sidebar — Decluttered AOI Selector, Official Uploaders & Gemini Config
 # ---------------------------------------------------------------------------
 def _collect_uploaded_files(
@@ -1056,6 +1445,8 @@ def _trigger_load_spatial_bundle(
         st.session_state["overlay_cache"] = {}
         st.session_state["mcda_result"] = None
         st.session_state["mcda_run_id"] = None
+        st.session_state["opn_result"] = None
+        st.session_state["opn_run_id"] = None
         st.session_state["selected_candidate_site"] = None
         st.session_state["aoi_lat"] = bundle["master_grid"]["center_lat"]
         st.session_state["aoi_lon"] = bundle["master_grid"]["center_lon"]
@@ -1292,7 +1683,53 @@ if active_ws == WORKSPACES[0]:
                 note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
                 st.caption(f"{badge}{note}")
 
-                if msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
+                if msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
+                    cur_b = st.session_state["spatial_bundle"]
+                    cur_mcda = st.session_state["mcda_result"]
+                    cur_opn = st.session_state["opn_result"]
+                    cur_orid = st.session_state["opn_run_id"] or f"chat_opn_{m_idx}"
+                    _render_opn_kpi_strip(cur_opn)
+                    _render_opn_map_fragment(
+                        cur_b,
+                        cur_mcda,
+                        cur_opn,
+                        cur_orid,
+                        widget_prefix=f"chat_opn_{m_idx}",
+                        default_opacity=0.60,
+                    )
+                    conc_tbl = pd.DataFrame(
+                        [
+                            {
+                                "Razred skladnosti": r["short_sl"],
+                                "Površina [ha]": r["area_ha"],
+                                "Delež [%]": r["pct_aoi"],
+                            }
+                            for r in cur_opn["class_rows"]
+                        ]
+                    )
+                    st.dataframe(conc_tbl, use_container_width=True, hide_index=True)
+                    qb1, qb2 = st.columns(2)
+                    with qb1:
+                        if st.button("🏛️ Odpri podrobno v 4. Primerjava z OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
+                            st.session_state["active_workspace"] = WORKSPACES[3]
+                            st.rerun()
+                    with qb2:
+                        png_bytes = render_geonaselje_print_map(
+                            cur_b,
+                            mcda_result=cur_mcda,
+                            opn_result=cur_opn,
+                            map_type="opn",
+                            fmt="png",
+                        )
+                        st.download_button(
+                            "🖨️ Prenesi 300 DPI karto (.png)",
+                            data=png_bytes,
+                            file_name=f"geonaselje_opn_{cur_b['master_grid']['municipality_key'] or 'slovenija'}_300dpi.png",
+                            mime="image/png",
+                            key=f"dl_opn_png_{m_idx}",
+                            use_container_width=True,
+                        )
+                elif msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_mcda = st.session_state["mcda_result"]
                     cur_rid = st.session_state["mcda_run_id"] or f"chat_{m_idx}"
@@ -1325,7 +1762,7 @@ if active_ws == WORKSPACES[0]:
                         enable_click_aoi=False,
                     )
 
-    user_input = st.chat_input("Vprašajte npr.: »Izvedi večkriterijsko analizo primernosti za Šempeter–Vrtojba« ...")
+    user_input = st.chat_input("Vprašajte npr.: »Primerjaj primernost prostora z OPN v občini Šempeter–Vrtojba« ...")
     prompt_to_run = st.session_state.pop("pending_prompt", None) or user_input
 
     if prompt_to_run:
@@ -1350,6 +1787,8 @@ if active_ws == WORKSPACES[0]:
                     route,
                     active_bundle=st.session_state["spatial_bundle"],
                     active_mcda=st.session_state["mcda_result"],
+                    active_opn=st.session_state["opn_result"],
+                    opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
                     default_resolution_m=float(st.session_state["aoi_resolution_m"]),
@@ -1369,11 +1808,16 @@ if active_ws == WORKSPACES[0]:
                 if exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None:
                     _sync_mcda_state_from_result(exec_res["mcda_result"])
 
+                if exec_res.get("ran_opn") and exec_res.get("opn_result") is not None:
+                    st.session_state["opn_result"] = exec_res["opn_result"]
+                    st.session_state["opn_run_id"] = uuid.uuid4().hex[:10]
+
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
                     route,
                     bundle=exec_res["bundle"],
                     mcda_result=exec_res.get("mcda_result"),
+                    opn_result=exec_res.get("opn_result"),
                     module_note=exec_res.get("module_note", ""),
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
@@ -1391,10 +1835,11 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False}
 
             show_bundle = exec_res.get("bundle") is not None
             show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
+            show_opn = bool(exec_res.get("ran_opn") and exec_res.get("opn_result") is not None)
             st.session_state["chat_messages"].append(
                 {
                     "role": "assistant",
@@ -1405,6 +1850,7 @@ if active_ws == WORKSPACES[0]:
                     "focus_layer": reply.get("focus_layer", "solar_index"),
                     "show_bundle": show_bundle,
                     "show_mcda": show_mcda,
+                    "show_opn": show_opn,
                 }
             )
             st.rerun()
@@ -1548,26 +1994,41 @@ elif active_ws == WORKSPACES[2]:
         _render_mcda_workspace_studio(active_bundle)
 
 # ---------------------------------------------------------------------------
-# WORKSPACE 4: 🏛️ 4. Primerjava z OPN — Part 3 Preview
+# WORKSPACE 4: 🏛️ 4. Primerjava z OPN — Live Interactive Studio
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[3]:
-    st.markdown(
-        """
-        <div class="gn-card">
-          <span class="gn-badge gn-badge-teal">Pripravljeno za 3. del</span>
-          <h3 style="margin-top:0.55rem;">🏛️ Primerjava z občinskim prostorskim načrtom (OPN)</h3>
-          <p style="color:#475569;font-size:0.93rem;">
-            Preverjanje skladnosti predlaganih optimalnih lokacij z uradno namensko rabo prostora (OPN):
-          </p>
-          <ul style="color:#334155;font-size:0.9rem;line-height:1.6;">
-            <li>Prekrivanje MCDA primernosti s stavbnimi (SS, SK), kmetijskimi (K1, K2) in gozdnimi (G) površinami.</li>
-            <li>Izračun deleža skladnih površin in identifikacija konfliktov rabe prostora.</li>
-            <li>Podpora za neposredno nalaganje OPN slojev (<code>.geojson</code>, <code>.gpkg</code>, <code>.zip</code>) za Šempeter–Vrtojbo, Ravne na Koroškem ali katerokoli slovensko občino.</li>
-          </ul>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    if active_bundle is None or st.session_state["mcda_result"] is None:
+        st.markdown(
+            f"""
+            <div class="gn-card">
+              <h3>🏛️ Primerjava primernosti prostora z občinskim prostorskim načrtom (OPN)</h3>
+              <p style="color:#475569;font-size:0.93rem;margin-bottom:0.2rem;">
+                Za izračun 4-razredne matrike skladnosti, neizkoriščenih potencialov, konfliktov in izvoz
+                300 DPI kart v <strong>D96/TM (EPSG:3794)</strong> zaženite prostorsko analizo in MCDA za
+                <strong>{st.session_state['aoi_label']}</strong>.
+              </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("🚀 Zaženi prostorsko analizo + MCDA + primerjavo z OPN", type="primary"):
+            if active_bundle is None:
+                _trigger_load_spatial_bundle(
+                    lat=float(st.session_state["aoi_lat"]),
+                    lon=float(st.session_state["aoi_lon"]),
+                    radius_m=int(st.session_state["aoi_radius_m"]),
+                    resolution_m=int(st.session_state["aoi_resolution_m"]),
+                    municipality_key=st.session_state["aoi_municipality_key"],
+                    place_label=str(st.session_state["aoi_label"]),
+                    uploaded_files=uploaded_files,
+                )
+            cur_b = st.session_state["spatial_bundle"]
+            if cur_b is not None:
+                mcda_auto = run_mcda_analysis(cur_b)
+                _sync_mcda_state_from_result(mcda_auto)
+            st.rerun()
+    else:
+        _render_opn_workspace_studio(active_bundle, st.session_state["mcda_result"])
 
 # ---------------------------------------------------------------------------
 # WORKSPACE 5: 🏙️ 5. 3D Zasnova naselja — Part 4 Preview
