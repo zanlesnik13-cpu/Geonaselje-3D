@@ -32,6 +32,7 @@ from mcda_primernost import (
     MCDA_PRESETS,
     run_mcda_analysis,
 )
+from model_3d import SEASON_SPECS, evaluate_settlement_concepts, generate_settlement_concepts
 from opn_primerjava import run_opn_comparison
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
@@ -641,7 +642,7 @@ def _route_geonaselje_local(
         "best location",
     )
 
-    if any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij")):
+    if any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
         action = "model_3d"
     elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "primerj", "skladnost", "neizkoriscen", "konflikt")):
         action = "compare_opn"
@@ -688,6 +689,24 @@ def _route_geonaselje_local(
     m_thr = re.search(r"(?:prag|threshold)[^0-9]{0,12}(\d{2})", norm)
     suitability_threshold = float(m_thr.group(1)) if m_thr and 40 <= int(m_thr.group(1)) <= 90 else 65.0
 
+    # Part 4 3D parameters
+    m_cand = re.search(r"(?:kandidat|obmocj|lokacij)[^0-9]{0,8}#?([1-5])\b", norm)
+    candidate_rank = int(m_cand.group(1)) if m_cand else 1
+
+    preferred_concept: str | None = None
+    if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstne" not in norm):
+        preferred_concept = "C"
+    elif "zasnova b" in norm or ("vrstne" in norm and "zasnova a" not in norm and "vila blok" not in norm):
+        preferred_concept = "B"
+    elif "zasnova a" in norm:
+        preferred_concept = "A"
+
+    season = "winter"
+    if any(k in norm for k in ("polet", "junij", "summer")):
+        season = "summer"
+    elif any(k in norm for k in ("enakonoc", "pomlad", "jesen", "marec", "equinox")):
+        season = "equinox"
+
     place_name = detected_place["name"] if detected_place else (active_label or "Šempeter–Vrtojba")
     return {
         "action": action,
@@ -700,6 +719,9 @@ def _route_geonaselje_local(
         "constraints_override": constraints_override,
         "suitability_threshold": suitability_threshold,
         "include_mixed_cu": include_mixed_cu,
+        "candidate_rank": candidate_rank,
+        "preferred_concept": preferred_concept,
+        "season": season,
         "language": lang,
         "router_engine": "local",
         "used_model": "Lokalni usmerjevalnik",
@@ -820,6 +842,9 @@ def route_geonaselje_message(
             "constraints_override": c_over,
             "suitability_threshold": local_route["suitability_threshold"],
             "include_mixed_cu": local_route["include_mixed_cu"],
+            "candidate_rank": local_route["candidate_rank"],
+            "preferred_concept": local_route["preferred_concept"],
+            "season": local_route["season"],
             "language": lang,
             "router_engine": "gemini",
             "used_model": res["used_model"],
@@ -839,13 +864,14 @@ def execute_geonaselje_plan(
     active_bundle: dict[str, Any] | None = None,
     active_mcda: dict[str, Any] | None = None,
     active_opn: dict[str, Any] | None = None,
+    active_model_3d: dict[str, Any] | None = None,
     opn_gdf: Any = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
     default_resolution_m: float | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute a routed GeoNaselje 3D action (Spatial factors, MCDA, and/or OPN concordance)."""
+    """Execute a routed GeoNaselje 3D action (Spatial factors, MCDA, OPN concordance, and/or 3D settlement design)."""
     action = str(route.get("action") or "chat_qa")
     place = route.get("place")
 
@@ -854,9 +880,11 @@ def execute_geonaselje_plan(
             "bundle": active_bundle,
             "mcda_result": active_mcda,
             "opn_result": active_opn,
+            "model_3d_result": active_model_3d,
             "loaded_new": False,
             "ran_mcda": False,
             "ran_opn": False,
+            "ran_model_3d": False,
             "action": action,
             "focus_layer": route.get("focus_layer", "solar_index"),
             "module_note": "",
@@ -900,15 +928,17 @@ def execute_geonaselje_plan(
 
     mcda_result = active_mcda if not loaded_new else None
     opn_result = active_opn if not loaded_new else None
+    model_3d_result = active_model_3d if not loaded_new else None
     ran_mcda = False
     ran_opn = False
+    ran_model_3d = False
     module_note = ""
 
-    if action in {"run_mcda", "compare_opn"} and bundle is not None:
+    if action in {"run_mcda", "compare_opn", "model_3d"} and bundle is not None:
         if action == "run_mcda" or mcda_result is None:
             if progress_cb is not None:
                 try:
-                    progress_cb(0.88, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
+                    progress_cb(0.84, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
                 except Exception:
                     pass
             preset_key = route.get("preset_name") or "balanced"
@@ -948,19 +978,36 @@ def execute_geonaselje_plan(
             include_mixed_cu=bool(route.get("include_mixed_cu", True)),
         )
         ran_opn = True
-    elif action == "model_3d":
-        module_note = (
-            "Teren (DMR) in obstoječe stavbe iz OSM so pripravljeni. Interaktivna 3D zasnova novega "
-            "stanovanjskega naselja bo na voljo v modulu 3D Zasnova naselja (4. del)."
-        )
+    elif action == "model_3d" and bundle is not None and mcda_result is not None:
+        if progress_cb is not None:
+            try:
+                progress_cb(0.94, "Generiram 3D zasnove naselja (A: hiše, B: vrstne, C: vila bloki) in ocenjujem osončenost ter izkope...")
+            except Exception:
+                pass
+        cands = mcda_result.get("candidate_sites") or []
+        req_rank = max(1, int(route.get("candidate_rank", 1)))
+        site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
+        season = str(route.get("season") or "winter")
+        gen_b = generate_settlement_concepts(site_info, bundle)
+        eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
+        pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
+        model_3d_result = {
+            "gen": gen_b,
+            "eval": eval_b,
+            "active_concept": pref_c,
+            "site_info": site_info,
+        }
+        ran_model_3d = True
 
     return {
         "bundle": bundle,
         "mcda_result": mcda_result,
         "opn_result": opn_result,
+        "model_3d_result": model_3d_result,
         "loaded_new": loaded_new,
         "ran_mcda": ran_mcda,
         "ran_opn": ran_opn,
+        "ran_model_3d": ran_model_3d,
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -1065,10 +1112,35 @@ def _build_opn_context_text(opn_result: dict[str, Any] | None) -> str:
     )
 
 
+def _build_model_3d_context_text(model_3d_result: dict[str, Any] | None) -> str:
+    if not isinstance(model_3d_result, dict) or not model_3d_result.get("eval"):
+        return ""
+    gen_b = model_3d_result["gen"]
+    ev_b = model_3d_result["eval"]
+    season_lbl = SEASON_SPECS.get(ev_b.get("season", "winter"), {}).get("label_sl", "Zima")
+    lines = [
+        "\nREZULTATI 3D ZASNOVE NASELJA IN PRIMERJAVE 3 ZASNOV (D96/TM):",
+        f"Izbrano območje: {gen_b['site_label']} (površina {gen_b['site_area_ha']:.2f} ha), sezona senčenja: {season_lbl}",
+    ]
+    for ck in ("A", "B", "C"):
+        e = ev_b["evaluations"][ck]
+        lines.append(
+            f"  - {e['name_sl']}: {e['n_units']} stanovanj, BTP {e['total_btp_m2']:.0f} m², "
+            f"FZ {e['fz']:.3f}, FI {e['fi']:.2f}, zelene površine (FZP) {e['fzp_pct']:.1f} %, "
+            f"ceste {e['road_length_m']:.0f} m, povprečni naklon {e['mean_building_slope_deg']:.1f}°, "
+            f"izkop/nasip {e['total_cut_fill_m3']:.0f} m³ ({e['cut_fill_per_unit_m3']:.1f} m³/stan.), "
+            f"nezasenčenost fasad {e['unshaded_pct']:.1f} % ({e['direct_sun_hours']:.1f} h/dan), "
+            f"skupna ocena {e['composite_score']:.1f}/100"
+        )
+    lines.append(f"Priporočena zasnova: {ev_b['recommended_reason_sl']}\n")
+    return "\n".join(lines)
+
+
 def _build_bundle_context_text(
     bundle: dict[str, Any] | None,
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
+    model_3d_result: dict[str, Any] | None = None,
 ) -> str:
     if not isinstance(bundle, dict) or not bundle.get("master_grid"):
         return "Trenutno ni naloženega nobenega prostorskega območja."
@@ -1098,7 +1170,12 @@ def _build_bundle_context_text(
         f"Plazljivost ({bundle.get('landslide_provenance')}): "
         f"{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')} površine s povišanim tveganjem\n"
     )
-    return base + _build_mcda_context_text(mcda_result) + _build_opn_context_text(opn_result)
+    return (
+        base
+        + _build_mcda_context_text(mcda_result)
+        + _build_opn_context_text(opn_result)
+        + _build_model_3d_context_text(model_3d_result)
+    )
 
 
 def _generate_local_geonaselje_reply(
@@ -1107,6 +1184,7 @@ def _generate_local_geonaselje_reply(
     *,
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
+    model_3d_result: dict[str, Any] | None = None,
     module_note: str = "",
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
@@ -1115,12 +1193,45 @@ def _generate_local_geonaselje_reply(
             "### Dobrodošli v GeoNaselje 3D\n"
             "Izberite občino v levem meniju (npr. **Šempeter–Vrtojba** ali **Ravne na Koroškem**) "
             "ali vnesite poljubno vprašanje o lokaciji v Sloveniji, pa bom samodejno pripravil "
-            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki, MCDA analizo in primerjavo z OPN."
+            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki, MCDA analizo, primerjavo z OPN in 3D zasnovo naselja."
         )
 
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
     place = mg.get("municipality_label", "Izbrano območje")
+
+    if isinstance(model_3d_result, dict) and model_3d_result.get("eval") and route.get("action") == "model_3d":
+        gen_b = model_3d_result["gen"]
+        ev_b = model_3d_result["eval"]
+        season_lbl = SEASON_SPECS.get(ev_b.get("season", "winter"), {}).get("label_sl", "Zima")
+        lines = [
+            f"### 3D zasnova stanovanjskega naselja in primerjava 3 zasnov: {place}",
+            (
+                f"Na izbranem območju **{gen_b['site_label']}** (**{gen_b['site_area_ha']:.2f} ha**, D96/TM) "
+                f"so bile izdelane in ovrednotene tri urbanistične zasnove pri sončnem kotu za **{season_lbl}**:"
+            ),
+            "",
+        ]
+        for ck in ("A", "B", "C"):
+            e = ev_b["evaluations"][ck]
+            lines.append(
+                f"- **{e['name_sl']}:** **{e['n_units']}** stanovanj (BTP **{e['total_btp_m2']:.0f} m²**), "
+                f"faktor zazidanosti **{e['fz']:.3f}**, faktor izrabe **{e['fi']:.2f}**, zelene površine **{e['fzp_pct']:.1f} %**, "
+                f"nezasenčenost južnih fasad **{e['unshaded_pct']:.1f} %** (**{e['direct_sun_hours']:.1f} h/dan**), "
+                f"povprečni naklon pod objekti **{e['mean_building_slope_deg']:.1f}°**, "
+                f"ocenjena zemeljska dela **{e['total_cut_fill_m3']:.0f} m³** (**{e['cut_fill_per_unit_m3']:.1f} m³/stan.**), "
+                f"skupna ocena **{e['composite_score']:.1f} / 100**."
+            )
+        lines.extend(
+            [
+                "",
+                "#### Urbanistično priporočilo",
+                ev_b["recommended_reason_sl"],
+                "",
+                "Spodaj lahko v 3D pregledovalniku interaktivno preklapljate med zasnovami **A, B in C** ter med **3D satelitskim pogledom** in **3D modelom reliefa**.",
+            ]
+        )
+        return "\n".join(lines)
 
     if isinstance(opn_result, dict) and opn_result.get("metrics") and route.get("action") == "compare_opn":
         m = opn_result["metrics"]
@@ -1262,8 +1373,7 @@ def _generate_local_geonaselje_reply(
         lines.extend(
             [
                 "",
-                "Nadaljujte z vprašanjem za **večkriterijsko analizo primernosti (MCDA)** ali **primerjavo z OPN** "
-                "(npr. *»Primerjaj primernost prostora z OPN«*).",
+                "Nadaljujte z vprašanjem za **MCDA analizo**, **primerjavo z OPN** ali **3D zasnovo naselja**.",
             ]
         )
 
@@ -1277,6 +1387,7 @@ def generate_geonaselje_reply(
     bundle: dict[str, Any] | None = None,
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
+    model_3d_result: dict[str, Any] | None = None,
     module_note: str = "",
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
@@ -1292,6 +1403,7 @@ def generate_geonaselje_reply(
                 bundle,
                 mcda_result=mcda_result,
                 opn_result=opn_result,
+                model_3d_result=model_3d_result,
                 module_note=module_note,
             ),
             "used_model": "Lokalni analizator (brez API ključa)",
@@ -1301,7 +1413,12 @@ def generate_geonaselje_reply(
             "focus_layer": route.get("focus_layer", "solar_index"),
         }
 
-    ctx_text = _build_bundle_context_text(bundle, mcda_result=mcda_result, opn_result=opn_result)
+    ctx_text = _build_bundle_context_text(
+        bundle,
+        mcda_result=mcda_result,
+        opn_result=opn_result,
+        model_3d_result=model_3d_result,
+    )
     note_block = f"\nDodatna opomba sistema: {module_note}" if module_note else ""
     recent_hist = ""
     if history:
@@ -1349,6 +1466,7 @@ def generate_geonaselje_reply(
                 bundle,
                 mcda_result=mcda_result,
                 opn_result=opn_result,
+                model_3d_result=model_3d_result,
                 module_note=module_note,
             ),
             "used_model": "Lokalni analizator (API nedosegljiv)",

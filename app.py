@@ -49,6 +49,16 @@ from mcda_primernost import (
     normalize_weights,
     run_mcda_analysis,
 )
+from model_3d import (
+    CONCEPT_SPECS,
+    SEASON_SPECS,
+    build_full_technical_report_md,
+    build_plotly_3d_terrain_scene,
+    build_pydeck_3d_scene,
+    evaluate_settlement_concepts,
+    export_concept_geojson,
+    generate_settlement_concepts,
+)
 from opn_primerjava import (
     CONCORDANCE_CLASSES,
     CONCORDANCE_RGBA_MAP,
@@ -247,10 +257,10 @@ WORKSPACES: list[str] = [
 ]
 
 STARTER_PROMPTS: tuple[str, ...] = (
-    "🏘️ Analiziraj teren, osončenost in infrastrukturo v občini Šempeter–Vrtojba",
-    "⛰️ Preglej prostorske dejavnike in omejitve za Ravne na Koroškem",
-    "☀️ Kje so najbolj osončena in ravna zemljišča v Šempetru–Vrtojbi?",
-    "🏫 Oceni dostopnost cest in javnih storitev za novo naselje v Novi Gorici",
+    "🏘️ Analiziraj prostorske dejavnike in teren v občini Šempeter–Vrtojba",
+    "⚖️ Izvedi večkriterijsko analizo (MCDA) in poišči najboljše lokacije na Ravnah na Koroškem",
+    "🏛️ Primerjaj primernost prostora z OPN v občini Šempeter–Vrtojba",
+    "🏙️ Izdelaj 3D zasnovo naselja v Šempetru–Vrtojbi in primerjaj 3 zasnove (A, B, C)",
 )
 
 LAYER_ORDER: list[str] = [
@@ -304,6 +314,9 @@ def _init_session_state() -> None:
         "opn_threshold": 65.0,
         "opn_include_cu": True,
         "opn_opacity": 0.60,
+        # Part 4: 3D Settlement Modeling state
+        "model_3d_result": None,
+        "model_3d_run_id": None,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -1399,6 +1412,291 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
 
 
 # ---------------------------------------------------------------------------
+# Part 4: 3D Terrain & Settlement Studio (PyDeck 3D + Plotly 3D)
+# ---------------------------------------------------------------------------
+def _render_3d_kpi_strip(ev: dict[str, Any]) -> None:
+    html = f"""
+    <div class="gn-kpi-grid">
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Št. stanovanj</div>
+        <div class="gn-kpi-value">{ev['n_units']}</div>
+        <div class="gn-kpi-sub">{ev['n_buildings']} stavb · {ev['density_units_per_ha']:.1f} stan./ha</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">FZ / FI</div>
+        <div class="gn-kpi-value">{ev['fz']:.3f} / {ev['fi']:.2f}</div>
+        <div class="gn-kpi-sub">BTP: {ev['total_btp_m2']:.0f} m²</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Zelene površine (FZP)</div>
+        <div class="gn-kpi-value" style="color:#0F766E;">{ev['fzp_pct']:.1f} %</div>
+        <div class="gn-kpi-sub">Ceste: {ev['road_length_m']:.0f} m ({ev['road_area_pct']:.1f} %)</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Nezasenčenost</div>
+        <div class="gn-kpi-value">{ev['unshaded_pct']:.1f} %</div>
+        <div class="gn-kpi-sub">Sonca: ~{ev['direct_sun_hours']:.1f} h/dan</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Izkop / Nasip</div>
+        <div class="gn-kpi-value">{ev['total_cut_fill_m3']:.0f} m³</div>
+        <div class="gn-kpi-sub">{ev['cut_fill_per_unit_m3']:.1f} m³/stan. · naklon {ev['mean_building_slope_deg']:.1f}°</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Skupna ocena</div>
+        <div class="gn-kpi-value" style="color:#0F766E;">{ev['composite_score']:.1f} / 100</div>
+        <div class="gn-kpi-sub">Uravnoteženi indeks</div>
+      </div>
+    </div>
+    """
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def _render_3d_comparison_chart(eval_b: dict[str, Any]) -> None:
+    cats = ["Osončenost", "Prilagojenost reliefu", "Izraba prostora", "Zelene površine"]
+    fig = go.Figure()
+    for ck in ("A", "B", "C"):
+        ev = eval_b["evaluations"][ck]
+        spec = CONCEPT_SPECS[ck]
+        fig.add_trace(
+            go.Bar(
+                name=spec["short_sl"],
+                x=cats,
+                y=[ev["solar_score"], ev["relief_score"], ev["landuse_score"], ev["green_score"]],
+                marker_color=spec["hex"],
+                text=[f"{v:.0f}" for v in (ev["solar_score"], ev["relief_score"], ev["landuse_score"], ev["green_score"])],
+                textposition="auto",
+            )
+        )
+    fig.update_layout(
+        barmode="group",
+        title=dict(text="Primerjava zasnov A, B in C po kriterijih (0–100)", font=dict(size=13, color="#0F172A")),
+        height=290,
+        margin=dict(l=10, r=15, t=40, b=15),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        yaxis=dict(range=[0, 108], title="Ocena (0–100)", gridcolor="#E2E8F0"),
+        legend=dict(orientation="h", y=1.08, x=0.0),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+@st.fragment
+def _render_3d_viewer_fragment(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
+    gen_b: dict[str, Any],
+    eval_b: dict[str, Any],
+    run_id: str,
+    *,
+    default_concept: str = "A",
+    widget_prefix: str = "m3d",
+    compact: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Interactive 3D Viewer Fragment: Concept A/B/C pills + PyDeck/Plotly 3D toggle + Sun/Shadow controls."""
+    c_keys = ["A", "B", "C"]
+    c_labels = {k: CONCEPT_SPECS[k]["short_sl"] for k in c_keys}
+
+    r1_c1, r1_c2 = st.columns([1.6, 1.4])
+    with r1_c1:
+        concept_key = st.pills(
+            "Urbanistična zasnova",
+            options=c_keys,
+            default=default_concept if default_concept in c_keys else "A",
+            format_func=lambda k: c_labels[k],
+            key=f"{widget_prefix}_concept_{run_id}",
+        ) or default_concept
+    with r1_c2:
+        view_mode = st.pills(
+            "3D Pogled",
+            options=["pydeck", "plotly"],
+            default="pydeck",
+            format_func=lambda x: "🌍 3D Satelitski pogled (PyDeck)" if x == "pydeck" else "⛰️ 3D Model terena (Plotly)",
+            key=f"{widget_prefix}_view_{run_id}",
+        ) or "pydeck"
+
+    cur_eval = eval_b
+    if not compact:
+        s_col, h_col, x_col = st.columns([1.4, 1.2, 1.2])
+        with s_col:
+            season = st.pills(
+                "Sezona senčenja",
+                options=["winter", "equinox", "summer"],
+                default=eval_b.get("season", "winter"),
+                format_func=lambda s: SEASON_SPECS[s]["label_sl"],
+                key=f"{widget_prefix}_season_{run_id}",
+            ) or "winter"
+        with h_col:
+            hour = st.slider(
+                "Ura sonca",
+                min_value=9.0,
+                max_value=15.0,
+                value=float(eval_b.get("hour", 12.0)),
+                step=1.0,
+                format="%.0f:00",
+                key=f"{widget_prefix}_hour_{run_id}",
+            )
+        with x_col:
+            if view_mode == "plotly":
+                z_exag = st.slider(
+                    "Vertikalni poudarek reliefa",
+                    min_value=1.0,
+                    max_value=3.0,
+                    value=1.6,
+                    step=0.2,
+                    format="%.1f×",
+                    key=f"{widget_prefix}_zexag_{run_id}",
+                )
+                bm_3d = "satellite"
+            else:
+                bm_3d = st.selectbox(
+                    "Podlaga 3D karte",
+                    options=["satellite", "light"],
+                    format_func=lambda x: "Satelitski posnetek (Esri)" if x == "satellite" else "Svetla arhitekturna (CARTO)",
+                    key=f"{widget_prefix}_bm_{run_id}",
+                )
+                z_exag = 1.5
+
+        if season != eval_b.get("season") or abs(hour - float(eval_b.get("hour", 12.0))) > 0.1:
+            cur_eval = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=hour)
+    else:
+        bm_3d = "satellite"
+        z_exag = 1.6
+
+    ev_item = cur_eval["evaluations"][concept_key]
+    _render_3d_kpi_strip(ev_item)
+
+    if view_mode == "pydeck":
+        st.caption(
+            f"☀️ Sončni kot ({SEASON_SPECS[cur_eval['season']]['label_sl']}, {cur_eval['hour']:.0f}:00): "
+            f"višina **{cur_eval['sun_alt_deg']:.1f}°**, azimut **{cur_eval['sun_az_deg']:.0f}°** · "
+            f"Držite desni klik ali Ctrl+povlek za nagib in vrtenje v 3D."
+        )
+        deck = build_pydeck_3d_scene(gen_b, cur_eval, concept_key=concept_key, basemap_mode=bm_3d)
+        st.pydeck_chart(deck, use_container_width=True, height=520)
+    else:
+        surf_col_mode = st.radio(
+            "Barvanje 3D reliefa",
+            options=["elevation", "suitability"],
+            format_func=lambda x: "Nadmorska višina (DMR)" if x == "elevation" else "MCDA primernost (0–100)",
+            horizontal=True,
+            key=f"{widget_prefix}_surfcol_{run_id}",
+        )
+        fig3d = build_plotly_3d_terrain_scene(
+            gen_b,
+            bundle,
+            concept_key=concept_key,
+            mcda_result=mcda_res,
+            color_by=surf_col_mode,
+            z_exag=float(z_exag),
+        )
+        st.plotly_chart(fig3d, use_container_width=True)
+
+    return concept_key, cur_eval
+
+
+@st.fragment
+def _render_workspace_5_studio(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any],
+    opn_res: dict[str, Any] | None,
+) -> None:
+    """Full Interactive Workspace 5: 3D Terrain & Settlement Studio + 3-Concept Comparison + Full Report Export."""
+    cands = mcda_res.get("candidate_sites") or []
+    sel_site = st.session_state.get("selected_candidate_site")
+
+    if cands:
+        cand_labels = [
+            f"#{c['rank']} — {c['area_ha']:.2f} ha · ocena {c['mean_score']:.1f}/100 · D96/TM ({c['centroid_d96'][0]:.0f}, {c['centroid_d96'][1]:.0f})"
+            for c in cands
+        ]
+        default_idx = 0
+        if sel_site:
+            for i, c in enumerate(cands):
+                if c["rank"] == sel_site.get("rank"):
+                    default_idx = i
+                    break
+        chosen_lbl = st.selectbox(
+            "🎯 Izberi kandidatno območje (iz Top-5 MCDA)",
+            options=cand_labels,
+            index=default_idx,
+            key="ws5_candidate_selector",
+        )
+        site_info = cands[cand_labels.index(chosen_lbl)]
+        st.session_state["selected_candidate_site"] = site_info
+    else:
+        site_info = None
+        st.info("Uporabljeno je središčno območje analize (2,25 ha), saj MCDA ni našel večjih povezanih območij.")
+
+    gen_b = generate_settlement_concepts(site_info, bundle)
+    eval_b = evaluate_settlement_concepts(gen_b, bundle, season="winter", hour=12.0)
+    run_sig = f"{st.session_state['bundle_id']}_{site_info['rank'] if site_info else 0}"
+
+    active_concept, final_eval = _render_3d_viewer_fragment(
+        bundle,
+        mcda_res,
+        gen_b,
+        eval_b,
+        run_sig,
+        default_concept=eval_b["recommended_key"],
+        widget_prefix="ws5_3d",
+        compact=False,
+    )
+
+    st.session_state["model_3d_result"] = {
+        "gen": gen_b,
+        "eval": final_eval,
+        "active_concept": active_concept,
+        "site_info": site_info,
+    }
+    st.session_state["model_3d_run_id"] = run_sig
+
+    st.success(f"🏆 **Priporočilo modela:** {final_eval['recommended_reason_sl']}")
+
+    st.markdown("#### 📊 Primerjava urbanističnih zasnov (A vs. B vs. C)")
+    st.dataframe(final_eval["comparison_df"], use_container_width=True, hide_index=True)
+    _render_3d_comparison_chart(final_eval)
+
+    # Complete Seminar / Thesis Export Bar
+    st.markdown("#### 💾 Izvoz 3D zasnove in celovitega tehničnega poročila (Deli 1–4)")
+    slug = bundle["master_grid"]["municipality_key"] or "slovenija"
+    ex1, ex2, ex3 = st.columns(3)
+    with ex1:
+        gj_bytes = export_concept_geojson(gen_b, concept_key=active_concept)
+        st.download_button(
+            f"💾 3D zasnova {active_concept} (.geojson)",
+            data=gj_bytes,
+            file_name=f"geonaselje_3d_zasnova_{active_concept}_{slug}.geojson",
+            mime="application/geo+json",
+            use_container_width=True,
+        )
+    with ex2:
+        csv_comp = final_eval["comparison_df"].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "💾 Primerjava zasnov (.csv)",
+            data=csv_comp,
+            file_name=f"geonaselje_primerjava_zasnov_{slug}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with ex3:
+        rep_md = build_full_technical_report_md(
+            bundle,
+            mcda_result=mcda_res,
+            opn_result=opn_res,
+            model_3d_gen=gen_b,
+            model_3d_eval=final_eval,
+        ).encode("utf-8")
+        st.download_button(
+            "📄 Celovito tehnično poročilo (.md)",
+            data=rep_md,
+            file_name=f"geonaselje_3d_porocilo_{slug}.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Sidebar — Decluttered AOI Selector, Official Uploaders & Gemini Config
 # ---------------------------------------------------------------------------
 def _collect_uploaded_files(
@@ -1447,6 +1745,8 @@ def _trigger_load_spatial_bundle(
         st.session_state["mcda_run_id"] = None
         st.session_state["opn_result"] = None
         st.session_state["opn_run_id"] = None
+        st.session_state["model_3d_result"] = None
+        st.session_state["model_3d_run_id"] = None
         st.session_state["selected_candidate_site"] = None
         st.session_state["aoi_lat"] = bundle["master_grid"]["center_lat"]
         st.session_state["aoi_lon"] = bundle["master_grid"]["center_lon"]
@@ -1683,7 +1983,27 @@ if active_ws == WORKSPACES[0]:
                 note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
                 st.caption(f"{badge}{note}")
 
-                if msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
+                if msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
+                    cur_b = st.session_state["spatial_bundle"]
+                    cur_mcda = st.session_state["mcda_result"]
+                    cur_m3d = st.session_state["model_3d_result"]
+                    cur_3id = st.session_state["model_3d_run_id"] or f"chat_3d_{m_idx}"
+                    _render_3d_viewer_fragment(
+                        cur_b,
+                        cur_mcda,
+                        cur_m3d["gen"],
+                        cur_m3d["eval"],
+                        cur_3id,
+                        default_concept=cur_m3d.get("active_concept", "A"),
+                        widget_prefix=f"chat_3d_{m_idx}",
+                        compact=True,
+                    )
+                    st.markdown("##### 📊 Primerjava zasnov (A, B, C)")
+                    st.dataframe(cur_m3d["eval"]["comparison_df"], use_container_width=True, hide_index=True)
+                    if st.button("🏙️ Odpri celoten 3D studio (Zavihek 5)", key=f"jump_3d_{m_idx}", type="primary"):
+                        st.session_state["active_workspace"] = WORKSPACES[4]
+                        st.rerun()
+                elif msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_mcda = st.session_state["mcda_result"]
                     cur_opn = st.session_state["opn_result"]
@@ -1762,7 +2082,7 @@ if active_ws == WORKSPACES[0]:
                         enable_click_aoi=False,
                     )
 
-    user_input = st.chat_input("Vprašajte npr.: »Primerjaj primernost prostora z OPN v občini Šempeter–Vrtojba« ...")
+    user_input = st.chat_input("Vprašajte npr.: »Izdelaj 3D zasnovo naselja v Šempetru–Vrtojbi in primerjaj 3 zasnove« ...")
     prompt_to_run = st.session_state.pop("pending_prompt", None) or user_input
 
     if prompt_to_run:
@@ -1788,6 +2108,7 @@ if active_ws == WORKSPACES[0]:
                     active_bundle=st.session_state["spatial_bundle"],
                     active_mcda=st.session_state["mcda_result"],
                     active_opn=st.session_state["opn_result"],
+                    active_model_3d=st.session_state["model_3d_result"],
                     opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
@@ -1812,12 +2133,19 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["opn_result"] = exec_res["opn_result"]
                     st.session_state["opn_run_id"] = uuid.uuid4().hex[:10]
 
+                if exec_res.get("ran_model_3d") and exec_res.get("model_3d_result") is not None:
+                    st.session_state["model_3d_result"] = exec_res["model_3d_result"]
+                    st.session_state["model_3d_run_id"] = uuid.uuid4().hex[:10]
+                    if exec_res["model_3d_result"].get("site_info"):
+                        st.session_state["selected_candidate_site"] = exec_res["model_3d_result"]["site_info"]
+
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
                     route,
                     bundle=exec_res["bundle"],
                     mcda_result=exec_res.get("mcda_result"),
                     opn_result=exec_res.get("opn_result"),
+                    model_3d_result=exec_res.get("model_3d_result"),
                     module_note=exec_res.get("module_note", ""),
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
@@ -1835,11 +2163,12 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False}
 
             show_bundle = exec_res.get("bundle") is not None
             show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
             show_opn = bool(exec_res.get("ran_opn") and exec_res.get("opn_result") is not None)
+            show_3d = bool(exec_res.get("ran_model_3d") and exec_res.get("model_3d_result") is not None)
             st.session_state["chat_messages"].append(
                 {
                     "role": "assistant",
@@ -1851,6 +2180,7 @@ if active_ws == WORKSPACES[0]:
                     "show_bundle": show_bundle,
                     "show_mcda": show_mcda,
                     "show_opn": show_opn,
+                    "show_3d": show_3d,
                 }
             )
             st.rerun()
@@ -2031,23 +2361,42 @@ elif active_ws == WORKSPACES[3]:
         _render_opn_workspace_studio(active_bundle, st.session_state["mcda_result"])
 
 # ---------------------------------------------------------------------------
-# WORKSPACE 5: 🏙️ 5. 3D Zasnova naselja — Part 4 Preview
+# WORKSPACE 5: 🏙️ 5. 3D Zasnova naselja — Live Interactive 3D Studio
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[4]:
-    st.markdown(
-        """
-        <div class="gn-card">
-          <span class="gn-badge gn-badge-teal">Pripravljeno za 4. del</span>
-          <h3 style="margin-top:0.55rem;">🏙️ Interaktivna 3D zasnova stanovanjskega naselja</h3>
-          <p style="color:#475569;font-size:0.93rem;">
-            Parametrična 3D generacija novega stanovanjskega naselja neposredno na izbranem območju:
-          </p>
-          <ul style="color:#334155;font-size:0.9rem;line-height:1.6;">
-            <li>Prikaz obstoječih stavb (OSM) skupaj s predlaganimi novimi stanovanjskimi objekti (enodružinske hiše, vrstne hiše, večstanovanjski objekti) v <strong>pydeck 3D</strong>.</li>
-            <li>Upoštevanje orientacije proti jugu (indeks osončenosti), naklona terena in urbanističnih kazalnikov (FZ, FI, število stanovanj, zelene površine).</li>
-            <li>Izvoz 3D zasnove in končnega poročila za strokovno presojo.</li>
-          </ul>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    if active_bundle is None or st.session_state["mcda_result"] is None:
+        st.markdown(
+            f"""
+            <div class="gn-card">
+              <h3>🏙️ Interaktivna 3D zasnova stanovanjskega naselja</h3>
+              <p style="color:#475569;font-size:0.93rem;margin-bottom:0.2rem;">
+                Za generiranje in 3D primerjavo 3 urbanističnih zasnov (hiše, vrstne hiše, vila bloki)
+                na resničnem reliefu v <strong>D96/TM (EPSG:3794)</strong> zaženite prostorsko analizo in MCDA
+                za <strong>{st.session_state['aoi_label']}</strong>.
+              </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("🚀 Zaženi prostorsko analizo + MCDA in odpri 3D zasnovo", type="primary"):
+            if active_bundle is None:
+                _trigger_load_spatial_bundle(
+                    lat=float(st.session_state["aoi_lat"]),
+                    lon=float(st.session_state["aoi_lon"]),
+                    radius_m=int(st.session_state["aoi_radius_m"]),
+                    resolution_m=int(st.session_state["aoi_resolution_m"]),
+                    municipality_key=st.session_state["aoi_municipality_key"],
+                    place_label=str(st.session_state["aoi_label"]),
+                    uploaded_files=uploaded_files,
+                )
+            cur_b = st.session_state["spatial_bundle"]
+            if cur_b is not None:
+                mcda_auto = run_mcda_analysis(cur_b)
+                _sync_mcda_state_from_result(mcda_auto)
+            st.rerun()
+    else:
+        _render_workspace_5_studio(
+            active_bundle,
+            st.session_state["mcda_result"],
+            st.session_state.get("opn_result"),
+        )
