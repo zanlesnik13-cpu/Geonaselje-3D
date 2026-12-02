@@ -17,6 +17,7 @@ from typing import Any
 import folium
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -30,10 +31,23 @@ from ai_pomocnik import (
     resolve_gemini_model_id,
     route_geonaselje_message,
 )
+from geodezija_crs import export_to_geotiff_bytes
 from map_overlay import (
     build_horizontal_colorbar_html,
     build_satellite_slippy_map,
     raster_to_map_overlay_png,
+)
+from mcda_primernost import (
+    CRITERIA_KEYS,
+    CRITERIA_META,
+    DEFAULT_CONSTRAINTS,
+    DEFAULT_WEIGHTS,
+    EXCLUSION_RGBA_MAP,
+    MCDA_PRESETS,
+    SUITABILITY_CLASS_RGBA_MAP,
+    SUITABILITY_CLASSES,
+    normalize_weights,
+    run_mcda_analysis,
 )
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
@@ -269,10 +283,48 @@ def _init_session_state() -> None:
         "gemini_api_key_paid": "",
         "explorer_layer": "solar_index",
         "explorer_opacity": 0.78,
+        # Part 2: MCDA state
+        "mcda_result": None,
+        "mcda_run_id": None,
+        "mcda_preset_key": "balanced",
+        "mcda_min_area_ha": 1.0,
+        "selected_candidate_site": None,
     }
+    for k in CRITERIA_KEYS:
+        defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
+    for ck, cv in DEFAULT_CONSTRAINTS.items():
+        defaults[f"mcda_c_{ck}"] = cv
+
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _apply_mcda_preset(preset_key: str) -> None:
+    preset = MCDA_PRESETS.get(preset_key, MCDA_PRESETS["balanced"])
+    st.session_state["mcda_preset_key"] = preset_key
+    for k in CRITERIA_KEYS:
+        st.session_state[f"mcda_w_{k}"] = int(round(preset["weights"][k]))
+    for ck, cv in preset["constraints"].items():
+        st.session_state[f"mcda_c_{ck}"] = cv
+
+
+def _sync_mcda_state_from_result(mcda_res: dict[str, Any]) -> None:
+    st.session_state["mcda_result"] = mcda_res
+    st.session_state["mcda_run_id"] = uuid.uuid4().hex[:10]
+    if mcda_res.get("preset_key") in MCDA_PRESETS:
+        st.session_state["mcda_preset_key"] = mcda_res["preset_key"]
+    wpct = mcda_res.get("weights_pct") or {}
+    for k in CRITERIA_KEYS:
+        if k in wpct:
+            st.session_state[f"mcda_w_{k}"] = int(round(float(wpct[k])))
+    cused = mcda_res.get("constraints_used") or {}
+    for ck in DEFAULT_CONSTRAINTS:
+        if ck in cused:
+            st.session_state[f"mcda_c_{ck}"] = cused[ck]
+    cands = mcda_res.get("candidate_sites") or []
+    if cands:
+        st.session_state["selected_candidate_site"] = cands[0]
 
 
 _init_session_state()
@@ -519,6 +571,445 @@ def _render_interactive_factor_map(
 
 
 # ---------------------------------------------------------------------------
+# Part 2: MCDA Suitability Visuals & Interactive Studio Fragment
+# ---------------------------------------------------------------------------
+def _render_mcda_kpi_strip(mcda_res: dict[str, Any]) -> None:
+    s = mcda_res["summary"]
+    html = f"""
+    <div class="gn-kpi-grid">
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Najprimernejše (Razred 5)</div>
+        <div class="gn-kpi-value" style="color:#0F766E;">{s['class5_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">{s['class5_pct']:.1f} % območja (≥ 80 točk)</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Zelo primerno (Razred 4)</div>
+        <div class="gn-kpi-value">{s['class4_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">{s['class4_pct']:.1f} % območja (65–80 točk)</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Izključeno (Omejitve)</div>
+        <div class="gn-kpi-value">{s['excluded_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">{s['excluded_pct']:.1f} % območja</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Povprečna ocena</div>
+        <div class="gn-kpi-value">{s['mean_score']:.1f} / 100</div>
+        <div class="gn-kpi-sub">Najvišja: {s['max_score']:.1f}</div>
+      </div>
+      <div class="gn-kpi-card">
+        <div class="gn-kpi-label">Najdenih kandidatov</div>
+        <div class="gn-kpi-value">{s['num_candidates']}</div>
+        <div class="gn-kpi-sub">Min. površina ≥ {s['min_area_ha']:.1f} ha</div>
+      </div>
+    </div>
+    """
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def _render_mcda_class_legend() -> None:
+    items = []
+    for cid in (5, 4, 3, 2, 1):
+        spec = SUITABILITY_CLASSES[cid]
+        items.append(
+            f"<span style='display:inline-flex;align-items:center;gap:5px;margin-right:12px;font-size:12px;color:#334155;'>"
+            f"<span style='width:12px;height:12px;border-radius:3px;background:{spec['hex']};display:inline-block;border:1px solid #cbd5e1;'></span>"
+            f"{spec['label_sl']}</span>"
+        )
+    st.markdown(
+        f"<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:7px 12px;margin-top:4px;'>{''.join(items)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _build_candidates_dataframe(candidates: list[dict[str, Any]]) -> pd.DataFrame:
+    rows = []
+    for c in candidates:
+        ce, cn = c["centroid_d96"]
+        rows.append(
+            {
+                "#": f"#{c['rank']}",
+                "Površina [ha]": c["area_ha"],
+                "Ocena (0–100)": c["mean_score"],
+                "Naklon [°]": c["mean_slope_deg"] if c["mean_slope_deg"] is not None else "-",
+                "Osončenost": c["mean_solar_index"] if c["mean_solar_index"] is not None else "-",
+                "Odd. ceste [m]": c["mean_dist_roads_m"] if c["mean_dist_roads_m"] is not None else "-",
+                "Odd. storitve [m]": c["mean_dist_services_m"] if c["mean_dist_services_m"] is not None else "-",
+                "D96/TM (E, N)": f"{ce:.0f}, {cn:.0f}",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _render_mcda_charts(mcda_res: dict[str, Any]) -> None:
+    c_left, c_right = st.columns(2)
+    with c_left:
+        cls_rows = mcda_res["class_areas"]
+        fig_cls = go.Figure(
+            go.Bar(
+                y=[r["short_sl"] for r in cls_rows],
+                x=[r["area_ha"] for r in cls_rows],
+                orientation="h",
+                marker_color=[r["hex"] for r in cls_rows],
+                text=[f"{r['area_ha']:.1f} ha ({r['pct_aoi']:.1f} %)" for r in cls_rows],
+                textposition="auto",
+            )
+        )
+        fig_cls.update_layout(
+            title=dict(text="Površina po razredih primernosti [ha]", font=dict(size=13, color="#0F172A")),
+            height=250,
+            margin=dict(l=10, r=15, t=34, b=10),
+            paper_bgcolor="#FFFFFF",
+            plot_bgcolor="#FFFFFF",
+            xaxis=dict(title="Površina [ha]", gridcolor="#E2E8F0"),
+            yaxis=dict(automargin=True),
+        )
+        st.plotly_chart(fig_cls, use_container_width=True)
+
+    with c_right:
+        excl_rows = [b for b in mcda_res["exclusion_breakdown"] if b["enabled"]]
+        if excl_rows:
+            fig_ex = go.Figure(
+                go.Bar(
+                    y=[b["label_sl"] for b in excl_rows],
+                    x=[b["area_ha"] for b in excl_rows],
+                    orientation="h",
+                    marker_color="#E11D48",
+                    text=[f"{b['area_ha']:.1f} ha ({b['pct_aoi']:.1f} %)" for b in excl_rows],
+                    textposition="auto",
+                )
+            )
+            fig_ex.update_layout(
+                title=dict(text="Izključene površine po trdih omejitvah [ha]", font=dict(size=13, color="#0F172A")),
+                height=250,
+                margin=dict(l=10, r=15, t=34, b=10),
+                paper_bgcolor="#FFFFFF",
+                plot_bgcolor="#FFFFFF",
+                xaxis=dict(title="Površina [ha]", gridcolor="#E2E8F0"),
+                yaxis=dict(automargin=True),
+            )
+            st.plotly_chart(fig_ex, use_container_width=True)
+        else:
+            st.info("Vse trde omejitve so trenutno izklopljene.")
+
+
+@st.fragment
+def _render_mcda_map_fragment(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any],
+    run_id: str,
+    *,
+    widget_prefix: str = "mcda",
+) -> None:
+    """Interactive Leaflet MCDA map (height=470, Fullscreen + layer switcher + opacity + Top-5 candidate pins)."""
+    mg = bundle["master_grid"]
+
+    layer_choices: list[tuple[str, str]] = [
+        ("suitability_class", "🎯 Skupna karta primernosti (5 razredov)"),
+        ("suitability_score", "📊 Zvezna ocena primernosti (0–100)"),
+        ("exclusion_mask", "🚫 Maska izključitev (Trde omejitve)"),
+    ] + [(f"crit_{k}", f"🔎 Kriterij: {CRITERIA_META[k]['label_sl']} (0–100)") for k in CRITERIA_KEYS]
+
+    choice_keys = [k for k, _ in layer_choices]
+    choice_labels = {k: lbl for k, lbl in layer_choices}
+
+    m1, m2, m3 = st.columns([2.2, 1.3, 1.0])
+    with m1:
+        sel_layer = st.selectbox(
+            "Prikazan MCDA sloj",
+            options=choice_keys,
+            index=0,
+            format_func=lambda k: choice_labels[k],
+            key=f"{widget_prefix}_layer_{run_id}",
+        )
+    with m2:
+        opacity = st.slider(
+            "Prosojnost sloja",
+            min_value=0.15,
+            max_value=1.0,
+            value=0.80,
+            step=0.05,
+            key=f"{widget_prefix}_op_{run_id}",
+        )
+    with m3:
+        basemap = st.selectbox(
+            "Podlaga",
+            options=["satellite", "topo", "osm"],
+            format_func=lambda x: {"satellite": "Satelit", "topo": "Topografska", "osm": "OpenStreetMap"}[x],
+            key=f"{widget_prefix}_bm_{run_id}",
+        )
+
+    cache: dict[str, Any] = st.session_state["overlay_cache"]
+    ckey = f"mcda:{run_id}:{sel_layer}"
+    if ckey in cache:
+        uri, bounds = cache[ckey]
+    else:
+        if sel_layer == "suitability_class":
+            uri, bounds = raster_to_map_overlay_png(
+                mcda_res["suitability_class"],
+                src_epsg="EPSG:3794",
+                is_rgb=False,
+                discrete_rgba_map=SUITABILITY_CLASS_RGBA_MAP,
+                max_width=1400,
+            )
+        elif sel_layer == "suitability_score":
+            uri, bounds = raster_to_map_overlay_png(
+                mcda_res["suitability_score"],
+                src_epsg="EPSG:3794",
+                is_rgb=False,
+                cmap_name="YlGnBu",
+                vmin=0.0,
+                vmax=100.0,
+                max_width=1400,
+            )
+        elif sel_layer == "exclusion_mask":
+            uri, bounds = raster_to_map_overlay_png(
+                mcda_res["exclusion_da"],
+                src_epsg="EPSG:3794",
+                is_rgb=False,
+                discrete_rgba_map=EXCLUSION_RGBA_MAP,
+                max_width=1400,
+            )
+        else:
+            crit_k = sel_layer.replace("crit_", "")
+            uri, bounds = raster_to_map_overlay_png(
+                mcda_res["criteria"][crit_k],
+                src_epsg="EPSG:3794",
+                is_rgb=False,
+                cmap_name="RdYlGn",
+                vmin=0.0,
+                vmax=100.0,
+                max_width=1400,
+            )
+        cache[ckey] = (uri, bounds)
+
+    overlays = [
+        {
+            "name": choice_labels[sel_layer],
+            "image": uri,
+            "bounds": bounds,
+            "opacity": float(opacity),
+            "show": True,
+            "zindex": 12,
+        }
+    ]
+
+    fmap = build_satellite_slippy_map(
+        center_lat=mg["center_lat"],
+        center_lon=mg["center_lon"],
+        basemap_mode=basemap,
+        overlay_layers=overlays,
+        aoi_bbox_4326=mg["bbox_4326"],
+        aoi_bbox_3794=mg["bbox_3794"],
+        aoi_metric_crs="EPSG:3794",
+        aoi_outline_label=f"Območje MCDA ({mg['municipality_label']}, D96/TM)",
+        height=470,
+        lang="sl",
+    )
+
+    # Top-5 Candidate Sites outlines + crisp numbered pins
+    candidates = mcda_res.get("candidate_sites") or []
+    if candidates:
+        fg_cands = folium.FeatureGroup(name="🎯 Top kandidatna območja (#1–#5)", show=True)
+        for c in candidates:
+            clat, clon = c["centroid_wgs84"]
+            tip = (
+                f"<b>{c['label']}</b><br>"
+                f"Površina: {c['area_ha']:.2f} ha<br>"
+                f"Ocena: {c['mean_score']:.1f} / 100<br>"
+                f"Naklon: {c['mean_slope_deg']}° · Osonč.: {c['mean_solar_index']}/100"
+            )
+            if c.get("polygon_wgs84"):
+                folium.GeoJson(
+                    {"type": "Feature", "geometry": c["polygon_wgs84"], "properties": {"label": c["label"]}},
+                    style_function=lambda _feat: {
+                        "color": "#0F766E",
+                        "weight": 2.6,
+                        "fillColor": "#14B8A6",
+                        "fillOpacity": 0.16,
+                    },
+                    tooltip=tip,
+                ).add_to(fg_cands)
+
+            pin_html = (
+                f"<div style='background:#0F766E;color:#FFFFFF;border:2px solid #FFFFFF;"
+                f"border-radius:999px;width:28px;height:28px;line-height:24px;text-align:center;"
+                f"font-weight:700;font-size:12px;box-shadow:0 2px 6px rgba(15,23,42,0.35);'>#{c['rank']}</div>"
+            )
+            folium.Marker(
+                location=[clat, clon],
+                icon=folium.DivIcon(html=pin_html, icon_size=(28, 28), icon_anchor=(14, 14)),
+                tooltip=tip,
+            ).add_to(fg_cands)
+        fg_cands.add_to(fmap)
+
+    st_folium(
+        fmap,
+        height=470,
+        width=None,
+        use_container_width=True,
+        returned_objects=[],
+        key=f"{widget_prefix}_folium_{run_id}_{sel_layer}_{basemap}",
+    )
+
+    if sel_layer == "suitability_class":
+        _render_mcda_class_legend()
+    elif sel_layer == "exclusion_mask":
+        st.markdown(
+            "<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:7px 12px;margin-top:4px;font-size:12px;color:#334155;'>"
+            "<span style='display:inline-block;width:12px;height:12px;background:#E11D48;border-radius:3px;margin-right:6px;vertical-align:middle;'></span>"
+            "Izključeno območje (trda omejitev — gradnja ni dopustna)</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        cmap = "YlGnBu" if sel_layer == "suitability_score" else "RdYlGn"
+        st.markdown(
+            build_horizontal_colorbar_html(
+                cmap_name=cmap,
+                vmin=0.0,
+                vmax=100.0,
+                title=choice_labels[sel_layer],
+                unit="točk",
+            ),
+            unsafe_allow_html=True,
+        )
+
+
+@st.fragment
+def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
+    """Instant, @st.fragment-powered MCDA Studio in Workspace 3 (recomputes < 0.2 s)."""
+    preset_keys = list(MCDA_PRESETS.keys())
+    preset_labels = {k: MCDA_PRESETS[k]["short_sl"] for k in preset_keys}
+
+    chosen_preset = st.pills(
+        "Scenarij načrtovanja",
+        options=preset_keys,
+        default=st.session_state["mcda_preset_key"] if st.session_state["mcda_preset_key"] in preset_keys else "balanced",
+        format_func=lambda k: preset_labels[k],
+        key="mcda_preset_pills",
+    )
+    if chosen_preset and chosen_preset != st.session_state["mcda_preset_key"]:
+        _apply_mcda_preset(chosen_preset)
+
+    col_ctrl, col_vis = st.columns([1.05, 2.25], gap="large")
+
+    with col_ctrl:
+        st.markdown("#### ⚖️ Uteži kriterijev")
+        raw_weights: dict[str, float] = {}
+        # First read current values to display live normalized %
+        preview_raw = {k: float(st.session_state.get(f"mcda_w_{k}", DEFAULT_WEIGHTS[k])) for k in CRITERIA_KEYS}
+        preview_norm = normalize_weights(preview_raw)
+
+        for k in CRITERIA_KEYS:
+            pct_live = preview_norm[k] * 100.0
+            raw_weights[k] = float(
+                st.slider(
+                    f"{CRITERIA_META[k]['short_sl']}  —  **{pct_live:.0f} %**",
+                    min_value=0,
+                    max_value=50,
+                    step=1,
+                    key=f"mcda_w_{k}",
+                    help=CRITERIA_META[k]["desc_sl"],
+                )
+            )
+
+        with st.expander("🚫 Trde omejitve (Maska izključitve)", expanded=True):
+            c_b = st.checkbox("Obstoječe stavbe in pozidava", key="mcda_c_exclude_existing_buildings")
+            c_w = st.checkbox("Vodotoki (+15 m priobalni pas)", key="mcda_c_exclude_water")
+            c_fl = st.checkbox("Poplavna nevarnost", key="mcda_c_exclude_flood_zones")
+            c_ls = st.checkbox("Plazljivost terena", key="mcda_c_exclude_landslide_zones")
+            c_st = st.checkbox("Strma pobočja", key="mcda_c_exclude_steep_slopes")
+            max_slp = st.slider(
+                "Največji dovoljeni naklon [°]",
+                min_value=8.0,
+                max_value=30.0,
+                step=1.0,
+                key="mcda_c_max_slope_deg",
+                disabled=not c_st,
+            )
+            c_fo = st.checkbox("🌲 Varstvo gozdov (izključi gozd)", key="mcda_c_exclude_forest")
+
+        min_area_ha = st.slider(
+            "Min. površina kandidatnega območja [ha]",
+            min_value=0.5,
+            max_value=5.0,
+            step=0.5,
+            key="mcda_min_area_ha",
+        )
+
+    constraints = {
+        "exclude_existing_buildings": c_b,
+        "exclude_water": c_w,
+        "exclude_flood_zones": c_fl,
+        "exclude_landslide_zones": c_ls,
+        "exclude_steep_slopes": c_st,
+        "max_slope_deg": float(max_slp),
+        "exclude_forest": c_fo,
+    }
+
+    mcda_res = run_mcda_analysis(
+        bundle,
+        weights=raw_weights,
+        constraints=constraints,
+        min_area_ha=float(min_area_ha),
+        min_score=70.0,
+        top_n=5,
+        preset_key=st.session_state["mcda_preset_key"],
+    )
+    run_sig = f"{st.session_state['bundle_id']}_{hash((tuple(round(v, 1) for v in raw_weights.values()), tuple(constraints.items()), round(float(min_area_ha), 2))) & 0xFFFFFF:x}"
+    st.session_state["mcda_result"] = mcda_res
+    st.session_state["mcda_run_id"] = run_sig
+
+    with col_vis:
+        _render_mcda_kpi_strip(mcda_res)
+        _render_mcda_map_fragment(bundle, mcda_res, run_sig, widget_prefix="ws3_mcda")
+
+        st.markdown("#### 🎯 Najboljša kandidatna območja (Top 5)")
+        candidates = mcda_res["candidate_sites"]
+        if candidates:
+            cand_df = _build_candidates_dataframe(candidates)
+            st.dataframe(cand_df, use_container_width=True, hide_index=True)
+
+            cand_opts = [f"#{c['rank']} — {c['area_ha']:.2f} ha (ocena {c['mean_score']:.1f}/100)" for c in candidates]
+            sel_cand_lbl = st.selectbox(
+                "🎯 Izberi kandidatno območje za 3D zasnovo (Del 4)",
+                options=cand_opts,
+                index=0,
+                key="ws3_selected_candidate_box",
+            )
+            sel_idx = cand_opts.index(sel_cand_lbl)
+            st.session_state["selected_candidate_site"] = candidates[sel_idx]
+        else:
+            st.warning("Nobeno povezano območje ne dosega minimalne površine. Znižajte prag površine ali prilagodite omejitve.")
+
+        _render_mcda_charts(mcda_res)
+
+        exp1, exp2 = st.columns(2)
+        with exp1:
+            try:
+                tif_bytes = export_to_geotiff_bytes(mcda_res["suitability_score"])
+                st.download_button(
+                    "💾 Prenesi karto primernosti kot GeoTIFF (D96/TM)",
+                    data=tif_bytes,
+                    file_name=f"geonaselje_mcda_{bundle['master_grid']['municipality_key'] or 'slovenija'}_d96tm.tif",
+                    mime="image/tiff",
+                    use_container_width=True,
+                )
+            except Exception as exc:
+                st.caption(f"GeoTIFF izvoz ni na voljo: {exc}")
+        with exp2:
+            csv_data = _build_candidates_dataframe(candidates).to_csv(index=False).encode("utf-8") if candidates else b""
+            st.download_button(
+                "💾 Prenesi tabelo kandidatov (.csv)",
+                data=csv_data,
+                file_name=f"geonaselje_kandidati_{bundle['master_grid']['municipality_key'] or 'slovenija'}.csv",
+                mime="text/csv",
+                disabled=not bool(candidates),
+                use_container_width=True,
+            )
+
+
+# ---------------------------------------------------------------------------
 # Sidebar — Decluttered AOI Selector, Official Uploaders & Gemini Config
 # ---------------------------------------------------------------------------
 def _collect_uploaded_files(
@@ -563,6 +1054,9 @@ def _trigger_load_spatial_bundle(
         st.session_state["spatial_bundle"] = bundle
         st.session_state["bundle_id"] = uuid.uuid4().hex[:10]
         st.session_state["overlay_cache"] = {}
+        st.session_state["mcda_result"] = None
+        st.session_state["mcda_run_id"] = None
+        st.session_state["selected_candidate_site"] = None
         st.session_state["aoi_lat"] = bundle["master_grid"]["center_lat"]
         st.session_state["aoi_lon"] = bundle["master_grid"]["center_lon"]
         st.session_state["aoi_label"] = bundle["master_grid"]["municipality_label"]
@@ -798,7 +1292,28 @@ if active_ws == WORKSPACES[0]:
                 note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
                 st.caption(f"{badge}{note}")
 
-                if msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
+                if msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
+                    cur_b = st.session_state["spatial_bundle"]
+                    cur_mcda = st.session_state["mcda_result"]
+                    cur_rid = st.session_state["mcda_run_id"] or f"chat_{m_idx}"
+                    _render_mcda_kpi_strip(cur_mcda)
+                    _render_mcda_map_fragment(
+                        cur_b,
+                        cur_mcda,
+                        cur_rid,
+                        widget_prefix=f"chat_mcda_{m_idx}",
+                    )
+                    if cur_mcda.get("candidate_sites"):
+                        st.markdown("##### 🎯 Najboljša kandidatna območja")
+                        st.dataframe(
+                            _build_candidates_dataframe(cur_mcda["candidate_sites"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                    if st.button("⚖️ Prilagodi uteži v 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary"):
+                        st.session_state["active_workspace"] = WORKSPACES[2]
+                        st.rerun()
+                elif msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_bid = st.session_state["bundle_id"]
                     _render_kpi_strip(cur_b)
@@ -810,7 +1325,7 @@ if active_ws == WORKSPACES[0]:
                         enable_click_aoi=False,
                     )
 
-    user_input = st.chat_input("Vprašajte npr.: »Analiziraj teren, osončenost in omejitve v občini Šempeter–Vrtojba« ...")
+    user_input = st.chat_input("Vprašajte npr.: »Izvedi večkriterijsko analizo primernosti za Šempeter–Vrtojba« ...")
     prompt_to_run = st.session_state.pop("pending_prompt", None) or user_input
 
     if prompt_to_run:
@@ -834,6 +1349,7 @@ if active_ws == WORKSPACES[0]:
                 exec_res = execute_geonaselje_plan(
                     route,
                     active_bundle=st.session_state["spatial_bundle"],
+                    active_mcda=st.session_state["mcda_result"],
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
                     default_resolution_m=float(st.session_state["aoi_resolution_m"]),
@@ -850,10 +1366,14 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["aoi_label"] = mg_new["municipality_label"]
                     st.session_state["aoi_municipality_key"] = mg_new["municipality_key"]
 
+                if exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None:
+                    _sync_mcda_state_from_result(exec_res["mcda_result"])
+
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
                     route,
                     bundle=exec_res["bundle"],
+                    mcda_result=exec_res.get("mcda_result"),
                     module_note=exec_res.get("module_note", ""),
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
@@ -871,9 +1391,10 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"]}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False}
 
             show_bundle = exec_res.get("bundle") is not None
+            show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
             st.session_state["chat_messages"].append(
                 {
                     "role": "assistant",
@@ -883,6 +1404,7 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": reply.get("failover_note", ""),
                     "focus_layer": reply.get("focus_layer", "solar_index"),
                     "show_bundle": show_bundle,
+                    "show_mcda": show_mcda,
                 }
             )
             st.rerun()
@@ -994,32 +1516,36 @@ elif active_ws == WORKSPACES[1]:
         st.dataframe(prov_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------------------------
-# WORKSPACE 3: ⚖️ 3. Večkriterijska analiza (MCDA) — Part 2 Preview
+# WORKSPACE 3: ⚖️ 3. Večkriterijska analiza (MCDA) — Live Interactive Studio
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[2]:
-    st.markdown(
-        """
-        <div class="gn-card">
-          <span class="gn-badge gn-badge-teal">Pripravljeno za 2. del</span>
-          <h3 style="margin-top:0.55rem;">⚖️ Večkriterijska analiza primernosti prostora (MCDA)</h3>
-          <p style="color:#475569;font-size:0.93rem;">
-            Ta delovni prostor bo združil vse naložene dejavnike na enotni mreži <strong>D96/TM (EPSG:3794)</strong>
-            v interaktivni model primernosti za gradnjo stanovanjskih naselij (0–100):
-          </p>
-          <ul style="color:#334155;font-size:0.9rem;line-height:1.6;">
-            <li><strong>Trde omejitve (maske izključitve):</strong> poplavna območja, visoka plazljivost, vodne površine, obstoječe stavbe, ekstremni nakloni.</li>
-            <li><strong>Interaktivne uteži kriterijev:</strong> naklon terena, osončenost, bližina cest, bližina javnih storitev, pokrovnost tal (gozd / kmetijska zemljišča).</li>
-            <li><strong>Samodejno izločanje optimalnih kandidatnih območij</strong> z izračunom površine [ha] in oceno števila parcel.</li>
-          </ul>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if active_bundle is not None:
-        st.success(
-            f"Prostorski dejavniki za **{active_bundle['master_grid']['municipality_label']}** "
-            f"so že naloženi v D96/TM ({active_bundle['master_grid']['resolution_m']:.0f} m) in pripravljeni za MCDA."
+    if active_bundle is None:
+        st.markdown(
+            f"""
+            <div class="gn-card">
+              <h3>⚖️ Večkriterijska analiza primernosti prostora (MCDA)</h3>
+              <p style="color:#475569;font-size:0.93rem;margin-bottom:0.2rem;">
+                Za izračun primernosti prostora v <strong>D96/TM (EPSG:3794)</strong> in iskanje najboljših
+                kandidatnih lokacij najprej naložite prostorske podatke za izbrano občino
+                (<strong>{st.session_state['aoi_label']}</strong>).
+              </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
+        if st.button("🚀 Naloži podatke za trenutno občino in zaženi MCDA", type="primary"):
+            _trigger_load_spatial_bundle(
+                lat=float(st.session_state["aoi_lat"]),
+                lon=float(st.session_state["aoi_lon"]),
+                radius_m=int(st.session_state["aoi_radius_m"]),
+                resolution_m=int(st.session_state["aoi_resolution_m"]),
+                municipality_key=st.session_state["aoi_municipality_key"],
+                place_label=str(st.session_state["aoi_label"]),
+                uploaded_files=uploaded_files,
+            )
+            st.rerun()
+    else:
+        _render_mcda_workspace_studio(active_bundle)
 
 # ---------------------------------------------------------------------------
 # WORKSPACE 4: 🏛️ 4. Primerjava z OPN — Part 3 Preview

@@ -24,6 +24,14 @@ from typing import Any, Callable
 
 import requests
 
+from mcda_primernost import (
+    CRITERIA_KEYS,
+    CRITERIA_META,
+    DEFAULT_CONSTRAINTS,
+    DEFAULT_WEIGHTS,
+    MCDA_PRESETS,
+    run_mcda_analysis,
+)
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
@@ -442,15 +450,18 @@ Analyze the user's message, conversation context, and currently loaded municipal
   "place_name": "<Slovenian municipality/town name if mentioned, else empty string>",
   "radius_m": <integer 1000..5000 or null if not specified>,
   "focus_layer": "elevation_m" | "slope_deg" | "aspect_deg" | "solar_index" | "ndvi" | "worldcover" | "dist_roads_m" | "dist_services_m" | "flood_hazard_score" | "landslide_hazard_score" | "rgb",
+  "preset_name": "balanced" | "solar_safety" | "compact_city" | "forest_protection" | null,
+  "weights_override": {"slope": number, "solar": number, "roads": number, "services": number, "utilities": number, "landcover": number, "hazards": number} or {},
+  "constraints_override": {"exclude_forest": boolean, "max_slope_deg": number} or {},
   "language": "sl" | "en"
 }
 
 Routing rules:
-- "load_spatial_factors": User asks to load, inspect, or analyze terrain, elevation, slope, solar exposure, vegetation/land cover, roads/services accessibility, or flood/landslide constraints for a Slovenian location (e.g., Šempeter–Vrtojba, Ravne na Koroškem, Nova Gorica, Ljubljana, etc.), OR asks about a DIFFERENT place than the currently loaded one.
-- "run_mcda": User explicitly asks for multi-criteria suitability scoring (MCDA / večkriterijska analiza / primernost za novo stanovanjsko naselje / najboljše lokacije).
+- "load_spatial_factors": User asks to load, inspect, or analyze individual factors (terrain, elevation, slope, solar exposure, vegetation/land cover, roads/services accessibility, or flood/landslide constraints) without asking for combined suitability ranking.
+- "run_mcda": User asks for multi-criteria suitability analysis, finding the best locations for a new residential neighborhood, adjusting weights, or excluding forests/slopes and recalculating suitability (MCDA / večkriterijska analiza / primernost / najboljše lokacije / izključi gozdove).
 - "compare_opn": User asks to compare results against municipal zoning (OPN / namenska raba prostora / stavbna zemljišča).
 - "model_3d": User asks to generate a 3D neighborhood layout, buildings, parcels, or 3D visualization (3D zasnova naselja / 3D model / postavitev stavb).
-- "chat_qa": User asks a conceptual/methodological question OR asks a follow-up question about the ALREADY loaded municipality without requesting new data or another town.
+- "chat_qa": User asks a conceptual/methodological question OR asks a follow-up question about the ALREADY loaded municipality/results without requesting new data or recalculation.
 
 Return ONLY valid JSON without markdown code fences or commentary.
 """
@@ -493,6 +504,57 @@ def _extract_radius_m(norm_msg: str) -> int | None:
     return None
 
 
+def _extract_mcda_overrides_local(norm_msg: str) -> tuple[str | None, dict[str, float], dict[str, Any]]:
+    """Extract optional MCDA scenario preset, boosted criterion weights, and constraint overrides."""
+    preset_name: str | None = None
+    weights_override: dict[str, float] = {}
+    constraints_override: dict[str, Any] = {}
+
+    # Detect exclusion / constraint directives
+    if any(k in norm_msg for k in ("izkljuci gozd", "izkljuciti gozd", "brez gozd", "ohrani gozd", "varstvo gozd", "preserve forest", "exclude forest")):
+        constraints_override["exclude_forest"] = True
+        preset_name = "forest_protection"
+    elif any(k in norm_msg for k in ("vkljuci gozd", "dovoljuj gozd", "include forest")):
+        constraints_override["exclude_forest"] = False
+
+    m_slope = re.search(r"(?:naklon|slope)[^0-9]{0,18}(\d{1,2})\s*(?:°|stopinj|deg)?", norm_msg)
+    if m_slope:
+        slp_v = float(m_slope.group(1))
+        if 5.0 <= slp_v <= 35.0:
+            constraints_override["max_slope_deg"] = slp_v
+
+    # Detect explicit scenario presets
+    if any(k in norm_msg for k in ("kompaktn", "blizina storit", "mesto in storit")):
+        preset_name = preset_name or "compact_city"
+    elif any(k in norm_msg for k in ("soncna lega", "soncn", "varnost pred poplav")) and "poudarek" not in norm_msg:
+        preset_name = preset_name or "solar_safety"
+    elif any(k in norm_msg for k in ("uravnotez", "trajnostn")):
+        preset_name = preset_name or "balanced"
+
+    # Detect weight emphasis cues ("večji poudarek na ...", "pomembna je ...", "prednost ...")
+    has_emphasis = any(
+        k in norm_msg
+        for k in ("poudar", "pomembn", "utez", "prednost", "vecj", "fokus", "weight", "priorit", "focus", "more")
+    )
+    if has_emphasis:
+        if any(k in norm_msg for k in ("osoncen", "sonc", "solar", "jug")):
+            weights_override["solar"] = 32.0
+        if any(k in norm_msg for k in ("poplav", "plaz", "varnost", "nevarn", "hazard", "flood")):
+            weights_override["hazards"] = 30.0
+        if any(k in norm_msg for k in ("storite", "storitv", "sola", "vrtec", "trgovin", "service")):
+            weights_override["services"] = 30.0
+        if any(k in norm_msg for k in ("cest", "promet", "dostop", "road")):
+            weights_override["roads"] = 28.0
+        if any(k in norm_msg for k in ("naklon", "ravn", "slope", "flat")):
+            weights_override["slope"] = 30.0
+        if any(k in norm_msg for k in ("komunal", "pozidav", "infrastruktur", "utilit")):
+            weights_override["utilities"] = 25.0
+        if any(k in norm_msg for k in ("gozd", "narav", "vegetac", "raba tal", "landcover")):
+            weights_override["landcover"] = 25.0
+
+    return preset_name, weights_override, constraints_override
+
+
 def _extract_place_from_message(message: str) -> dict[str, Any] | None:
     """Detect a Slovenian municipality or town mentioned in a natural-language prompt."""
     norm = _normalize_ascii(message)
@@ -516,7 +578,6 @@ def _extract_place_from_message(message: str) -> dict[str, Any] | None:
             "default_radius_m": int(preset["default_radius_m"]),
         }
 
-    # Try capturing capitalized place after Slovenian prepositions (v, na, za, pri, občini)
     m = re.search(
         r"\b(?:v\s+obcini|za\s+obcino|obcina|obcini|v|na|za|pri|in|for)\s+([A-ZČŠŽ][a-zčšžA-ZČŠŽ\-–]+(?:\s+(?:na|pri|ob|v|pod|nad)\s+[A-ZČŠŽ][a-zčšžA-ZČŠŽ\-–]+|\s+[A-ZČŠŽ][a-zčšžA-ZČŠŽ\-–]+)?)",
         str(message or ""),
@@ -541,9 +602,11 @@ def _route_geonaselje_local(
     norm = _normalize_ascii(message)
     focus_layer = _detect_focus_layer(norm)
     radius_m = _extract_radius_m(norm)
+    preset_name, weights_override, constraints_override = _extract_mcda_overrides_local(norm)
+
     lang = "en" if (
         any(w in norm.split() for w in ("analyze", "suitability", "housing", "slope", "solar", "explain", "what"))
-        and not any(w in norm for w in ("analizir", "primernost", "naselj", "obcin", "osoncen", "naklon", "kje", "kak"))
+        and not any(w in norm for w in ("analizir", "primernost", "naselj", "obcin", "osoncen", "naklon", "kje", "kak", "izkljuci"))
     ) else "sl"
 
     detected_place = _extract_place_from_message(message)
@@ -560,12 +623,28 @@ def _route_geonaselje_local(
         )
     )
 
-    # Determine action
+    mcda_triggers = (
+        "mcda",
+        "veckriterij",
+        "utez",
+        "primernost",
+        "novo stanovanjsko",
+        "novo naselj",
+        "najboljse lokacij",
+        "najprimernejs",
+        "kandidatn",
+        "izkljuci gozd",
+        "ponovno izracun",
+        "suitability",
+        "candidate site",
+        "best location",
+    )
+
     if any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij")):
         action = "model_3d"
     elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "primerj")):
         action = "compare_opn"
-    elif any(k in norm for k in ("mcda", "veckriterij", "utez", "primernost", "novo stanovanjsko", "najboljse lokacij", "suitability")):
+    elif any(k in norm for k in mcda_triggers) or bool(weights_override) or ("exclude_forest" in constraints_override):
         action = "run_mcda"
     elif any(
         k in norm
@@ -582,6 +661,7 @@ def _route_geonaselje_local(
             "poplav",
             "plaz",
             "infrastruktur",
+            "storite",
             "storitv",
             "cest",
             "omejitv",
@@ -591,7 +671,6 @@ def _route_geonaselje_local(
             "load",
         )
     ):
-        # If the user asks a follow-up question about an ALREADY loaded place without asking to reload/switch:
         is_question_about_loaded = (
             same_place_loaded
             and detected_place is None
@@ -611,6 +690,9 @@ def _route_geonaselje_local(
         "place_name": place_name,
         "radius_m": radius_m,
         "focus_layer": focus_layer,
+        "preset_name": preset_name,
+        "weights_override": weights_override,
+        "constraints_override": constraints_override,
         "language": lang,
         "router_engine": "local",
         "used_model": "Lokalni usmerjevalnik",
@@ -661,7 +743,7 @@ def route_geonaselje_message(
         "contents": [{"role": "user", "parts": [{"text": user_ctx}]}],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 512,
+            "maxOutputTokens": 600,
             "responseMimeType": "application/json",
         },
     }
@@ -675,7 +757,6 @@ def route_geonaselje_message(
             timeout=20,
         )
         raw_txt = res["text"].strip()
-        # Strip accidental markdown fences
         raw_txt = re.sub(r"^```(?:json)?\s*", "", raw_txt)
         raw_txt = re.sub(r"\s*```$", "", raw_txt)
         parsed = json.loads(raw_txt)
@@ -701,6 +782,24 @@ def route_geonaselje_message(
         except Exception:
             rad_int = local_route["radius_m"]
 
+        preset_raw = parsed.get("preset_name")
+        preset_name = preset_raw if preset_raw in MCDA_PRESETS else local_route["preset_name"]
+
+        w_over = dict(local_route["weights_override"])
+        if isinstance(parsed.get("weights_override"), dict):
+            for k, v in parsed["weights_override"].items():
+                if k in CRITERIA_KEYS and v is not None:
+                    try:
+                        w_over[k] = max(0.0, float(v))
+                    except Exception:
+                        pass
+
+        c_over = dict(local_route["constraints_override"])
+        if isinstance(parsed.get("constraints_override"), dict):
+            for k, v in parsed["constraints_override"].items():
+                if k in DEFAULT_CONSTRAINTS and v is not None:
+                    c_over[k] = v
+
         lang = "en" if str(parsed.get("language") or "sl").lower().startswith("en") else "sl"
 
         return {
@@ -709,6 +808,9 @@ def route_geonaselje_message(
             "place_name": resolved_place["name"] if resolved_place else local_route["place_name"],
             "radius_m": rad_int,
             "focus_layer": focus_layer,
+            "preset_name": preset_name,
+            "weights_override": w_over,
+            "constraints_override": c_over,
             "language": lang,
             "router_engine": "gemini",
             "used_model": res["used_model"],
@@ -720,31 +822,34 @@ def route_geonaselje_message(
 
 
 # ---------------------------------------------------------------------------
-# GeoNaselje 3D Plan Executor
+# GeoNaselje 3D Plan Executor (Spatial Factors + Full MCDA Orchestration)
 # ---------------------------------------------------------------------------
 def execute_geonaselje_plan(
     route: dict[str, Any],
     *,
     active_bundle: dict[str, Any] | None = None,
+    active_mcda: dict[str, Any] | None = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
     default_resolution_m: float | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute a routed GeoNaselje 3D action, loading D96/TM spatial factors when needed."""
+    """Execute a routed GeoNaselje 3D action (loading D96/TM spatial factors and/or running MCDA)."""
     action = str(route.get("action") or "chat_qa")
     place = route.get("place")
 
     if action == "chat_qa":
         return {
             "bundle": active_bundle,
+            "mcda_result": active_mcda,
             "loaded_new": False,
+            "ran_mcda": False,
             "action": action,
             "focus_layer": route.get("focus_layer", "solar_index"),
             "module_note": "",
         }
 
-    # Determine whether we already have the exact requested municipality loaded
+    # Reuse active_bundle if same municipality & radius are already loaded
     need_load = active_bundle is None
     if not need_load and place is not None:
         cur_name = str(active_bundle.get("master_grid", {}).get("municipality_label") or "")
@@ -780,12 +885,38 @@ def execute_geonaselje_plan(
         )
         loaded_new = True
 
+    mcda_result = active_mcda if not loaded_new else None
+    ran_mcda = False
     module_note = ""
-    if action == "run_mcda":
-        module_note = (
-            "Prostorski dejavniki v D96/TM so pripravljeni za večkriterijsko vrednotenje (MCDA). "
-            "Polni interaktivni utežni model MCDA (2. del) bo neposredno uporabil te naložene sloje."
+
+    if action == "run_mcda" and bundle is not None:
+        if progress_cb is not None:
+            try:
+                progress_cb(0.92, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
+            except Exception:
+                pass
+        preset_key = route.get("preset_name") or "balanced"
+        preset = MCDA_PRESETS.get(preset_key, MCDA_PRESETS["balanced"])
+        weights = dict(preset["weights"])
+        for k, v in (route.get("weights_override") or {}).items():
+            if k in CRITERIA_KEYS:
+                weights[k] = float(v)
+
+        constraints = dict(preset["constraints"])
+        for k, v in (route.get("constraints_override") or {}).items():
+            if k in DEFAULT_CONSTRAINTS:
+                constraints[k] = v
+
+        mcda_result = run_mcda_analysis(
+            bundle,
+            weights=weights,
+            constraints=constraints,
+            min_area_ha=1.0,
+            min_score=70.0,
+            top_n=5,
+            preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
         )
+        ran_mcda = True
     elif action == "compare_opn":
         module_note = (
             "Prostorski dejavniki so naloženi. Primerjava z občinskim OPN in namensko rabo prostora "
@@ -799,7 +930,9 @@ def execute_geonaselje_plan(
 
     return {
         "bundle": bundle,
+        "mcda_result": mcda_result,
         "loaded_new": loaded_new,
+        "ran_mcda": ran_mcda,
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -813,9 +946,14 @@ _GEONASELJE_NARRATIVE_PROMPT = """Si vrhunski slovenski geodet in urbanist v apl
 
 Pravila pisanja odgovora:
 1. Piši jasno, strokovno, jedrnato in strukturirano v **slovenščini** (razen če uporabnik piše v angleščini).
-2. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `flood_hazard_score`, `master_grid`, `elevation_m`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze (npr. *indeks osončenosti*, *oddaljenost od javnih storitev*, *poplavna nevarnost*, *digitalni model reliefa*).
-3. Vedno navedi konkretne izmerjene vrednosti iz podanega povzetka (nadmorska višina, povprečni naklon, delež gradbeno ugodnih naklonov do 12°, osončenost, dostopnost cest in javnih storitev, naravne omejitve) ter jasno označi, ali gre za uradni sloj ali informativni model.
-4. Struktura odgovora naj bo pregledna (kratka uvodna ocena, 3–4 ključne alineje z izmerjenimi dejstvi in kratko urbanistično priporočilo za naslednji korak).
+2. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `flood_hazard_score`, `suitability_score`, `exclude_forest`, `master_grid`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze.
+3. Ko so podani rezultati večkriterijske analize (MCDA), jasno predstavi:
+   - uporabljene uteži kriterijev (v %),
+   - trde omejitve (masko izključitve) in koliko hektarjev izključi posamezna omejitev,
+   - natančne površine razredov primernosti (ha in % območja v D96/TM),
+   - primerjavo najboljših kandidatnih območij (#1 do #5: površina, ocena, naklon, osončenost, oddaljenost do cest in storitev),
+   - metodološko opombo o izvoru podatkov (uradni sloji vs. avtomatski satelitski/DEM/OSM modeli).
+4. Struktura odgovora naj bo pregledna, z jasnimi naslovi in kratkim urbanističnim priporočilom za naslednji korak.
 """
 
 
@@ -829,12 +967,57 @@ def _fmt_num(val: Any, digits: int = 1, unit: str = "") -> str:
         return "ni podatka"
 
 
-def _build_bundle_context_text(bundle: dict[str, Any] | None) -> str:
+def _build_mcda_context_text(mcda_result: dict[str, Any] | None) -> str:
+    if not isinstance(mcda_result, dict) or not mcda_result.get("summary"):
+        return ""
+    s = mcda_result["summary"]
+    wpct = mcda_result.get("weights_pct") or {}
+    weights_str = ", ".join(f"{CRITERIA_META[k]['short_sl']}: {wpct.get(k, 0):.1f} %" for k in CRITERIA_KEYS)
+
+    excl_lines = [
+        f"  - {b['label_sl']}: {b['area_ha']:.1f} ha ({b['pct_aoi']:.1f} %)"
+        for b in (mcda_result.get("exclusion_breakdown") or [])
+        if b.get("enabled")
+    ]
+    cls_lines = [
+        f"  - {c['label_sl']}: {c['area_ha']:.1f} ha ({c['pct_aoi']:.1f} %)"
+        for c in (mcda_result.get("class_areas") or [])
+    ]
+    cand_lines = []
+    for c in (mcda_result.get("candidate_sites") or [])[:5]:
+        cand_lines.append(
+            f"  - {c['label']}: površina {c['area_ha']:.2f} ha, povprečna ocena {c['mean_score']:.1f}/100 "
+            f"(maks. {c['max_score']:.1f}), naklon {_fmt_num(c.get('mean_slope_deg'), 1, '°')}, "
+            f"osončenost {_fmt_num(c.get('mean_solar_index'), 1)}/100, "
+            f"oddaljenost do cest {_fmt_num(c.get('mean_dist_roads_m'), 0, 'm')}, "
+            f"oddaljenost do storitev {_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}"
+        )
+
+    return (
+        "\nREZULTATI VEČKRITERIJSKE ANALIZE PRIMERNOSITI (MCDA, D96/TM):\n"
+        f"Uporabljene uteži: {weights_str}\n"
+        f"Skupaj izključeno: {s['excluded_ha']:.1f} ha ({s['excluded_pct']:.1f} % območja)\n"
+        + ("Posamezne trde omejitve:\n" + "\n".join(excl_lines) + "\n" if excl_lines else "")
+        + "Razredi primernosti (površine v D96/TM):\n"
+        + "\n".join(cls_lines)
+        + f"\nPovprečna ocena primernosti neizključenega prostora: {s['mean_score']:.1f} / 100\n"
+        + (
+            "Najboljša kandidatna območja za novo stanovanjsko naselje:\n" + "\n".join(cand_lines) + "\n"
+            if cand_lines
+            else "Nobeno povezano območje ne dosega minimalne zahtevane površine.\n"
+        )
+    )
+
+
+def _build_bundle_context_text(
+    bundle: dict[str, Any] | None,
+    mcda_result: dict[str, Any] | None = None,
+) -> str:
     if not isinstance(bundle, dict) or not bundle.get("master_grid"):
         return "Trenutno ni naloženega nobenega prostorskega območja."
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
-    return (
+    base = (
         f"Območje: {mg.get('municipality_label')} ({mg.get('mode_label_sl')})\n"
         f"Koordinatni sistem: D96/TM (EPSG:3794), ločljivost mreže: {mg.get('resolution_m'):.0f} m, "
         f"površina območja: {_fmt_num(st.get('area_ha'), 1, 'ha')}\n"
@@ -858,11 +1041,14 @@ def _build_bundle_context_text(bundle: dict[str, Any] | None) -> str:
         f"Plazljivost ({bundle.get('landslide_provenance')}): "
         f"{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')} površine s povišanim tveganjem\n"
     )
+    return base + _build_mcda_context_text(mcda_result)
 
 
 def _generate_local_geonaselje_reply(
     route: dict[str, Any],
     bundle: dict[str, Any] | None,
+    *,
+    mcda_result: dict[str, Any] | None = None,
     module_note: str = "",
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
@@ -871,13 +1057,63 @@ def _generate_local_geonaselje_reply(
             "### Dobrodošli v GeoNaselje 3D\n"
             "Izberite občino v levem meniju (npr. **Šempeter–Vrtojba** ali **Ravne na Koroškem**) "
             "ali vnesite poljubno vprašanje o lokaciji v Sloveniji, pa bom samodejno pripravil "
-            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki."
+            "enotno metrično mrežo v **D96/TM (EPSG:3794)** z vsemi prostorskimi dejavniki in MCDA analizo."
         )
 
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
     place = mg.get("municipality_label", "Izbrano območje")
 
+    if isinstance(mcda_result, dict) and mcda_result.get("summary"):
+        s = mcda_result["summary"]
+        wpct = mcda_result["weights_pct"]
+        weights_str = ", ".join(f"**{CRITERIA_META[k]['short_sl']}** {wpct[k]:.0f} %" for k in CRITERIA_KEYS)
+        cands = mcda_result.get("candidate_sites") or []
+        excl_active = [b for b in mcda_result.get("exclusion_breakdown", []) if b.get("enabled") and b["area_ha"] > 0]
+        excl_str = ", ".join(f"{b['label_sl']} ({b['area_ha']:.1f} ha)" for b in excl_active[:4]) or "ni večjih izključitev"
+
+        lines = [
+            f"### Večkriterijska analiza primernosti (MCDA): {place}",
+            (
+                f"Analiza je bila izvedena v uradnem koordinatnem sistemu **D96/TM (EPSG:3794)** "
+                f"(ločljivost **{mg.get('resolution_m', 10):.0f} m**, površina **{s['total_area_ha']:.1f} ha**)."
+            ),
+            "",
+            f"- **Uporabljene uteži kriterijev:** {weights_str}.",
+            f"- **Trde omejitve (maska izključitve):** Skupaj izključenih **{s['excluded_ha']:.1f} ha** (**{s['excluded_pct']:.1f} %** območja) — glavni razlogi: {excl_str}.",
+            (
+                f"- **Razredi primernosti:** Najprimernejše površine (Razred 5, ≥ 80) obsegajo **{s['class5_ha']:.1f} ha** "
+                f"(**{s['class5_pct']:.1f} %**), zelo primerne (Razred 4, 65–80) pa **{s['class4_ha']:.1f} ha** "
+                f"(**{s['class4_pct']:.1f} %**). Povprečna ocena neizključenega prostora znaša **{s['mean_score']:.1f} / 100**."
+            ),
+        ]
+
+        if cands:
+            lines.append("")
+            lines.append("#### Najboljša kandidatna območja za novo stanovanjsko naselje")
+            for c in cands[:5]:
+                lines.append(
+                    f"- **{c['label']}:** **{c['area_ha']:.2f} ha**, povprečna ocena **{c['mean_score']:.1f} / 100**, "
+                    f"naklon **{_fmt_num(c.get('mean_slope_deg'), 1, '°')}**, osončenost **{_fmt_num(c.get('mean_solar_index'), 0)}/100**, "
+                    f"oddaljenost do cest **{_fmt_num(c.get('mean_dist_roads_m'), 0, 'm')}**, "
+                    f"do javnih storitev **{_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}**."
+                )
+        else:
+            lines.append("")
+            lines.append("> Nobeno povezano območje ne presega minimalne površine; v zavihku **3. MCDA** lahko prilagodite uteži ali prag površine.")
+
+        lines.extend(
+            [
+                "",
+                (
+                    f"*Metodološka opomba:* Model reliefa temelji na **{bundle.get('dem_source')}**, "
+                    f"poplavna nevarnost na **{bundle.get('flood_provenance')}**, plazljivost pa na **{bundle.get('landslide_provenance')}**."
+                ),
+            ]
+        )
+        return "\n".join(lines)
+
+    # Standard Part 1 spatial factors report
     lines = [
         f"### Prostorska ocena območja: {place}",
         (
@@ -918,8 +1154,8 @@ def _generate_local_geonaselje_reply(
         lines.extend(
             [
                 "",
-                "Na spodnjem interaktivnem zemljevidu lahko preklapljate med vsemi prostorskimi dejavniki, "
-                "ali pa v zavihku **Podatki in Dejavniki** podrobneje pregledate vire podatkov in naložite uradne sloje (ARSO LiDAR, DRSV, GeoZS, OPN).",
+                "Nadaljujte z vprašanjem za **večkriterijsko analizo primernosti (MCDA)** (npr. *»Poišči najboljše lokacije za novo naselje«*) "
+                "ali odprite zavihek **⚖️ 3. Večkriterijska analiza (MCDA)** za interaktivno prilagajanje uteži.",
             ]
         )
 
@@ -931,6 +1167,7 @@ def generate_geonaselje_reply(
     route: dict[str, Any],
     *,
     bundle: dict[str, Any] | None = None,
+    mcda_result: dict[str, Any] | None = None,
     module_note: str = "",
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
@@ -941,7 +1178,12 @@ def generate_geonaselje_reply(
     keys = get_gemini_api_keys(free_key=free_api_key, paid_key=paid_api_key)
     if not (keys["has_free"] or keys["has_paid"]):
         return {
-            "reply_md": _generate_local_geonaselje_reply(route, bundle, module_note=module_note),
+            "reply_md": _generate_local_geonaselje_reply(
+                route,
+                bundle,
+                mcda_result=mcda_result,
+                module_note=module_note,
+            ),
             "used_model": "Lokalni analizator (brez API ključa)",
             "api_tier": None,
             "failover_note": "",
@@ -949,7 +1191,7 @@ def generate_geonaselje_reply(
             "focus_layer": route.get("focus_layer", "solar_index"),
         }
 
-    ctx_text = _build_bundle_context_text(bundle)
+    ctx_text = _build_bundle_context_text(bundle, mcda_result=mcda_result)
     note_block = f"\nDodatna opomba sistema: {module_note}" if module_note else ""
     recent_hist = ""
     if history:
@@ -992,7 +1234,12 @@ def generate_geonaselje_reply(
         }
     except Exception:
         return {
-            "reply_md": _generate_local_geonaselje_reply(route, bundle, module_note=module_note),
+            "reply_md": _generate_local_geonaselje_reply(
+                route,
+                bundle,
+                mcda_result=mcda_result,
+                module_note=module_note,
+            ),
             "used_model": "Lokalni analizator (API nedosegljiv)",
             "api_tier": None,
             "failover_note": "Gemini API trenutno ni dosegljiv → uporabljen lokalni povzetek.",
