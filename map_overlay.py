@@ -285,6 +285,7 @@ def raster_to_map_overlay_png(
     fixed_ranges: Sequence[tuple[float, float]] | None = None,
     max_width: int = 1800,
     discrete_rgba_map: dict[int, tuple[int, int, int, int]] | None = None,
+    transparent_below: float | None = None,
 ) -> tuple[str, list[list[float]]]:
     """Reproject a visualization copy of a geodetic raster to EPSG:4326 and encode as RGBA PNG.
 
@@ -421,7 +422,8 @@ def raster_to_map_overlay_png(
     cmap = matplotlib.colormaps[cmap_name]
     rgba_f = cmap(norm)  # (H, W, 4) in [0, 1]
     rgba = np.clip(np.round(rgba_f * 255.0), 0, 255).astype(np.uint8)
-    rgba[..., 3] = np.where(finite, 255, 0).astype(np.uint8)
+    visible = finite & (vals >= np.float32(transparent_below)) if transparent_below is not None else finite
+    rgba[..., 3] = np.where(visible, 255, 0).astype(np.uint8)
     rgba = _orient_north_up(rgba, y_coords)
     data_uri = _encode_rgba_to_data_uri(rgba, max_width=max_width, discrete=False)
     return data_uri, [[float(south), float(west)], [float(north), float(east)]]
@@ -505,17 +507,25 @@ def render_diverging_change_overlay(
 
 
 def build_horizontal_colorbar_html(
-    cmap_name: str,
-    vmin: float,
-    vmax: float,
+    cmap_name: str = "viridis",
+    vmin: float = 0.0,
+    vmax: float = 100.0,
     *,
     label: str = "",
+    title: str = "",
     units: str = "",
+    unit: str = "",
+    ticks: Sequence[float] | None = None,
     discrete_items: Sequence[tuple[str, str]] | None = None,
 ) -> str:
-    """Build a crisp cartographic horizontal legend HTML bar for the slippy map."""
-    safe_label = str(label).replace("<", "&lt;").replace(">", "&gt;")
-    unit_str = f" [{units}]" if units else ""
+    """Build a crisp cartographic horizontal legend HTML bar for the slippy map.
+
+    Accepts both ``label``/``title`` and ``units``/``unit`` for full backward compatibility.
+    """
+    eff_label = str(label or title or "").strip()
+    eff_unit = str(units or unit or "").strip()
+    safe_label = eff_label.replace("<", "&lt;").replace(">", "&gt;")
+    unit_str = f" [{eff_unit}]" if eff_unit else ""
 
     if discrete_items:
         swatches = "".join(
@@ -545,6 +555,11 @@ def build_horizontal_colorbar_html(
     vmid = 0.5 * (float(vmin) + float(vmax))
     fmt = "{:.1f}" if abs(vmax - vmin) >= 5.0 else "{:.2f}"
 
+    if ticks:
+        tick_spans = "".join(f"<span>{fmt.format(float(t))}</span>" for t in ticks)
+    else:
+        tick_spans = f"<span>{fmt.format(vmin)}</span><span>{fmt.format(vmid)}</span><span>{fmt.format(vmax)}</span>"
+
     return (
         f'<div style="padding:8px 14px;margin:4px 0 8px 0;background:#FFFFFF;border:1px solid #CBD5E1;'
         f'border-radius:8px;border-left:4px solid #0F766E;">'
@@ -557,9 +572,7 @@ def build_horizontal_colorbar_html(
         f'border:1px solid #CBD5E1;"></div>'
         f'<div style="display:flex;justify-content:space-between;margin-top:3px;'
         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:#334155;">'
-        f'<span>{fmt.format(vmin)}</span>'
-        f'<span>{fmt.format(vmid)}</span>'
-        f'<span>{fmt.format(vmax)}</span>'
+        f'{tick_spans}'
         f'</div>'
         f'</div>'
     )

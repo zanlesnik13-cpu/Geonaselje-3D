@@ -2206,6 +2206,7 @@ def load_copernicus_dem(
             bbox=list(bbox_4326),
             crs=str(target_epsg),
             resolution=float(resolution),
+            resampling="bilinear",
             groupby="solar_day",
         )
         da = ds["data"].isel(time=0, drop=True).compute().astype(np.float32)

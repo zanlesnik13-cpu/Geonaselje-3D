@@ -55,7 +55,9 @@ from geodezija_crs import (
 from stac_loader import (
     get_stac_catalog,
     load_copernicus_dem,
+    load_landsat_scene,
     load_sentinel2_scene,
+    search_landsat,
     search_sentinel2,
 )
 
@@ -83,8 +85,9 @@ DATA_ROOT = REPO_ROOT / "data"
 
 TARGET_CRS = "EPSG:3794"
 OVERPASS_ENDPOINTS: tuple[str, ...] = (
-    "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 
 PROVENANCE_OFFICIAL_HAZARD = "Uradni sloj (DRSV / GeoZS)"
@@ -848,14 +851,16 @@ def load_terrain_and_solar(
             logger.warning("Failed to load local LiDAR DMR '%s': %s", local_lidar, exc)
 
     if elev_arr is None:
+        # Load Copernicus DEM at native 30 m (bilinear in odc.stac), then bicubic-resample onto 10 m master grid
+        # to completely eliminate blocky stair-stepped slope artifacts.
         dem_da = load_copernicus_dem(
             master_grid["bbox_4326"],
             target_epsg=TARGET_CRS,
-            resolution=min(30.0, max(10.0, float(master_grid["resolution_m"]))),
+            resolution=30.0,
         )
         if dem_da is not None:
-            elev_arr = align_raster_to_master(dem_da, master_grid, resampling="bilinear")
-            source_label = "Copernicus DEM GLO-30 (Planetary Computer)"
+            elev_arr = align_raster_to_master(dem_da, master_grid, resampling="cubic")
+            source_label = "Copernicus DEM GLO-30 (Planetary Computer, bicubic)"
             is_official = False
             native_res = 30.0
             del dem_da
@@ -885,14 +890,14 @@ def load_terrain_and_solar(
 
 
 # ---------------------------------------------------------------------------
-# 2. Satellite Vegetation (Sentinel-2 L2A) & Land Cover (ESA WorldCover 10 m)
+# 2. Satellite Vegetation (Sentinel-2 L2A / Landsat Fallback) & ESA WorldCover
 # ---------------------------------------------------------------------------
 def load_satellite_landcover(
     master_grid: dict[str, Any],
     *,
-    lookback_days: int = 240,
+    lookback_days: int = 180,
 ) -> dict[str, Any]:
-    """Load latest clear Sentinel-2 L2A (NDVI, NDBI, RGB) and ESA WorldCover 10 m on the master grid."""
+    """Load latest clear Sentinel-2 L2A (with Landsat C2 L2 fallback) and ESA WorldCover 10 m on the master grid."""
     h, w = int(master_grid["height"]), int(master_grid["width"])
     bbox_4326 = master_grid["bbox_4326"]
     res_m = float(master_grid["resolution_m"])
@@ -902,32 +907,32 @@ def load_satellite_landcover(
     rgb_ds: xr.Dataset | None = None
     s2_meta: dict[str, Any] = {"available": False, "date": None, "cloud_cover": None, "source": "Sentinel-2 L2A (ni scene)"}
 
-    # A. Latest clear Sentinel-2 L2A
+    # A. Latest clear Sentinel-2 L2A (180 d <30% cloud -> 365 d <65% cloud -> Landsat C2 L2 fallback)
     try:
         end_d = date.today()
-        start_d = end_d - timedelta(days=int(lookback_days))
-        groups, meta_df = search_sentinel2(
-            bbox_4326=bbox_4326,
-            start_date=start_d,
-            end_date=end_d,
-            max_cloud_cover=25.0,
-            limit=8,
-            min_coverage_pct=85.0,
-        )
-        if not groups:
-            groups, meta_df = search_sentinel2(
+        groups: list[Any] = []
+        meta_df = None
+        for days_back, max_cc, min_cov in (
+            (int(lookback_days), 30.0, 70.0),
+            (365, 65.0, 50.0),
+            (540, 80.0, 40.0),
+        ):
+            g_cand, m_cand = search_sentinel2(
                 bbox_4326=bbox_4326,
-                start_date=end_d - timedelta(days=400),
+                start_date=end_d - timedelta(days=days_back),
                 end_date=end_d,
-                max_cloud_cover=40.0,
-                limit=8,
-                min_coverage_pct=70.0,
+                max_cloud_cover=max_cc,
+                limit=10,
+                min_coverage_pct=min_cov,
             )
+            if g_cand:
+                groups, meta_df = g_cand, m_cand
+                break
+
         if groups:
-            # Prefer clearest among most recent scenes
             best_idx = 0
-            if not meta_df.empty and "cloud_cover" in meta_df.columns:
-                top_n = min(len(groups), 4)
+            if meta_df is not None and not meta_df.empty and "cloud_cover" in meta_df.columns:
+                top_n = min(len(groups), 5)
                 sub_cc = meta_df["cloud_cover"].iloc[:top_n].fillna(100.0)
                 best_idx = int(sub_cc.idxmin())
             chosen_group = groups[best_idx]
@@ -938,34 +943,90 @@ def load_satellite_landcover(
                 target_epsg=TARGET_CRS,
                 resolution=max(10.0, res_m),
             )
-            masked_ds = apply_scl_mask(s2_ds) if "SCL" in s2_ds else s2_ds
+            if "SCL" in s2_ds:
+                scl_res = apply_scl_mask(s2_ds)
+                masked_ds = scl_res[0] if isinstance(scl_res, tuple) else scl_res
+            else:
+                masked_ds = s2_ds
             ndvi_da = compute_index(masked_ds, "NDVI")
             ndbi_da = compute_index(masked_ds, "NDBI")
             ndvi_arr = align_raster_to_master(ndvi_da, master_grid, resampling="bilinear")
             ndbi_arr = align_raster_to_master(ndbi_da, master_grid, resampling="bilinear")
 
-            # Build aligned RGB Dataset for crisp map overlay
+            # If SCL masked out >90% of pixels (e.g., winter snow/thin cirrus), use unmasked S2 reflectance
+            if float(np.mean(np.isfinite(ndvi_arr))) < 0.10:
+                ndvi_arr = align_raster_to_master(compute_index(s2_ds, "NDVI"), master_grid, resampling="bilinear")
+                ndbi_arr = align_raster_to_master(compute_index(s2_ds, "NDBI"), master_grid, resampling="bilinear")
+
             rgb_vars = {}
             for b in ("B04", "B03", "B02"):
                 if b in s2_ds:
                     aligned_b = align_raster_to_master(s2_ds[b], master_grid, resampling="bilinear")
-                    rgb_vars[b] = make_master_dataarray(aligned_b, master_grid, name=b, units="reflectance")
+                    if np.any(np.isfinite(aligned_b)):
+                        rgb_vars[b] = make_master_dataarray(aligned_b, master_grid, name=b, units="reflectance")
             if len(rgb_vars) == 3:
                 rgb_ds = xr.Dataset(rgb_vars)
                 rgb_ds = rgb_ds.rio.write_crs(TARGET_CRS, inplace=False)
 
-            s2_date = str(s2_ds.attrs.get("acquisition_date") or (meta_df["date"].iloc[best_idx] if not meta_df.empty else ""))
-            s2_cc = float(meta_df["cloud_cover"].iloc[best_idx]) if (not meta_df.empty and "cloud_cover" in meta_df.columns) else None
-            s2_meta = {
-                "available": True,
-                "date": s2_date,
-                "cloud_cover": s2_cc,
-                "source": f"Sentinel-2 L2A ({s2_date})",
-            }
+            date_col = "date_str" if (meta_df is not None and "date_str" in meta_df.columns) else "date"
+            s2_date = str(
+                s2_ds.attrs.get("acquisition_date")
+                or (meta_df[date_col].iloc[best_idx] if meta_df is not None and not meta_df.empty and date_col in meta_df.columns else "")
+            )
+            s2_cc = float(meta_df["cloud_cover"].iloc[best_idx]) if (meta_df is not None and not meta_df.empty and "cloud_cover" in meta_df.columns) else None
+            if np.any(np.isfinite(ndvi_arr)):
+                s2_meta = {
+                    "available": True,
+                    "date": s2_date,
+                    "cloud_cover": s2_cc,
+                    "source": f"Sentinel-2 L2A ({s2_date})",
+                }
             del s2_ds, masked_ds
             gc.collect()
     except Exception as exc:
         logger.warning("Sentinel-2 L2A loading unavailable: %s", exc)
+
+    # A2. Automatic Landsat C2 L2 fallback if Sentinel-2 NDVI is empty
+    if not np.any(np.isfinite(ndvi_arr)):
+        try:
+            end_d = date.today()
+            ls_groups, ls_meta = search_landsat(
+                bbox_4326=bbox_4326,
+                start_date=end_d - timedelta(days=540),
+                end_date=end_d,
+                max_cloud_cover=50.0,
+                limit=6,
+                min_coverage_pct=50.0,
+            )
+            if ls_groups:
+                ls_ds = load_landsat_scene(
+                    ls_groups[0],
+                    bbox_4326=bbox_4326,
+                    bands=["B04", "B03", "B02", "B08", "B11"],
+                    target_epsg=TARGET_CRS,
+                    resolution=max(30.0, res_m),
+                )
+                if "B08" in ls_ds and "B04" in ls_ds:
+                    ndvi_arr = align_raster_to_master(compute_index(ls_ds, "NDVI"), master_grid, resampling="bilinear")
+                if "B11" in ls_ds and "B08" in ls_ds:
+                    ndbi_arr = align_raster_to_master(compute_index(ls_ds, "NDBI"), master_grid, resampling="bilinear")
+                if rgb_ds is None and all(b in ls_ds for b in ("B04", "B03", "B02")):
+                    rgb_vars = {
+                        b: make_master_dataarray(align_raster_to_master(ls_ds[b], master_grid, resampling="bilinear"), master_grid, name=b, units="reflectance")
+                        for b in ("B04", "B03", "B02")
+                    }
+                    rgb_ds = xr.Dataset(rgb_vars).rio.write_crs(TARGET_CRS, inplace=False)
+                ls_date_col = "date_str" if (ls_meta is not None and "date_str" in ls_meta.columns) else "date"
+                ls_date = str(
+                    ls_ds.attrs.get("acquisition_date")
+                    or (ls_meta[ls_date_col].iloc[0] if ls_meta is not None and not ls_meta.empty and ls_date_col in ls_meta.columns else "")
+                )
+                if np.any(np.isfinite(ndvi_arr)):
+                    s2_meta = {"available": True, "date": ls_date, "cloud_cover": None, "source": f"Landsat C2 L2 ({ls_date})"}
+                del ls_ds
+                gc.collect()
+        except Exception as exc:
+            logger.warning("Landsat C2 L2 fallback unavailable: %s", exc)
 
     # B. ESA WorldCover 10 m
     wc_arr = np.full((h, w), np.nan, dtype=np.float32)
@@ -979,7 +1040,6 @@ def load_satellite_landcover(
         )
         wc_items = list(wc_search.items())
         if wc_items:
-            # Prefer latest version (2021)
             wc_items.sort(key=lambda it: str(it.datetime or ""), reverse=True)
             latest_year = str(wc_items[0].datetime)[:4] if wc_items[0].datetime else ""
             same_year = [it for it in wc_items if not latest_year or str(it.datetime or "").startswith(latest_year)]
@@ -1025,34 +1085,122 @@ def load_satellite_landcover(
 # ---------------------------------------------------------------------------
 # 3. Automated OpenStreetMap Infrastructure & Public Services (Overpass API)
 # ---------------------------------------------------------------------------
+def _convert_osm06_elements(raw_elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert raw OSM 0.6 map.json elements (nodes + way node-ID refs) to inline-geometry elements."""
+    node_coords: dict[int, tuple[float, float]] = {}
+    out: list[dict[str, Any]] = []
+    for el in raw_elements:
+        if el.get("type") == "node":
+            nid = el.get("id")
+            lat_v = el.get("lat")
+            lon_v = el.get("lon")
+            if nid is not None and lat_v is not None and lon_v is not None:
+                node_coords[int(nid)] = (float(lat_v), float(lon_v))
+            if el.get("tags"):
+                out.append(el)
+
+    relevant_way_keys = ("highway", "building", "waterway", "natural", "amenity", "shop", "railway")
+    for el in raw_elements:
+        if el.get("type") != "way":
+            continue
+        tags = el.get("tags") or {}
+        if not any(k in tags for k in relevant_way_keys):
+            continue
+        nids = el.get("nodes") or []
+        geom = []
+        for nid in nids:
+            pt = node_coords.get(int(nid))
+            if pt is not None:
+                geom.append({"lat": pt[0], "lon": pt[1]})
+        if len(geom) >= 2:
+            out.append({"type": "way", "id": el.get("id"), "tags": tags, "geometry": geom})
+    return out
+
+
+def _fetch_osm06_map_json(
+    south: float, west: float, north: float, east: float, headers: dict[str, str]
+) -> list[dict[str, Any]] | None:
+    """Fetch OSM vector elements from official OSM CGImap 0.6/map.json (auto-tiling 2x2 if >50k nodes)."""
+    url = "https://api.openstreetmap.org/api/0.6/map.json"
+    bbox_param = f"{west:.5f},{south:.5f},{east:.5f},{north:.5f}"
+    resp = requests.get(url, params={"bbox": bbox_param}, headers=headers, timeout=20)
+    if resp.status_code == 200:
+        payload = resp.json()
+        if isinstance(payload, dict) and "elements" in payload:
+            return _convert_osm06_elements(payload["elements"])
+    if resp.status_code == 400:
+        # Bbox exceeded 50k nodes (dense urban area): split into 2x2 sub-bboxes
+        mid_lat = 0.5 * (south + north)
+        mid_lon = 0.5 * (west + east)
+        sub_boxes = [
+            (south, west, mid_lat, mid_lon),
+            (south, mid_lon, mid_lat, east),
+            (mid_lat, west, north, mid_lon),
+            (mid_lat, mid_lon, north, east),
+        ]
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[tuple[str, Any]] = set()
+        for s_b, w_b, n_b, e_b in sub_boxes:
+            r_sub = requests.get(
+                url,
+                params={"bbox": f"{w_b:.5f},{s_b:.5f},{e_b:.5f},{n_b:.5f}"},
+                headers=headers,
+                timeout=18,
+            )
+            if r_sub.status_code == 200:
+                p_sub = r_sub.json()
+                for el in _convert_osm06_elements(p_sub.get("elements") or []):
+                    key = (str(el.get("type")), el.get("id"))
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        merged.append(el)
+        if merged:
+            return merged
+    return None
+
+
 @_cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def _query_overpass_cached(south: float, west: float, north: float, east: float) -> dict[str, Any]:
-    """Query Overpass API (with automatic mirror fallback) for roads, buildings, services, and waterways."""
-    bbox_str = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"
-    ql = f"""
-[out:json][timeout:25];
+    """Fetch OSM roads, buildings, services, and waterways via fast OSM 0.6 CGImap API with Overpass mirrors fallback."""
+    headers = {"User-Agent": "GeoNaselje3D/1.0 (geodesy-research)", "Accept-Encoding": "gzip"}
+    last_err = ""
+
+    # 1. Primary: Official OpenStreetMap 0.6 CGImap API (fast ~2 s, no Overpass worker queue)
+    try:
+        els = _fetch_osm06_map_json(south, west, north, east, headers)
+        if els:
+            return {
+                "ok": True,
+                "endpoint": "https://api.openstreetmap.org/api/0.6/map.json",
+                "elements": els,
+                "error": "",
+            }
+    except Exception as exc:
+        last_err = f"osm06: {type(exc).__name__}"
+
+    # 2. Fallback: Overpass API mirrors with fast regex-light QL
+    bbox_str = f"{south:.5f},{west:.5f},{north:.5f},{east:.5f}"
+    ql = f"""[out:json][timeout:25];
 (
-  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"]({bbox_str});
+  way["highway"]({bbox_str});
   way["building"]({bbox_str});
-  way["waterway"~"^(river|stream|canal|drain)$"]({bbox_str});
+  way["waterway"]({bbox_str});
   way["natural"="water"]({bbox_str});
-  node["amenity"~"^(school|kindergarten|clinic|doctors|hospital|pharmacy|post_office|townhall|community_centre)$"]({bbox_str});
-  way["amenity"~"^(school|kindergarten|clinic|doctors|hospital|pharmacy|post_office|townhall|community_centre)$"]({bbox_str});
-  node["shop"~"^(supermarket|convenience|bakery)$"]({bbox_str});
+  node["amenity"]({bbox_str});
+  way["amenity"]({bbox_str});
+  node["shop"]({bbox_str});
   node["highway"="bus_stop"]({bbox_str});
   node["public_transport"="platform"]({bbox_str});
-  node["railway"~"^(station|halt)$"]({bbox_str});
+  node["railway"]({bbox_str});
 );
-out body geom;
-"""
-    last_err = ""
+out body geom;"""
     for url in OVERPASS_ENDPOINTS:
         try:
             resp = requests.post(
                 url,
                 data={"data": ql},
-                headers={"User-Agent": "GeoNaselje-3D/1.0"},
-                timeout=25,
+                headers=headers,
+                timeout=22,
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -1201,13 +1349,17 @@ def fetch_osm_infrastructure(
                         )
                     except Exception:
                         pass
-            elif "highway" in tags:
+            elif tags.get("highway") in {
+                "motorway", "trunk", "primary", "secondary", "tertiary",
+                "unclassified", "residential", "living_street", "service",
+                "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+            }:
                 try:
                     line_d96 = shapely_transform(to_d96, LineString(coords_wgs))
                     roads_d96.append(line_d96)
                 except Exception:
                     pass
-            elif "waterway" in tags or tags.get("natural") == "water":
+            elif tags.get("waterway") in {"river", "stream", "canal", "drain"} or tags.get("natural") == "water":
                 try:
                     if tags.get("natural") == "water" and len(coords_wgs) >= 3:
                         if coords_wgs[0] != coords_wgs[-1]:

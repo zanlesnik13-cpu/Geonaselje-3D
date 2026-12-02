@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
 from ai_pomocnik import (
@@ -281,6 +282,7 @@ LAYER_ORDER: list[str] = [
 def _init_session_state() -> None:
     defaults: dict[str, Any] = {
         "active_workspace": WORKSPACES[0],
+        "active_ws_pills": WORKSPACES[0],
         "selected_area_mode": "🏆 Šempeter–Vrtojba (Visoka podrobnost)",
         "selected_slovenia_preset": "Nova Gorica",
         "aoi_lat": MUNICIPALITY_PROFILES["sempeter_vrtojba"]["lat"],
@@ -357,6 +359,12 @@ def _sync_mcda_state_from_result(mcda_res: dict[str, Any]) -> None:
 
 _init_session_state()
 
+if "_jump_to_ws" in st.session_state:
+    _target_ws = st.session_state.pop("_jump_to_ws")
+    if _target_ws in WORKSPACES:
+        st.session_state["active_ws_pills"] = _target_ws
+        st.session_state["active_workspace"] = _target_ws
+
 
 # ---------------------------------------------------------------------------
 # Overlay Encoding & Map Rendering Helpers
@@ -419,6 +427,7 @@ def _get_cached_layer_overlay(
             max_width=1400,
         )
     else:
+        transp_thr = 5.0 if layer_key in {"flood_hazard_score", "landslide_hazard_score"} else None
         uri, bounds = raster_to_map_overlay_png(
             da,
             src_epsg="EPSG:3794",
@@ -427,6 +436,7 @@ def _get_cached_layer_overlay(
             vmin=vmin,
             vmax=vmax,
             max_width=1400,
+            transparent_below=transp_thr,
         )
 
     res = (uri, bounds, vmin, vmax)
@@ -573,14 +583,18 @@ def _render_interactive_factor_map(
             ).add_to(fg)
         fg.add_to(fmap)
 
-    map_ret = st_folium(
-        fmap,
-        height=470,
-        width=None,
-        use_container_width=True,
-        returned_objects=["last_clicked"] if enable_click_aoi else [],
-        key=f"{widget_prefix}_folium_{bundle_id}_{selected_layer}_{basemap}",
-    )
+    if enable_click_aoi:
+        map_ret = st_folium(
+            fmap,
+            height=480,
+            width=None,
+            use_container_width=True,
+            returned_objects=["last_clicked"],
+            key=f"{widget_prefix}_folium_{bundle_id}_{selected_layer}_{basemap}",
+        )
+    else:
+        components.html(fmap.get_root().render(), height=480, scrolling=False)
+        map_ret = None
 
     spec = SPATIAL_LAYER_SPECS[selected_layer]
     if spec.get("discrete"):
@@ -590,8 +604,8 @@ def _render_interactive_factor_map(
             cmap_name=str(spec["cmap"]),
             vmin=vmin,
             vmax=vmax,
-            title=spec["label"],
-            unit=spec["unit"],
+            label=spec["label"],
+            units=spec["unit"],
         )
         st.markdown(cbar_html, unsafe_allow_html=True)
 
@@ -871,14 +885,7 @@ def _render_mcda_map_fragment(
             ).add_to(fg_cands)
         fg_cands.add_to(fmap)
 
-    st_folium(
-        fmap,
-        height=470,
-        width=None,
-        use_container_width=True,
-        returned_objects=[],
-        key=f"{widget_prefix}_folium_{run_id}_{sel_layer}_{basemap}",
-    )
+    components.html(fmap.get_root().render(), height=480, scrolling=False)
 
     if sel_layer == "suitability_class":
         _render_mcda_class_legend()
@@ -1209,14 +1216,7 @@ def _render_opn_map_fragment(
                 ).add_to(fg_mcda)
             fg_mcda.add_to(fmap)
 
-    st_folium(
-        fmap,
-        height=470,
-        width=None,
-        use_container_width=True,
-        returned_objects=[],
-        key=f"{widget_prefix}_folium_{run_id}_{basemap}_{show_pins}",
-    )
+    components.html(fmap.get_root().render(), height=480, scrolling=False)
     _render_opn_legend()
 
 
@@ -1934,7 +1934,7 @@ st.markdown(
 chosen_ws = st.pills(
     "Delovni prostor",
     options=WORKSPACES,
-    default=st.session_state["active_workspace"],
+    key="active_ws_pills",
     label_visibility="collapsed",
 )
 if chosen_ws:
@@ -2001,7 +2001,7 @@ if active_ws == WORKSPACES[0]:
                     st.markdown("##### 📊 Primerjava zasnov (A, B, C)")
                     st.dataframe(cur_m3d["eval"]["comparison_df"], use_container_width=True, hide_index=True)
                     if st.button("🏙️ Odpri celoten 3D studio (Zavihek 5)", key=f"jump_3d_{m_idx}", type="primary"):
-                        st.session_state["active_workspace"] = WORKSPACES[4]
+                        st.session_state["_jump_to_ws"] = WORKSPACES[4]
                         st.rerun()
                 elif msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
@@ -2031,7 +2031,7 @@ if active_ws == WORKSPACES[0]:
                     qb1, qb2 = st.columns(2)
                     with qb1:
                         if st.button("🏛️ Odpri podrobno v 4. Primerjava z OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
-                            st.session_state["active_workspace"] = WORKSPACES[3]
+                            st.session_state["_jump_to_ws"] = WORKSPACES[3]
                             st.rerun()
                     with qb2:
                         png_bytes = render_geonaselje_print_map(
@@ -2068,7 +2068,7 @@ if active_ws == WORKSPACES[0]:
                             hide_index=True,
                         )
                     if st.button("⚖️ Prilagodi uteži v 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary"):
-                        st.session_state["active_workspace"] = WORKSPACES[2]
+                        st.session_state["_jump_to_ws"] = WORKSPACES[2]
                         st.rerun()
                 elif msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
