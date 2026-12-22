@@ -85,8 +85,9 @@ DATA_ROOT = REPO_ROOT / "data"
 
 TARGET_CRS = "EPSG:3794"
 OVERPASS_ENDPOINTS: tuple[str, ...] = (
-    "https://overpass.kumi.systems/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 
@@ -454,25 +455,276 @@ def geocode_slovenia_place(query: str, timeout: int = 8) -> dict[str, Any] | Non
     return None
 
 
+def _recommended_res_for_area_km2(area_km2: float) -> float:
+    """Choose a RAM-safe D96/TM grid resolution based on municipality area [km²]."""
+    if area_km2 <= 35.0:
+        return 10.0
+    if area_km2 <= 120.0:
+        return 20.0
+    if area_km2 <= 280.0:
+        return 30.0
+    return 40.0
+
+
+def _assemble_municipality_boundary_result(
+    raw_name: str,
+    geom_wgs: Any,
+    source: str,
+    query_hint: str = "",
+) -> dict[str, Any] | None:
+    """Reproject a WGS84 municipality Polygon/MultiPolygon to EPSG:3794 and build full metadata."""
+    from shapely.geometry import mapping as _shp_mapping
+
+    if geom_wgs is None or geom_wgs.is_empty:
+        return None
+    if geom_wgs.geom_type not in {"Polygon", "MultiPolygon"}:
+        return None
+    if not geom_wgs.is_valid:
+        geom_wgs = geom_wgs.buffer(0)
+
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+
+    geom_d96 = shapely_transform(to_d96, geom_wgs)
+    if not geom_d96.is_valid:
+        geom_d96 = geom_d96.buffer(0)
+    if geom_d96.is_empty or geom_d96.area < 50_000.0:  # < 5 ha is not a municipality
+        return None
+
+    # Gentle 5 m simplification for fast rendering & masking while preserving geodetic accuracy
+    geom_d96 = geom_d96.simplify(5.0, preserve_topology=True)
+    if not geom_d96.is_valid:
+        geom_d96 = geom_d96.buffer(0)
+
+    geom_wgs_clean = shapely_transform(to_wgs, geom_d96)
+    area_m2 = float(geom_d96.area)
+    area_ha = area_m2 / 10000.0
+    area_km2 = area_ha / 100.0
+
+    min_e, min_n, max_e, max_n = [float(v) for v in geom_d96.bounds]
+    min_lon, min_lat, max_lon, max_lat = [float(v) for v in geom_wgs_clean.bounds]
+    c_d96 = geom_d96.centroid
+    c_lon, c_lat = to_wgs(float(c_d96.x), float(c_d96.y))
+
+    clean_name = str(raw_name or query_hint).strip()
+    if clean_name and not clean_name.lower().startswith("občin") and not clean_name.lower().startswith("obcin"):
+        display_name = f"Občina {clean_name}"
+    else:
+        display_name = clean_name or "Izbrana občina"
+
+    prof = match_municipality_profile(query_hint or clean_name)
+    muni_key = prof["key"] if prof is not None else detect_municipality_by_coords(float(c_lat), float(c_lon), max_dist_km=3.5)
+
+    return {
+        "name": display_name,
+        "short_name": clean_name.replace("Občina ", "").replace("občina ", "").strip() or display_name,
+        "municipality_key": muni_key,
+        "polygon_wgs84": _shp_mapping(geom_wgs_clean),
+        "polygon_d96": geom_d96,
+        "bbox_d96": [min_e, min_n, max_e, max_n],
+        "bbox_wgs84": [min_lon, min_lat, max_lon, max_lat],
+        "centroid_d96": (round(float(c_d96.x), 1), round(float(c_d96.y), 1)),
+        "centroid_wgs84": (round(float(c_lat), 5), round(float(c_lon), 5)),
+        "area_km2": round(area_km2, 2),
+        "area_ha": round(area_ha, 1),
+        "recommended_res_m": _recommended_res_for_area_km2(area_km2),
+        "source": source,
+    }
+
+
+@_cache_data(ttl=86400, max_entries=64, show_spinner=False)
+def _fetch_municipality_boundary_cached(clean_query: str) -> dict[str, Any] | None:
+    """Cached Nominatim -> Overpass admin_level=8 fetcher for Slovenian municipality boundaries."""
+    from shapely.geometry import shape as _shp_shape
+    from shapely.ops import polygonize as _shp_polygonize, unary_union as _shp_unary_union
+
+    headers = {"User-Agent": "GeoNaselje3D/1.0 (geodesy-research)"}
+
+    # Canonical spelling hints for primary municipalities & common hyphen/accent variants
+    prof = match_municipality_profile(clean_query)
+    search_variants: list[str] = []
+    if prof is not None:
+        search_variants.append(prof["name"].replace("–", "-"))
+        search_variants.append(f"Občina {prof['name'].replace('–', '-')}")
+    search_variants.append(clean_query)
+    if not clean_query.lower().startswith("obcin") and not clean_query.lower().startswith("občin"):
+        search_variants.append(f"Občina {clean_query}")
+
+    # 1. Primary: Nominatim polygon_geojson=1
+    seen_q: set[str] = set()
+    for q_try in search_variants:
+        if q_try in seen_q:
+            continue
+        seen_q.add(q_try)
+        try:
+            resp = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "q": f"{q_try}, Slovenia",
+                    "format": "json",
+                    "polygon_geojson": 1,
+                    "addressdetails": 1,
+                    "countrycodes": "si",
+                    "accept-language": "sl",
+                    "limit": 5,
+                },
+                headers=headers,
+                timeout=12,
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list):
+                continue
+
+            # Rank polygon candidates: prefer addresstype=='municipality' or type=='administrative'
+            best_row = None
+            best_score = -1
+            for row in rows:
+                gj = row.get("geojson")
+                if not isinstance(gj, dict) or gj.get("type") not in {"Polygon", "MultiPolygon"}:
+                    continue
+                addr_t = str(row.get("addresstype") or "").lower()
+                row_t = str(row.get("type") or "").lower()
+                row_cls = str(row.get("class") or "").lower()
+                sc = 0
+                if addr_t == "municipality":
+                    sc += 50
+                if row_t == "administrative":
+                    sc += 30
+                if row_cls == "boundary":
+                    sc += 20
+                if "občin" in str(row.get("display_name") or "").lower():
+                    sc += 15
+                if sc > best_score:
+                    best_score = sc
+                    best_row = row
+
+            if best_row is not None:
+                geom_wgs = _shp_shape(best_row["geojson"])
+                disp = str(best_row.get("display_name") or clean_query).split(",")[0].strip()
+                res = _assemble_municipality_boundary_result(
+                    disp, geom_wgs, source="OSM Nominatim (admin_level=8)", query_hint=clean_query
+                )
+                if res is not None:
+                    return res
+        except Exception as exc:
+            logger.warning("Nominatim boundary search failed for '%s': %s", q_try, exc)
+
+    # 2. Fallback: Overpass API relation["boundary"="administrative"]["admin_level"="8"]
+    norm_q = _norm_ascii(clean_query)
+    # Build accent-tolerant regex token from first/main words
+    tokens = [t for t in norm_q.replace("-", " ").split() if t not in {"obcina", "mestna", "na", "pri", "v", "ob"}]
+    rx_pat = ".*".join(tokens[:2]) if tokens else norm_q
+    rx_pat = rx_pat.replace("s", "[sš]").replace("c", "[cč]").replace("z", "[zž]")
+    ql = f"""[out:json][timeout:20];
+relation["boundary"="administrative"]["admin_level"="8"]["name"~"{rx_pat}",i](45.4,13.3,46.9,16.6);
+out geom;"""
+    for url in OVERPASS_ENDPOINTS:
+        try:
+            resp = requests.post(url, data={"data": ql}, headers=headers, timeout=18)
+            resp.raise_for_status()
+            payload = resp.json()
+            rels = [el for el in (payload.get("elements") or []) if el.get("type") == "relation"]
+            if not rels:
+                continue
+            rel = rels[0]
+            lines = []
+            for mem in rel.get("members") or []:
+                if mem.get("type") == "way" and mem.get("role", "outer") in ("outer", ""):
+                    gpts = mem.get("geometry") or []
+                    if len(gpts) >= 2:
+                        lines.append(LineString([(float(pt["lon"]), float(pt["lat"])) for pt in gpts]))
+            polys = list(_shp_polygonize(lines))
+            if polys:
+                merged = _shp_unary_union(polys)
+                rel_name = str((rel.get("tags") or {}).get("name") or clean_query)
+                res = _assemble_municipality_boundary_result(
+                    rel_name, merged, source="OSM Overpass (admin_level=8)", query_hint=clean_query
+                )
+                if res is not None:
+                    return res
+        except Exception as exc:
+            logger.warning("Overpass boundary fallback failed on %s: %s", url, exc)
+            continue
+
+    return None
+
+
+def fetch_slovenian_municipality_boundary(query: str) -> dict[str, Any] | None:
+    """Fetch the official administrative boundary polygon (``admin_level=8``) for any Slovenian municipality.
+
+    Returns a dictionary containing ``name``, ``polygon_wgs84`` (GeoJSON), ``polygon_d96``
+    (Shapely in ``EPSG:3794``), ``bbox_d96``, ``bbox_wgs84``, ``centroid_wgs84``, ``area_km2``,
+    ``area_ha``, and ``recommended_res_m`` (RAM-safe grid resolution).
+    """
+    raw = str(query or "").strip()
+    if not raw:
+        return None
+    # Strip optional leading "celotna občina" / "občina"
+    cleaned = raw
+    for prefix in ("celotna občina ", "celotno občino ", "celotna obcina ", "občina ", "občino ", "obcina "):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+    return _fetch_municipality_boundary_cached(cleaned or raw)
+
+
 # ---------------------------------------------------------------------------
-# Local Official Drop-In File Detection
+# Dynamic Multi-Municipality Official Data Registry & Drop-In File Detection
 # ---------------------------------------------------------------------------
-def detect_local_official_files(municipality_key: str | None) -> dict[str, Path | None]:
-    """Scan ``data/<municipality>/`` for optional official ARSO/DRSV/GeoZS/OPN drop-in files."""
+OFFICIAL_LAYER_LABELS_SL: dict[str, str] = {
+    "lidar_dmr": "ARSO LiDAR DMR",
+    "poplave_drsv": "DRSV Poplave",
+    "plazljivost_geozs": "GeoZS Plazljivost",
+    "opn_nrp": "OPN Namenska raba",
+}
+
+
+def slugify_municipality_name(name: str | None) -> str:
+    """Normalize any Slovenian municipality name (e.g. 'Občina Šempeter–Vrtojba') to a clean folder slug."""
+    norm = _norm_ascii(name or "")
+    for prefix in ("mestna obcina ", "celotna obcina ", "obcina "):
+        if norm.startswith(prefix):
+            norm = norm[len(prefix) :].strip()
+    slug = "".join(ch if ch.isalnum() else "_" for ch in norm)
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    return slug.strip("_")
+
+
+def detect_local_official_files(
+    municipality_key: str | None,
+    *,
+    folder_override: Path | str | None = None,
+) -> dict[str, Path | None]:
+    """Scan ``data/<municipality_slug>/`` for optional official ARSO/DRSV/GeoZS/OPN drop-in files.
+
+    Works dynamically for ANY Slovenian municipality folder inside ``data/`` (normalizing
+    diacritics and spaces/hyphens automatically), checking exact canonical filenames first
+    and falling back to case-insensitive keyword + extension matching.
+    """
     found: dict[str, Path | None] = {
         "lidar_dmr": None,
         "poplave_drsv": None,
         "plazljivost_geozs": None,
         "opn_nrp": None,
     }
-    if not municipality_key or municipality_key not in MUNICIPALITY_PROFILES:
+    if folder_override is not None:
+        folder = Path(folder_override)
+    else:
+        if not municipality_key:
+            return found
+        if municipality_key in MUNICIPALITY_PROFILES:
+            folder = REPO_ROOT / MUNICIPALITY_PROFILES[municipality_key]["folder"]
+        else:
+            slug = slugify_municipality_name(municipality_key)
+            if not slug:
+                return found
+            folder = REPO_ROOT / "data" / slug
+
+    if not folder.exists() or not folder.is_dir():
         return found
 
-    folder = REPO_ROOT / MUNICIPALITY_PROFILES[municipality_key]["folder"]
-    if not folder.exists():
-        return found
-
-    candidates = {
+    exact_candidates = {
         "lidar_dmr": ("lidar_dmr.tif", "lidar_dmr.tiff", "dmr.tif"),
         "poplave_drsv": ("poplave_drsv.geojson", "poplave_drsv.gpkg", "poplave_drsv.zip", "poplave_drsv.tif"),
         "plazljivost_geozs": (
@@ -483,13 +735,132 @@ def detect_local_official_files(municipality_key: str | None) -> dict[str, Path 
         ),
         "opn_nrp": ("opn_nrp.geojson", "opn_nrp.gpkg", "opn_nrp.zip"),
     }
-    for key, names in candidates.items():
+    used_paths: set[Path] = set()
+    for key, names in exact_candidates.items():
         for fname in names:
             p = folder / fname
             if p.is_file():
                 found[key] = p
+                used_paths.add(p.resolve())
                 break
+
+    # Smart keyword + extension fallback for manually uploaded official files
+    keyword_rules: dict[str, tuple[set[str], tuple[str, ...]]] = {
+        "poplave_drsv": (
+            {".geojson", ".gpkg", ".zip", ".shp", ".tif", ".tiff"},
+            ("poplav", "drsv", "flood", "q10", "q100", "q500", "opnv", "vodn"),
+        ),
+        "plazljivost_geozs": (
+            {".geojson", ".gpkg", ".zip", ".shp", ".tif", ".tiff"},
+            ("plaz", "geozs", "landslide", "usad", "eroz"),
+        ),
+        "opn_nrp": (
+            {".geojson", ".gpkg", ".zip", ".shp"},
+            ("opn", "nrp", "namensk", "raba", "pup", "zoning"),
+        ),
+        "lidar_dmr": (
+            {".tif", ".tiff"},
+            ("lidar", "dmr", "dem", "dmt", "relief", "visin", "arso"),
+        ),
+    }
+
+    all_files = sorted(
+        [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.txt"],
+        key=lambda p: p.name.lower(),
+    )
+
+    for key in ("poplave_drsv", "plazljivost_geozs", "opn_nrp", "lidar_dmr"):
+        if found[key] is not None:
+            continue
+        allowed_exts, keywords = keyword_rules[key]
+        for p in all_files:
+            if p.resolve() in used_paths:
+                continue
+            ext = p.suffix.lower()
+            if ext not in allowed_exts:
+                continue
+            stem_norm = _norm_ascii(p.stem)
+            if any(kw in stem_norm for kw in keywords):
+                found[key] = p
+                used_paths.add(p.resolve())
+                break
+
+    # Last-resort fallback: if a single unassigned .tif/.tiff remains, treat it as lidar_dmr
+    if found["lidar_dmr"] is None:
+        unassigned_tifs = [p for p in all_files if p.resolve() not in used_paths and p.suffix.lower() in {".tif", ".tiff"}]
+        if len(unassigned_tifs) == 1:
+            found["lidar_dmr"] = unassigned_tifs[0]
+            used_paths.add(unassigned_tifs[0].resolve())
+
     return found
+
+
+def scan_local_municipality_data_registry(data_root: Path | str | None = None) -> list[dict[str, Any]]:
+    """Scan all subdirectories under ``data/`` and return a structured registry of available official layers.
+
+    Primary municipalities (``sempeter_vrtojba``, ``ravne_na_koroskem``) appear first, followed by
+    any additional municipality folders added by the user (e.g. ``data/ljubljana/``, ``data/nova_gorica/``).
+    """
+    root = Path(data_root) if data_root is not None else (REPO_ROOT / "data")
+    if not root.exists() or not root.is_dir():
+        return []
+
+    primary_order = ("sempeter_vrtojba", "ravne_na_koroskem")
+    subdirs = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+
+    def _sort_key(p: Path) -> tuple[int, str]:
+        name_l = p.name.lower()
+        if name_l in primary_order:
+            return (primary_order.index(name_l), name_l)
+        return (10, name_l)
+
+    subdirs.sort(key=_sort_key)
+
+    # Index known coordinates from MUNICIPALITY_PROFILES + SLOVENIA_PRESETS
+    preset_by_slug = {slugify_municipality_name(v["name"]): v for v in SLOVENIA_PRESETS.values()}
+
+    registry: list[dict[str, Any]] = []
+    for sub in subdirs:
+        slug = slugify_municipality_name(sub.name)
+        if not slug:
+            continue
+        files = detect_local_official_files(slug, folder_override=sub)
+        n_official = sum(1 for v in files.values() if v is not None)
+        official_labels = [OFFICIAL_LAYER_LABELS_SL[k] for k, v in files.items() if v is not None]
+
+        if slug in MUNICIPALITY_PROFILES:
+            prof = MUNICIPALITY_PROFILES[slug]
+            disp_name = prof["name"]
+            lat_v, lon_v = float(prof["lat"]), float(prof["lon"])
+            region = prof.get("region", "Slovenija")
+            is_primary = True
+        elif slug in preset_by_slug:
+            pr = preset_by_slug[slug]
+            disp_name = pr["name"]
+            lat_v, lon_v = float(pr["lat"]), float(pr["lon"])
+            region = "Slovenija"
+            is_primary = False
+        else:
+            disp_name = sub.name.replace("_", " ").title()
+            lat_v, lon_v = None, None
+            region = "Slovenija"
+            is_primary = False
+
+        registry.append(
+            {
+                "slug": slug,
+                "display_name": disp_name,
+                "region": region,
+                "folder": str(sub),
+                "is_primary": is_primary,
+                "lat": lat_v,
+                "lon": lon_v,
+                "files": {k: (str(v) if v is not None else None) for k, v in files.items()},
+                "n_official": n_official,
+                "official_labels": official_labels,
+            }
+        )
+    return registry
 
 
 # ---------------------------------------------------------------------------
@@ -503,11 +874,14 @@ def build_master_grid(
     municipality_key: str | None = None,
     place_label: str | None = None,
     has_uploaded_lidar: bool = False,
+    aoi_polygon_d96: Any | None = None,
+    aoi_polygon_wgs84: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a unified, axis-aligned Slovenian D96/TM (``EPSG:3794``) master raster grid.
 
-    All factor rasters (terrain, solar, Sentinel-2, ESA WorldCover, OSM Euclidean distances,
-    hazards, and OPN) snap directly to this exact grid so pixel-wise MCDA math is distortion-free.
+    Supports both circular point-radius mode AND full Slovenian municipality polygon mode
+    (``aoi_polygon_d96``), rasterizing an exact boolean ``aoi_mask`` so all factor rasters,
+    MCDA scores, and OPN areas are masked strictly to the administrative boundary.
     """
     lat_f = float(lat)
     lon_f = float(lon)
@@ -517,28 +891,55 @@ def build_master_grid(
         municipality_key = detect_municipality_by_coords(lat_f, lon_f)
 
     is_high_detail = municipality_key in MUNICIPALITY_PROFILES
-    detected_local = detect_local_official_files(municipality_key)
+    lookup_key = municipality_key or (slugify_municipality_name(place_label) if place_label else None)
+    detected_local = detect_local_official_files(lookup_key)
     has_lidar = has_uploaded_lidar or (detected_local.get("lidar_dmr") is not None)
+    is_full_muni = aoi_polygon_d96 is not None and not getattr(aoi_polygon_d96, "is_empty", True)
 
-    if resolution_m is None:
-        if is_high_detail:
-            res_f = 5.0 if (has_lidar and rad_f <= 3000.0) else 10.0
+    if is_full_muni:
+        poly_area_km2 = float(aoi_polygon_d96.area) / 1_000_000.0
+        pmin_e, pmin_n, pmax_e, pmax_n = [float(v) for v in aoi_polygon_d96.bounds]
+        pad_m = 100.0
+        span_max = max(pmax_e - pmin_e + 2.0 * pad_m, pmax_n - pmin_n + 2.0 * pad_m)
+        if resolution_m is None:
+            res_f = _recommended_res_for_area_km2(poly_area_km2)
         else:
-            res_f = 20.0 if rad_f > 3000.0 else 10.0
+            res_f = max(5.0, float(resolution_m))
+        # RAM safeguard: keep grid <= 1000 x 1000 pixels (~4 MB per float32 layer)
+        if (span_max / res_f) > 1000.0:
+            res_f = max(res_f, math.ceil((span_max / 1000.0) / 5.0) * 5.0)
+
+        min_e = math.floor((pmin_e - pad_m) / res_f) * res_f
+        max_e = math.ceil((pmax_e + pad_m) / res_f) * res_f
+        min_n = math.floor((pmin_n - pad_m) / res_f) * res_f
+        max_n = math.ceil((pmax_n + pad_m) / res_f) * res_f
+
+        c_d96 = aoi_polygon_d96.centroid
+        center_e, center_n = float(c_d96.x), float(c_d96.y)
+        to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True)
+        c_lon, c_lat = to_wgs.transform(center_e, center_n)
+        lat_f, lon_f = float(c_lat), float(c_lon)
+        rad_f = float(0.5 * span_max)
     else:
-        res_f = max(5.0, float(resolution_m))
+        if resolution_m is None:
+            if is_high_detail:
+                res_f = 5.0 if (has_lidar and rad_f <= 3000.0) else 10.0
+            else:
+                res_f = 20.0 if rad_f > 3000.0 else 10.0
+        else:
+            res_f = max(5.0, float(resolution_m))
 
-    # RAM safeguard: keep grid <= 1000 x 1000 pixels (~4 MB per float32 layer)
-    if (2.0 * rad_f / res_f) > 1000.0:
-        res_f = max(res_f, math.ceil((2.0 * rad_f / 1000.0) / 5.0) * 5.0)
+        # RAM safeguard: keep grid <= 1000 x 1000 pixels (~4 MB per float32 layer)
+        if (2.0 * rad_f / res_f) > 1000.0:
+            res_f = max(res_f, math.ceil((2.0 * rad_f / 1000.0) / 5.0) * 5.0)
 
-    center_e, center_n = transform_coords(lon_f, lat_f, EPSG_WGS84, EPSG_D96TM)
+        center_e, center_n = transform_coords(lon_f, lat_f, EPSG_WGS84, EPSG_D96TM)
 
-    # Snap outer bounds to exact multiples of resolution_m
-    min_e = math.floor((center_e - rad_f) / res_f) * res_f
-    max_e = math.ceil((center_e + rad_f) / res_f) * res_f
-    min_n = math.floor((center_n - rad_f) / res_f) * res_f
-    max_n = math.ceil((center_n + rad_f) / res_f) * res_f
+        # Snap outer bounds to exact multiples of resolution_m
+        min_e = math.floor((center_e - rad_f) / res_f) * res_f
+        max_e = math.ceil((center_e + rad_f) / res_f) * res_f
+        min_n = math.floor((center_n - rad_f) / res_f) * res_f
+        max_n = math.ceil((center_n + rad_f) / res_f) * res_f
 
     width = int(round((max_e - min_e) / res_f))
     height = int(round((max_n - min_n) / res_f))
@@ -549,9 +950,27 @@ def build_master_grid(
     transform = from_origin(min_e, max_n, res_f, res_f)
 
     bbox_3794 = [float(min_e), float(min_n), float(max_e), float(max_n)]
-    # Enclosing WGS84 bbox via geodezija_crs
-    bbox_4326, _ = bbox_from_point_d96tm(center_e, center_n, rad_f)
-    area_ha = ((max_e - min_e) * (max_n - min_n)) / 10000.0
+    if is_full_muni:
+        to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True)
+        w_lon, s_lat = to_wgs.transform(min_e, min_n)
+        e_lon, n_lat = to_wgs.transform(max_e, max_n)
+        bbox_4326 = [float(w_lon), float(s_lat), float(e_lon), float(n_lat)]
+        aoi_mask = (
+            rasterize(
+                shapes=[(aoi_polygon_d96, 1)],
+                out_shape=(height, width),
+                transform=transform,
+                fill=0,
+                dtype=np.uint8,
+                all_touched=True,
+            )
+            > 0
+        )
+        area_ha = float(aoi_polygon_d96.area) / 10000.0
+    else:
+        bbox_4326, _ = bbox_from_point_d96tm(center_e, center_n, rad_f)
+        aoi_mask = None
+        area_ha = ((max_e - min_e) * (max_n - min_n)) / 10000.0
 
     if place_label:
         label = str(place_label).strip()
@@ -577,9 +996,16 @@ def build_master_grid(
         "y_coords": y_coords,
         "transform": transform,
         "area_ha": float(area_ha),
+        "area_km2": round(float(area_ha) / 100.0, 2),
+        "is_full_municipality": is_full_muni,
+        "aoi_mask": aoi_mask,
+        "aoi_polygon_wgs84": aoi_polygon_wgs84 if is_full_muni else None,
+        "aoi_polygon_d96": aoi_polygon_d96 if is_full_muni else None,
         "mode": "high_detail" if is_high_detail else "all_slovenia",
         "mode_label_sl": (
-            "Visoka podrobnost (Primarna občina)" if is_high_detail else "Celotna Slovenija (Prilagodljiva mreža)"
+            f"Celotna občina ({round(float(area_ha) / 100.0, 1)} km²)"
+            if is_full_muni
+            else ("Visoka podrobnost (Primarna občina)" if is_high_detail else "Celotna Slovenija (Prilagodljiva mreža)")
         ),
         "municipality_key": municipality_key,
         "municipality_label": label,
@@ -1391,11 +1817,17 @@ def fetch_osm_infrastructure(
     dist_water = compute_euclidean_distance_raster(water_combined, res_m)
     dist_builtup = compute_euclidean_distance_raster(builtup_combined, res_m)
 
-    status_label = (
-        f"OpenStreetMap Overpass ({len(roads_d96)} cest, {len(buildings_records)} stavb, {len(services_records)} storitev)"
-        if raw.get("ok")
-        else "OpenStreetMap Overpass začasno nedosegljiv (uporabljen nadomestni sloj)"
-    )
+    err_detail = str(raw.get("error") or "").strip()
+    endpoint_used = str(raw.get("endpoint") or "").strip()
+    if raw.get("ok"):
+        status_label = (
+            f"OpenStreetMap ({len(roads_d96)} cest, {len(buildings_records)} stavb, {len(services_records)} storitev)"
+        )
+        osm_status_msg = f"OK ({endpoint_used}): {len(roads_d96)} cest, {len(buildings_records)} stavb, {len(services_records)} storitev"
+    else:
+        short_reason = err_detail or "strežniki OSM/Overpass začasno nedosegljivi"
+        status_label = f"OSM/Overpass nedosegljiv ({short_reason}) — uporabljen nadomestni sloj"
+        osm_status_msg = f"Napaka OSM/Overpass: {short_reason}"
 
     return {
         "dist_roads_m": make_master_dataarray(dist_roads, master_grid, name="dist_roads_m", units="m"),
@@ -1414,6 +1846,7 @@ def fetch_osm_infrastructure(
             "waterways": len(waterways_d96),
         },
         "osm_ok": bool(raw.get("ok")),
+        "osm_status_msg": osm_status_msg,
         "source_label": status_label,
     }
 
@@ -1744,6 +2177,8 @@ def load_all_spatial_factors(
     place_label: str | None = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    aoi_polygon_d96: Any | None = None,
+    aoi_polygon_wgs84: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the unified EPSG:3794 master grid and load all spatial factor layers for GeoNaselje 3D."""
     uploaded = uploaded_files or {}
@@ -1766,6 +2201,8 @@ def load_all_spatial_factors(
         municipality_key=municipality_key,
         place_label=place_label,
         has_uploaded_lidar=bool(lidar_bytes),
+        aoi_polygon_d96=aoi_polygon_d96,
+        aoi_polygon_wgs84=aoi_polygon_wgs84,
     )
 
     _prog(0.24, "Nalaganje modela reliefa (DMR) in izračun naklonov ter osončenosti...")
@@ -1811,6 +2248,32 @@ def load_all_spatial_factors(
         "flood_hazard_score": hazards["flood_hazard_score"],
         "landslide_hazard_score": hazards["landslide_hazard_score"],
     }
+
+    # Strictly mask all rasters (and RGB) to municipality polygon when full-municipality mode is active
+    aoi_mask = master_grid.get("aoi_mask")
+    rgb_ds = sat["rgb_ds"]
+    if aoi_mask is not None:
+        bool_keys = {"forest_mask", "builtup_mask", "water_mask", "farmland_mask", "existing_buildings_mask"}
+        for rkey, rda in list(rasters.items()):
+            arr = np.asarray(rda.values, dtype=np.float32).copy()
+            if rkey in bool_keys:
+                arr[~aoi_mask] = 0.0
+            else:
+                arr[~aoi_mask] = np.nan
+            rasters[rkey] = make_master_dataarray(
+                arr,
+                master_grid,
+                name=rkey,
+                units=str(rda.attrs.get("units", "")),
+                attrs=dict(rda.attrs),
+            )
+        if rgb_ds is not None:
+            masked_rgb_vars = {}
+            for b in rgb_ds.data_vars:
+                barr = np.asarray(rgb_ds[b].values, dtype=np.float32).copy()
+                barr[~aoi_mask] = np.nan
+                masked_rgb_vars[str(b)] = make_master_dataarray(barr, master_grid, name=str(b), units="reflectance")
+            rgb_ds = xr.Dataset(masked_rgb_vars).rio.write_crs(TARGET_CRS, inplace=False)
 
     stats = compute_bundle_stats(master_grid, rasters, osm["counts"])
 
@@ -1861,10 +2324,45 @@ def load_all_spatial_factors(
 
     _prog(1.0, "Vsi prostorski dejavniki v D96/TM so pripravljeni.")
 
+    data_provenance: dict[str, dict[str, str]] = {
+        "dmr": {
+            "status": "official" if terrain["is_official"] else "proxy",
+            "title_sl": "DMR (Relief)",
+            "source_label": "Uradni ARSO LiDAR DMR" if terrain["is_official"] else "Približek: Copernicus DEM 30 m",
+        },
+        "flood": {
+            "status": "official" if hazards["flood_is_official"] else "proxy",
+            "title_sl": "Poplave",
+            "source_label": "Uradni DRSV eVode" if hazards["flood_is_official"] else "Približek: DEM + OSM vodotoki",
+        },
+        "landslide": {
+            "status": "official" if hazards["landslide_is_official"] else "proxy",
+            "title_sl": "Plazljivost",
+            "source_label": "Uradni GeoZS" if hazards["landslide_is_official"] else "Približek: naklon terena > 18°",
+        },
+        "opn": {
+            "status": "official" if hazards["opn_is_official"] else "proxy",
+            "title_sl": "OPN (NRP)",
+            "source_label": "Uradni občinski OPN (NRP)" if hazards["opn_is_official"] else "Približek: OSM pozidava + 50 m pas",
+        },
+        "infrastructure": {
+            "status": "proxy",
+            "title_sl": "Infrastruktura",
+            "source_label": (
+                f"Odprti vir: OpenStreetMap ({osm['counts']['roads']} cest, {osm['counts']['services']} storitev)"
+                if osm["osm_ok"]
+                else "Približek: ESA WorldCover (OSM nedosegljiv)"
+            ),
+        },
+    }
+
     return {
         "master_grid": master_grid,
         "rasters": rasters,
-        "rgb_ds": sat["rgb_ds"],
+        "rgb_ds": rgb_ds,
+        "aoi_mask": aoi_mask,
+        "aoi_polygon_wgs84": master_grid.get("aoi_polygon_wgs84"),
+        "aoi_polygon_d96": master_grid.get("aoi_polygon_d96"),
         "vectors": {
             "buildings": osm["buildings_records"],
             "services": osm["services_records"],
@@ -1872,10 +2370,12 @@ def load_all_spatial_factors(
         },
         "stats": stats,
         "provenance": provenance,
+        "data_provenance": data_provenance,
         "dem_source": terrain["source_label"],
         "dem_is_official": terrain["is_official"],
         "s2_meta": sat["s2_meta"],
         "osm_ok": osm["osm_ok"],
+        "osm_status_msg": osm.get("osm_status_msg", ""),
         "flood_provenance": hazards["flood_provenance"],
         "landslide_provenance": hazards["landslide_provenance"],
         "opn_is_official": hazards["opn_is_official"],

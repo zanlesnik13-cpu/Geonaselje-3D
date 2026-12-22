@@ -15,9 +15,11 @@ import uuid
 from typing import Any
 
 import folium
+from folium.plugins import Draw, Fullscreen
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from shapely.ops import unary_union
 import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_folium import st_folium
@@ -34,6 +36,8 @@ from ai_pomocnik import (
 )
 from geodezija_crs import export_to_geotiff_bytes
 from map_overlay import (
+    GURS_KN_LAYERS,
+    GURS_WMS_ENDPOINT,
     build_horizontal_colorbar_html,
     build_satellite_slippy_map,
     raster_to_map_overlay_png,
@@ -49,16 +53,33 @@ from mcda_primernost import (
     SUITABILITY_CLASSES,
     normalize_weights,
     run_mcda_analysis,
+    run_mcda_sensitivity_analysis,
 )
 from model_3d import (
     CONCEPT_SPECS,
+    FLOORS_OVERRIDE_SPECS,
+    LOD_LEVEL_SPECS,
+    PAD_STRATEGY_SPECS,
     SEASON_SPECS,
+    TOPOLOGY_RULE_META,
+    SettlementDesignParams,
+    benchmark_top5_sites_in_3d,
+    build_benchmark_earthwork_solar_chart,
+    build_benchmark_rank_chart,
+    build_building_selector_map_figure,
+    build_buildings_semantic_dataframe,
     build_full_technical_report_md,
+    build_hourly_solar_curve_figure,
     build_plotly_3d_terrain_scene,
     build_pydeck_3d_scene,
+    build_site_info_from_polygon,
+    build_terrain_cross_section_figure,
     evaluate_settlement_concepts,
     export_concept_geojson,
+    export_settlement_to_cityjson,
     generate_settlement_concepts,
+    get_building_semantic_record,
+    run_topological_validation,
 )
 from opn_primerjava import (
     CONCORDANCE_CLASSES,
@@ -75,8 +96,11 @@ from prostorski_podatki import (
     _load_vector_from_source,
     detect_local_official_files,
     detect_municipality_by_coords,
+    fetch_slovenian_municipality_boundary,
     geocode_slovenia_place,
     load_all_spatial_factors,
+    scan_local_municipality_data_registry,
+    slugify_municipality_name,
 )
 
 # ---------------------------------------------------------------------------
@@ -319,6 +343,31 @@ def _init_session_state() -> None:
         # Part 4: 3D Settlement Modeling state
         "model_3d_result": None,
         "model_3d_run_id": None,
+        "_model_3d_cache": {},
+        "ws5_core_area_ha": 2.5,
+        "ws5_site_mode": "mcda",
+        "custom_3d_polygon_wgs84": None,
+        "custom_3d_polygon_area_ha": 0.0,
+        "uploaded_3d_parcel_gdf": None,
+        "uploaded_3d_parcel_name": "",
+        "ws5_draw_map_nonce": 0,
+        "ws5_target_units": 40,
+        "ws5_floors_override": "auto",
+        "ws5_min_spacing_m": 8.0,
+        "ws5_min_setback_m": 4.0,
+        "ws5_parking_per_unit": 1.5,
+        "ws5_underground_parking_c": True,
+        "ws5_min_green_pct": 35,
+        "ws5_pad_strategy": "balanced",
+        "ws5_xsec_axis": "steepest",
+        "ws5_lod_level": "LoD 2",
+        "ws5_selected_bldg_id": None,
+        "ws5_topology_reports": {},
+        "ws5_highlight_topo_errors": True,
+        "_benchmark_top5_cache": {},
+        # Full-municipality boundary state
+        "aoi_boundary_mode": "radius",
+        "aoi_municipality_boundary": None,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -364,6 +413,16 @@ if "_jump_to_ws" in st.session_state:
     if _target_ws in WORKSPACES:
         st.session_state["active_ws_pills"] = _target_ws
         st.session_state["active_workspace"] = _target_ws
+
+if "_sync_sidebar_area_mode" in st.session_state:
+    _new_area_mode = st.session_state.pop("_sync_sidebar_area_mode")
+    st.session_state["selected_area_mode"] = _new_area_mode
+    st.session_state["sidebar_area_mode"] = _new_area_mode
+
+if "_sync_sidebar_boundary_mode" in st.session_state:
+    _new_b_mode = st.session_state.pop("_sync_sidebar_boundary_mode")
+    st.session_state["aoi_boundary_mode"] = _new_b_mode
+    st.session_state["sidebar_boundary_mode"] = _new_b_mode
 
 
 # ---------------------------------------------------------------------------
@@ -428,16 +487,47 @@ def _get_cached_layer_overlay(
         )
     else:
         transp_thr = 5.0 if layer_key in {"flood_hazard_score", "landslide_hazard_score"} else None
-        uri, bounds = raster_to_map_overlay_png(
-            da,
-            src_epsg="EPSG:3794",
-            is_rgb=False,
-            cmap_name=str(spec["cmap"]),
-            vmin=vmin,
-            vmax=vmax,
-            max_width=1400,
-            transparent_below=transp_thr,
-        )
+        extra_kw: dict[str, Any] = {}
+        if transp_thr is not None:
+            extra_kw["transparent_below"] = transp_thr
+        try:
+            uri, bounds = raster_to_map_overlay_png(
+                da,
+                src_epsg="EPSG:3794",
+                is_rgb=False,
+                cmap_name=str(spec["cmap"]),
+                vmin=vmin,
+                vmax=vmax,
+                max_width=1400,
+                **extra_kw,
+            )
+        except TypeError:
+            # Handle Streamlit Cloud hot-reload holding an older in-memory map_overlay module
+            import importlib
+            import map_overlay as _mo_mod
+
+            _mo_mod = importlib.reload(_mo_mod)
+            try:
+                uri, bounds = _mo_mod.raster_to_map_overlay_png(
+                    da,
+                    src_epsg="EPSG:3794",
+                    is_rgb=False,
+                    cmap_name=str(spec["cmap"]),
+                    vmin=vmin,
+                    vmax=vmax,
+                    max_width=1400,
+                    **extra_kw,
+                )
+            except TypeError:
+                uri, bounds = _mo_mod.raster_to_map_overlay_png(
+                    da,
+                    src_epsg="EPSG:3794",
+                    is_rgb=False,
+                    cmap_name=str(spec["cmap"]),
+                    vmin=vmin,
+                    vmax=vmax,
+                    max_width=1400,
+                )
 
     res = (uri, bounds, vmin, vmax)
     cache[ckey] = res
@@ -478,6 +568,181 @@ def _render_kpi_strip(bundle: dict[str, Any]) -> None:
     </div>
     """
     st.markdown(html, unsafe_allow_html=True)
+
+
+_METHODOLOGY_HELP: dict[str, dict[str, str]] = {
+    "ws2_relief": {
+        "label": "ℹ️ Podatki, CRS in izračun reliefa",
+        "body": r"""
+**Koordinatni sistem in mreža:**
+- Uradni državni koordinatni sistem **D96/TM (`EPSG:3794`)** z enotno metrično mrežo (`10–40 m`), površina celice $A_{\text{px}} = \Delta x \cdot \Delta y$.
+
+**Naklon in ekspozicija (Horn / centralne diference):**
+$$\text{Naklon} = \arctan\!\left(\sqrt{\left(\frac{\partial z}{\partial x}\right)^2 + \left(\frac{\partial z}{\partial y}\right)^2}\right), \quad \text{Ekspozicija} = \text{atan2}\!\left(-\frac{\partial z}{\partial x},\, \frac{\partial z}{\partial y}\right)$$
+
+**Indeks osončenosti terena (0–100):**
+- Upošteva južno ekspozicijo za Slovenijo (~46° N, optimalno 115°–245°), vpliv naklona in senčenje reliefa.
+
+**Evklidske razdalje do infrastrukture (OSM):**
+$$d(x, y) = \min_{(x_0, y_0) \in F} \sqrt{(x - x_0)^2 + (y - y_0)^2}$$
+Izračunano metrično v `EPSG:3794` (`scipy.ndimage.distance_transform_edt`).
+
+**Viri podatkov:**
+- 🟢 **Uradni sloji:** `ARSO LiDAR DMR`, `DRSV eVode`, `GeoZS plazljivost`, `GURS DOF 0,25 m & KN`, `PIS OPN (NRP)`.
+- 🟡 **Odprti približki:** `Copernicus DEM GLO-30`, `Sentinel-2 L2A`, `ESA WorldCover 10 m`, `OpenStreetMap`.
+""",
+    },
+    "ws3_mcda": {
+        "label": "ℹ️ Formule MCDA in analiza občutljivosti",
+        "body": r"""
+**Utežena linearna kombinacija (WLC):**
+$$S(x, y) = M(x, y) \cdot \sum_{i=1}^{7} w_i \cdot c_i(x, y), \quad \sum_{i=1}^{7} w_i = 1, \quad c_i \in [0, 100]$$
+kjer je $M(x, y) \in \{0, 1\}$ binarna maska trdih izključitev (obstoječe stavbe, vode + 15 m pas, poplavna nevarnost, plazljivost, naklon > mejne vrednosti, opcijsko gozd).
+
+**Normalizacija kriterijev (0–100):**
+| Kriterij | Optimalno (`100`) | Prehod / Omejitev | Neprimerno (`0`) |
+|---|---|---|---|
+| Naklon | `0°–5°` | `5°–20°` linearno padajoče | `> 20°` |
+| Osončenost | `solar_index` `100` | Jug / JV / JZ | Strma severna pobočja |
+| Ceste | `25–250 m` | `< 25 m -> 65`; `250–1200 m -> 10` | `> 1200 m -> 5` |
+| Javne storitve | `0–400 m` | `400–2000 m -> 15` | `> 2000 m -> 10` |
+| Komunalna bližina | `20–250 m` | `250–1000 m -> 20` | `> 1000 m -> 10` |
+| Raba tal | Odprto / trava (`95`) | Kmetijsko (`75`), gozd (`20`) | Voda / pozidano (`0`) |
+| Naravne nevarnosti | Brez tveganja (`100`) | Poplave + plazljivost | Visoko tveganje (`0`) |
+
+**Analiza občutljivosti (OAT ±20 % + 4 scenariji = 18 zagonov):**
+$$w'_j = w_j \cdot \frac{1 - w'_k}{1 - w_k}$$
+Spremlja delež scenarijev, v katerih kandidatna lokacija **#1** ostane na 1. mestu, ter občutljivost površine Razreda 5.
+""",
+    },
+    "ws4_opn": {
+        "label": "ℹ️ Matrika skladnosti in indeks IoU",
+        "body": r"""
+**4 razredi prostorskega prekrivanja** med $A_{\text{model}}$ ($S \ge S_{\text{prag}} \land M = 1$) in $A_{\text{OPN}}$ (`SS, SB, SK, SP` ter opcijsko `CU`):
+1. **Skladno:** $A_{\text{model}} \cap A_{\text{OPN}}$
+2. **Neizkoriščen potencial:** $A_{\text{model}} \setminus A_{\text{OPN}}$
+3. **Konflikt / odstopanje:** $A_{\text{OPN}} \setminus A_{\text{model}}$
+4. **Ostalo nestavbno:** zunaj obeh množic
+
+**Ključni kazalniki skladnosti:**
+$$\text{Skladnost OPN} = \frac{|A_{\text{model}} \cap A_{\text{OPN}}|}{|A_{\text{OPN}}|} \cdot 100\%, \quad \text{IoU (Jaccard)} = \frac{|A_{\text{model}} \cap A_{\text{OPN}}|}{|A_{\text{model}} \cup A_{\text{OPN}}|} \cdot 100\%$$
+
+Odstopanja od modela so v praksi pogosto posledica varovanja **najboljših kmetijskih zemljišč (K1)**, **lastništva parcel**, **Nature 2000**, kulturne dediščine in strateških razvojnih usmeritev občine.
+""",
+    },
+    "ws5_urban": {
+        "label": "ℹ️ Urbanistični kazalniki (FZ, FI, FZP, PM)",
+        "body": r"""
+$$\text{FZ} = \frac{\sum A_{\text{tloris}}}{A_{\text{območja}}}, \quad \text{FI} = \frac{\sum \text{BTP}}{A_{\text{območja}}}, \quad \text{FZP} = \frac{A_{\text{zelenice}}}{A_{\text{območja}}} \cdot 100\%, \quad N_{\text{PM}} = \lceil N_{\text{stan.}} \cdot k_{\text{PM}} \rceil$$
+
+- **FZ** (*faktor zazidanosti*): delež zazidanega tlorisa vseh stavb na območju.
+- **FI** (*faktor izrabe*): razmerje med skupno bruto tlorisno površino (BTP) in površino območja.
+- **FZP** (*delež zelenih in odprtih površin*): nepozidan in neutrjen del območja (po odštetju stavb, cest in površinskih parkirišč).
+- **Parkirišča (`PM`):** `25 m² / PM` vključno z manevrskim prostorom (pri Zasnovi C je `75 %` PM lahko v podzemni garaži).
+""",
+    },
+    "ws5_solar": {
+        "label": "ℹ️ Urna osončenost in senčenje",
+        "body": r"""
+**Astronomska višina Sonca ($\alpha$) za geografsko širino $\varphi \approx 46^\circ\text{N}$:**
+$$\sin \alpha = \sin\varphi \sin\delta + \cos\varphi \cos\delta \cos H$$
+kjer je $\delta$ deklinacija Sonca ($-23.44^\circ$ zima, $0^\circ$ enakonočje, $+23.44^\circ$ poletje) in $H = (t - 12)\cdot 15^\circ$ urni kot.
+
+**Dolžina sence objekta višine $H_{\text{obj}}$:**
+$$L_s = \frac{H_{\text{obj}}}{\tan \alpha}$$
+
+Integracija poteka po **vseh dnevnih urah** (`06:00–19:00`, kjer je $\alpha > 5^\circ$) z upoštevanjem senc predlaganih stavb, sosednjih OSM stavb (`shapely.STRtree`) ter senčenja **horizonta reliefa (DMR)**.
+""",
+    },
+    "ws5_earthwork": {
+        "label": "ℹ️ Izkopi, nasipi in bilanca materiala",
+        "body": r"""
+Na `2 m` bilinearno interpolirani submreži DMR pod delovnim platojem vsake stavbe (`+1 m` delovni pas) ločeno integriramo:
+$$V_{\text{izkop}} = \sum_{z > z_{\text{plato}}} (z - z_{\text{plato}}) \cdot dA, \quad V_{\text{nasip}} = \sum_{z < z_{\text{plato}}} (z_{\text{plato}} - z) \cdot dA, \quad B = V_{\text{izkop}} - V_{\text{nasip}}$$
+
+- **$B > 0$**: presežek izkopa (potreben odvoz zemljine).
+- **$B < 0$**: primanjkljaj materiala (potreben dovoz nasipa).
+- **Strategije platoja:** *Uravnotežen plato* (srednja kota — najmanjša bilanca), *Vkop na spodnjo koto*, *Nasip na zgornjo koto*.
+""",
+    },
+    "ws5_lod_cityjson": {
+        "label": "ℹ️ LoD 0–2, Topološka kontrola, 2D vs. 3D in CityJSON v2.0",
+        "body": r"""
+- **Ravni podrobnosti (LoD):**
+  * **LoD 0:** 2D tlorisne projekcije na terenu.
+  * **LoD 1:** ekstrudirani prizmatični volumni z ravno streho (`eave_height_m`).
+  * **LoD 2:** arhitekturne strešne oblike (*dvokapnica, štirikapnica, enokapnica, ravna streha z atiko*) z eksplicitnimi semantičnimi ploskvami `GroundSurface`, `WallSurface`, `RoofSurface`.
+- **5 topoloških pravil:** (1) prekrivanje stavb, (2) minimalni odmiki med stavbami in od meje, (3) dostop do ceste (`≤ 45 m`), (4) lega na terenu (`Δz ≤ 3,5 m`, naklon `≤ 20°`), (5) v celoti znotraj meje območja gradnje.
+- **3D primerjalna ocena (Top 5, 2D vs. 3D):** `25 %` izpolnitev cilja stanovanj + `25 %` urna osončenost + `25 %` nizka zemeljska dela/stan. + `15 %` FZP + `10 %` topološka skladnost.
+- **CityJSON v2.0 (`EPSG:3794`):** celoštevilsko kvantizirana oglišča (`transform.scale = [0.001, 0.001, 0.001]`), `geographicalExtent`, `Building` atributi in semantične ploskve za neposreden uvoz v **ninja.cityjson.org** ali **QGIS**.
+""",
+    },
+}
+
+
+def _render_methodology_popover(help_key: str, label: str | None = None) -> None:
+    """Render a compact methodology/formula popover (graceful fallback to expander on older Streamlit)."""
+    entry = _METHODOLOGY_HELP.get(help_key)
+    if not entry:
+        return
+    btn_label = label or entry["label"]
+    if hasattr(st, "popover"):
+        with st.popover(btn_label, use_container_width=False):
+            st.markdown(entry["body"])
+    else:
+        with st.expander(btn_label, expanded=False):
+            st.markdown(entry["body"])
+
+
+def _render_data_provenance_strip(bundle: dict[str, Any]) -> None:
+    """Render compact Emerald (Uradni podatek) vs. Amber/Slate (Približek) provenance pills."""
+    dp = bundle.get("data_provenance")
+    if not isinstance(dp, dict) or not dp:
+        dp = {
+            "dmr": {
+                "status": "official" if bundle.get("dem_is_official") else "proxy",
+                "title_sl": "DMR",
+                "source_label": "Uradni ARSO LiDAR DMR" if bundle.get("dem_is_official") else "Približek: Copernicus DEM 30 m",
+            },
+            "flood": {
+                "status": "official" if "Uradni" in str(bundle.get("flood_provenance", "")) else "proxy",
+                "title_sl": "Poplave",
+                "source_label": str(bundle.get("flood_provenance") or "Približek: DEM + OSM vodotoki"),
+            },
+            "landslide": {
+                "status": "official" if "Uradni" in str(bundle.get("landslide_provenance", "")) else "proxy",
+                "title_sl": "Plazljivost",
+                "source_label": str(bundle.get("landslide_provenance") or "Približek: naklon > 18°"),
+            },
+            "opn": {
+                "status": "official" if bundle.get("opn_is_official") else "proxy",
+                "title_sl": "OPN",
+                "source_label": "Uradni občinski OPN (NRP)" if bundle.get("opn_is_official") else "Približek: OSM pozidava + 50 m pas",
+            },
+        }
+    pills = []
+    for key in ("dmr", "flood", "landslide", "opn", "infrastructure"):
+        item = dp.get(key)
+        if not item:
+            continue
+        is_off = item.get("status") == "official"
+        if is_off:
+            bg, bd, fg, dot = "#ECFDF5", "#6EE7B7", "#065F46", "🟢"
+            tag = "Uradni podatek"
+        else:
+            bg, bd, fg, dot = "#FFFBEB", "#FDE68A", "#92400E", "🟡"
+            tag = "Približek (odprti vir)"
+        pills.append(
+            f"<span title='{item.get('source_label', '')}' style='display:inline-flex;align-items:center;gap:5px;"
+            f"background:{bg};border:1px solid {bd};color:{fg};border-radius:999px;padding:3px 10px;"
+            f"font-size:11.5px;font-weight:600;white-space:nowrap;'>"
+            f"{dot} <span>{item.get('title_sl', key)}:</span> "
+            f"<span style='font-weight:500;'>{item.get('source_label', tag)}</span></span>"
+        )
+    st.markdown(
+        f"<div style='display:flex;flex-wrap:wrap;gap:6px;margin:0.35rem 0 0.65rem 0;'>{''.join(pills)}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _render_worldcover_legend() -> None:
@@ -535,8 +800,13 @@ def _render_interactive_factor_map(
     with c3:
         basemap = st.selectbox(
             "Podlaga",
-            options=["satellite", "topo", "osm"],
-            format_func=lambda x: {"satellite": "Satelit", "topo": "Topografska", "osm": "OpenStreetMap"}[x],
+            options=["satellite", "gurs_dof", "topo", "osm"],
+            format_func=lambda x: {
+                "satellite": "Satelit (Esri)",
+                "gurs_dof": "🇸🇮 GURS Ortofoto (0,25 m)",
+                "topo": "Topografska",
+                "osm": "OpenStreetMap",
+            }[x],
             key=f"{widget_prefix}_bm_{bundle_id}",
         )
 
@@ -560,6 +830,7 @@ def _render_interactive_factor_map(
         basemap_mode=basemap,
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
+        aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
         aoi_bbox_3794=mg["bbox_3794"],
         aoi_metric_crs="EPSG:3794",
         aoi_outline_label=f"Območje analize ({mg['municipality_label']}, D96/TM)",
@@ -671,10 +942,12 @@ def _build_candidates_dataframe(candidates: list[dict[str, Any]]) -> pd.DataFram
         rows.append(
             {
                 "#": f"#{c['rank']}",
+                "Lega": c.get("location_hint") or "-",
                 "Površina [ha]": c["area_ha"],
                 "Ocena (0–100)": c["mean_score"],
                 "Naklon [°]": c["mean_slope_deg"] if c["mean_slope_deg"] is not None else "-",
                 "Osončenost": c["mean_solar_index"] if c["mean_solar_index"] is not None else "-",
+                "Gozd [%]": f"{c['forest_share_pct']:.0f} %" if c.get("forest_share_pct") is not None else "-",
                 "Odd. ceste [m]": c["mean_dist_roads_m"] if c["mean_dist_roads_m"] is not None else "-",
                 "Odd. storitve [m]": c["mean_dist_services_m"] if c["mean_dist_services_m"] is not None else "-",
                 "D96/TM (E, N)": f"{ce:.0f}, {cn:.0f}",
@@ -755,6 +1028,7 @@ def _render_mcda_map_fragment(
     choice_keys = [k for k, _ in layer_choices]
     choice_labels = {k: lbl for k, lbl in layer_choices}
 
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
     m1, m2, m3 = st.columns([2.2, 1.3, 1.0])
     with m1:
         sel_layer = st.selectbox(
@@ -776,8 +1050,13 @@ def _render_mcda_map_fragment(
     with m3:
         basemap = st.selectbox(
             "Podlaga",
-            options=["satellite", "topo", "osm"],
-            format_func=lambda x: {"satellite": "Satelit", "topo": "Topografska", "osm": "OpenStreetMap"}[x],
+            options=["satellite", "gurs_dof", "topo", "osm"],
+            format_func=lambda x: {
+                "satellite": "Satelit (Esri)",
+                "gurs_dof": "🇸🇮 GURS Ortofoto (0,25 m)",
+                "topo": "Topografska",
+                "osm": "OpenStreetMap",
+            }[x],
             key=f"{widget_prefix}_bm_{run_id}",
         )
 
@@ -842,6 +1121,7 @@ def _render_mcda_map_fragment(
         basemap_mode=basemap,
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
+        aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
         aoi_bbox_3794=mg["bbox_3794"],
         aoi_metric_crs="EPSG:3794",
         aoi_outline_label=f"Območje MCDA ({mg['municipality_label']}, D96/TM)",
@@ -849,38 +1129,39 @@ def _render_mcda_map_fragment(
         lang="sl",
     )
 
-    # Top-5 Candidate Sites outlines + crisp numbered pins
+    # Top-5 Candidate Sites outlines (crisp gold dashed) + high-contrast #0F172A numbered pins
     candidates = mcda_res.get("candidate_sites") or []
     if candidates:
         fg_cands = folium.FeatureGroup(name="🎯 Top kandidatna območja (#1–#5)", show=True)
         for c in candidates:
             clat, clon = c["centroid_wgs84"]
+            loc_h = c.get("location_hint") or ""
+            loc_sep = f" · {loc_h}" if loc_h else ""
             tip = (
-                f"<b>{c['label']}</b><br>"
-                f"Površina: {c['area_ha']:.2f} ha<br>"
-                f"Ocena: {c['mean_score']:.1f} / 100<br>"
+                f"<b>#{c['rank']} · {c['area_ha']:.1f} ha · Ocena {c['mean_score']:.1f}{loc_sep}</b><br>"
                 f"Naklon: {c['mean_slope_deg']}° · Osonč.: {c['mean_solar_index']}/100"
             )
             if c.get("polygon_wgs84"):
                 folium.GeoJson(
                     {"type": "Feature", "geometry": c["polygon_wgs84"], "properties": {"label": c["label"]}},
                     style_function=lambda _feat: {
-                        "color": "#0F766E",
+                        "color": "#FACC15",
                         "weight": 2.6,
-                        "fillColor": "#14B8A6",
-                        "fillOpacity": 0.16,
+                        "dashArray": "5, 4",
+                        "fillColor": "#FFFFFF",
+                        "fillOpacity": 0.12,
                     },
                     tooltip=tip,
                 ).add_to(fg_cands)
 
             pin_html = (
-                f"<div style='background:#0F766E;color:#FFFFFF;border:2px solid #FFFFFF;"
-                f"border-radius:999px;width:28px;height:28px;line-height:24px;text-align:center;"
-                f"font-weight:700;font-size:12px;box-shadow:0 2px 6px rgba(15,23,42,0.35);'>#{c['rank']}</div>"
+                f"<div style='background:#0F172A;color:#FFFFFF;border:2.5px solid #FFFFFF;"
+                f"border-radius:999px;width:30px;height:30px;line-height:25px;text-align:center;"
+                f"font-weight:800;font-size:12px;box-shadow:0 2px 8px rgba(15,23,42,0.55);'>#{c['rank']}</div>"
             )
             folium.Marker(
                 location=[clat, clon],
-                icon=folium.DivIcon(html=pin_html, icon_size=(28, 28), icon_anchor=(14, 14)),
+                icon=folium.DivIcon(html=pin_html, icon_size=(30, 30), icon_anchor=(15, 15)),
                 tooltip=tip,
             ).add_to(fg_cands)
         fg_cands.add_to(fmap)
@@ -913,6 +1194,7 @@ def _render_mcda_map_fragment(
 @st.fragment
 def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
     """Instant, @st.fragment-powered MCDA Studio in Workspace 3 (recomputes < 0.2 s)."""
+    _render_methodology_popover("ws3_mcda")
     preset_keys = list(MCDA_PRESETS.keys())
     preset_labels = {k: MCDA_PRESETS[k]["short_sl"] for k in preset_keys}
 
@@ -996,6 +1278,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
     st.session_state["mcda_run_id"] = run_sig
 
     with col_vis:
+        _render_data_provenance_strip(bundle)
         _render_mcda_kpi_strip(mcda_res)
         _render_mcda_map_fragment(bundle, mcda_res, run_sig, widget_prefix="ws3_mcda")
 
@@ -1016,6 +1299,153 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             st.session_state["selected_candidate_site"] = candidates[sel_idx]
         else:
             st.warning("Nobeno povezano območje ne dosega minimalne površine. Znižajte prag površine ali prilagodite omejitve.")
+
+        # Geoinformatics II: Interactive MCDA Sensitivity Analysis (OAT ±% + 4 Scenarios)
+        with st.expander("📈 Analiza občutljivosti MCDA (Stabilnost izbora lokacij)", expanded=False):
+            sa_c1, sa_c2 = st.columns([1.2, 1.8])
+            with sa_c1:
+                pert_choice = st.pills(
+                    "Stopnja perturbacije uteži (OAT)",
+                    options=[10, 20, 30],
+                    default=20,
+                    format_func=lambda v: f"±{v} %",
+                    key="ws3_sens_pert_pills",
+                ) or 20
+            with sa_c2:
+                st.markdown("<div style='height:22px;'></div>", unsafe_allow_html=True)
+                run_sens_btn = st.button(
+                    f"🔬 Zaženi analizo občutljivosti (±{pert_choice} % uteži + scenariji)",
+                    key="ws3_run_sens_btn",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+            sens_cache_key = f"sens:{run_sig}:{pert_choice}"
+            if run_sens_btn:
+                sens_res = run_mcda_sensitivity_analysis(
+                    bundle,
+                    base_weights=raw_weights,
+                    constraints=constraints,
+                    base_candidates=candidates,
+                    perturbation_pct=float(pert_choice),
+                    criteria_override=mcda_res.get("criteria"),
+                    exclusion_mask_override=mcda_res.get("exclusion_mask"),
+                )
+                st.session_state["mcda_sensitivity_result"] = sens_res
+                st.session_state["mcda_sensitivity_key"] = sens_cache_key
+
+            sens_res = (
+                st.session_state.get("mcda_sensitivity_result")
+                if st.session_state.get("mcda_sensitivity_key") == sens_cache_key
+                else None
+            )
+            if sens_res is not None:
+                mi = sens_res.get("most_influential_criterion") or {}
+                c5_min, c5_max = sens_res["class5_area_range_ha"]
+                st.markdown(
+                    f"""
+                    <div class="gn-kpi-grid">
+                      <div class="gn-kpi-card">
+                        <div class="gn-kpi-label">Stabilnost zmagovalca (#1)</div>
+                        <div class="gn-kpi-value" style="color:#0F766E;">{sens_res['top1_stability_pct']:.1f} %</div>
+                        <div class="gn-kpi-sub">Ohrani 1. mesto v vseh testih</div>
+                      </div>
+                      <div class="gn-kpi-card">
+                        <div class="gn-kpi-label">Najbolj vpliven kriterij</div>
+                        <div class="gn-kpi-value" style="font-size:1.0rem;">{mi.get('label_sl', '-')}</div>
+                        <div class="gn-kpi-sub">Δ Razred 5: {mi.get('delta_class5_ha', 0.0):.1f} ha</div>
+                      </div>
+                      <div class="gn-kpi-card">
+                        <div class="gn-kpi-label">Testiranih scenarijev</div>
+                        <div class="gn-kpi-value">{sens_res['n_scenarios']}</div>
+                        <div class="gn-kpi-sub">14 OAT (±{int(sens_res['perturbation_pct'])} %) + 4 scenariji</div>
+                      </div>
+                      <div class="gn-kpi-card">
+                        <div class="gn-kpi-label">Razpon Razreda 5</div>
+                        <div class="gn-kpi-value">{c5_min:.1f}–{c5_max:.1f} ha</div>
+                        <div class="gn-kpi-sub">Osnova: {sens_res['base_class5_ha']:.1f} ha</div>
+                      </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                ch_s1, ch_s2 = st.columns(2)
+                with ch_s1:
+                    runs = sens_res["scenario_runs"]
+                    c_lbls = sens_res["candidate_labels"]
+                    if c_lbls and runs:
+                        z_mat = [[r["ranks"][ci] for r in runs] for ci in range(len(c_lbls))]
+                        fig_hm = go.Figure(
+                            go.Heatmap(
+                                z=z_mat,
+                                x=[r["label_sl"] for r in runs],
+                                y=c_lbls,
+                                colorscale="Teal_r",
+                                zmin=1,
+                                zmax=max(2, len(c_lbls)),
+                                text=z_mat,
+                                texttemplate="#%{text}",
+                                colorbar=dict(title="Rang", dtick=1),
+                            )
+                        )
+                        fig_hm.update_layout(
+                            title="Stabilnost rangov (#1–#5) po scenarijih",
+                            height=300,
+                            margin=dict(l=10, r=10, t=36, b=80),
+                            xaxis=dict(tickangle=-40, tickfont=dict(size=10)),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)",
+                        )
+                        st.plotly_chart(fig_hm, use_container_width=True)
+                with ch_s2:
+                    s_crit = sens_res["sensitivity_by_criterion"]
+                    if s_crit:
+                        s_rev = list(reversed(s_crit))
+                        fig_tor = go.Figure()
+                        fig_tor.add_trace(
+                            go.Bar(
+                                y=[r["label_sl"] for r in s_rev],
+                                x=[r["signed_delta_ha_plus"] for r in s_rev],
+                                orientation="h",
+                                name=f"+{int(sens_res['perturbation_pct'])} % utež",
+                                marker_color="#0F766E",
+                            )
+                        )
+                        fig_tor.add_trace(
+                            go.Bar(
+                                y=[r["label_sl"] for r in s_rev],
+                                x=[r["signed_delta_ha_minus"] for r in s_rev],
+                                orientation="h",
+                                name=f"-{int(sens_res['perturbation_pct'])} % utež",
+                                marker_color="#F97316",
+                            )
+                        )
+                        fig_tor.update_layout(
+                            title="Tornado graf: Δ površine Razreda 5 [ha]",
+                            barmode="overlay",
+                            height=300,
+                            margin=dict(l=10, r=10, t=36, b=35),
+                            xaxis_title="Sprememba površine Razreda 5 [ha]",
+                            legend=dict(orientation="h", y=1.12, x=0.0),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)",
+                        )
+                        st.plotly_chart(fig_tor, use_container_width=True)
+
+                stab_df = pd.DataFrame(sens_res["candidate_stability"])
+                if not stab_df.empty:
+                    st.dataframe(stab_df, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "💾 Prenesi analizo občutljivosti (.csv)",
+                        data=stab_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"geonaselje_obcutljivost_{bundle['master_grid']['municipality_key'] or 'slovenija'}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="ws3_dl_sens_csv",
+                    )
+            else:
+                st.caption("Kliknite zgornji gumb za hiter izračun 18 scenarijev občutljivosti (14 OAT perturbacij + 4 scenariji načrtovanja).")
 
         _render_mcda_charts(mcda_res)
 
@@ -1160,6 +1590,7 @@ def _render_opn_map_fragment(
         basemap_mode=basemap,
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
+        aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
         aoi_bbox_3794=mg["bbox_3794"],
         aoi_metric_crs="EPSG:3794",
         aoi_outline_label=f"Območje OPN primerjave ({mg['municipality_label']}, D96/TM)",
@@ -1220,9 +1651,24 @@ def _render_opn_map_fragment(
     _render_opn_legend()
 
 
+def _render_opn_download_guide() -> None:
+    """Render concise, scannable Slovenian OPN download instructions beside/below OPN uploaders."""
+    with st.expander("📖 Navodila: Kako prenesti uradni OPN (namensko rabo prostora)?", expanded=False):
+        st.markdown(
+            """
+1. **Vir 1 — PIS (Prostorski informacijski sistem):** [https://pis.gov.si/](https://pis.gov.si/) → *Podatki* → *Prenos podatkov* → izberite **Namenska raba prostora (NRP)** in želeno občino.
+2. **Vir 2 — eProstor JGP (GURS):** [https://ipi.eprostor.gov.si/jgp/](https://ipi.eprostor.gov.si/jgp/) → *Prostorski akti / Namenska raba prostora (OPN)* → prenesite sloj za izbrano občino.
+3. **Podprti formati za uvoz:** `.gpkg` (*GeoPackage — priporočeno*), `.geojson` ali `.zip` (*stisnjen Shapefile z `.shp/.dbf/.shx/.prj`*). Koordinatni sistem **D96/TM (`EPSG:3794`)** ali **WGS84** se zazna samodejno.
+4. **Oznake NRP v modelu:** `SS / SB / SK / SP` = stanovanjske površine, `CU` = centralne dejavnosti (mešana raba), `K1 / K2` = kmetijska zemljišča, `G` = gozd.
+5. **Trajno shranjevanje (Šempeter–Vrtojba / Ravne na Koroškem):** Datoteko lahko enkrat naložite tukaj za takojšnjo analizo ali jo shranite v `data/<obcina>/opn_nrp.gpkg` v GitHub repozitoriju za samodejno nalaganje ob vsakem zagonu.
+            """
+        )
+
+
 @st.fragment
 def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any]) -> None:
     """Interactive Workspace 4 Studio: OPN Concordance Matrix, Conflict Causes, and 300 DPI Report Exports."""
+    _render_methodology_popover("ws4_opn")
     # Inline OPN uploader synced with session state
     up_col, ctrl1, ctrl2 = st.columns([1.8, 1.2, 1.0])
     with up_col:
@@ -1238,6 +1684,7 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
                 st.session_state["opn_uploaded_name"] = inline_opn.name
             else:
                 st.error("Datoteke OPN ni bilo mogoče prebrati. Preverite format (.geojson, .gpkg ali .zip Shapefile).")
+        _render_opn_download_guide()
     with ctrl1:
         thresh = st.slider(
             "Prag primernosti modela (0–100)",
@@ -1415,17 +1862,28 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
 # Part 4: 3D Terrain & Settlement Studio (PyDeck 3D + Plotly 3D)
 # ---------------------------------------------------------------------------
 def _render_3d_kpi_strip(ev: dict[str, Any]) -> None:
+    target_u = int(ev.get("target_units", ev["n_units"]))
+    achieved_u = int(ev.get("achieved_units", ev["n_units"]))
+    lim_txt = str(ev.get("limiting_factor", ""))
+    park_pm = int(ev.get("total_parking_spaces", 0))
+    cut_m3 = float(ev.get("cut_m3", ev.get("total_cut_fill_m3", 0.0) * 0.5))
+    fill_m3 = float(ev.get("fill_m3", ev.get("total_cut_fill_m3", 0.0) * 0.5))
+    net_m3 = float(ev.get("net_balance_m3", cut_m3 - fill_m3))
+    sun_h = float(ev.get("daily_sun_hours", ev.get("direct_sun_hours", 0.0)))
+    sun_pct = float(ev.get("daily_unshaded_pct", ev.get("unshaded_pct", 0.0)))
+    bal_color = "#0F766E" if abs(net_m3) <= 0.25 * max(1.0, cut_m3 + fill_m3) else "#B45309"
+
     html = f"""
     <div class="gn-kpi-grid">
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Št. stanovanj</div>
-        <div class="gn-kpi-value">{ev['n_units']}</div>
-        <div class="gn-kpi-sub">{ev['n_buildings']} stavb · {ev['density_units_per_ha']:.1f} stan./ha</div>
+        <div class="gn-kpi-label">Stanovanja (doseženo / cilj)</div>
+        <div class="gn-kpi-value">{achieved_u} / {target_u}</div>
+        <div class="gn-kpi-sub">{ev['n_buildings']} stavb · {lim_txt or f"{ev['density_units_per_ha']:.1f} stan./ha"}</div>
       </div>
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">FZ / FI</div>
-        <div class="gn-kpi-value">{ev['fz']:.3f} / {ev['fi']:.2f}</div>
-        <div class="gn-kpi-sub">BTP: {ev['total_btp_m2']:.0f} m²</div>
+        <div class="gn-kpi-label">Parkirišča · FZ / FI</div>
+        <div class="gn-kpi-value">{park_pm} PM</div>
+        <div class="gn-kpi-sub">FZ {ev['fz']:.3f} · FI {ev['fi']:.2f} · BTP {ev['total_btp_m2']:.0f} m²</div>
       </div>
       <div class="gn-kpi-card">
         <div class="gn-kpi-label">Zelene površine (FZP)</div>
@@ -1433,14 +1891,14 @@ def _render_3d_kpi_strip(ev: dict[str, Any]) -> None:
         <div class="gn-kpi-sub">Ceste: {ev['road_length_m']:.0f} m ({ev['road_area_pct']:.1f} %)</div>
       </div>
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Nezasenčenost</div>
-        <div class="gn-kpi-value">{ev['unshaded_pct']:.1f} %</div>
-        <div class="gn-kpi-sub">Sonca: ~{ev['direct_sun_hours']:.1f} h/dan</div>
+        <div class="gn-kpi-label">Dnevno sonce</div>
+        <div class="gn-kpi-value">{sun_h:.1f} h/dan</div>
+        <div class="gn-kpi-sub">{sun_pct:.1f} % nezasenčenosti</div>
       </div>
       <div class="gn-kpi-card">
         <div class="gn-kpi-label">Izkop / Nasip</div>
-        <div class="gn-kpi-value">{ev['total_cut_fill_m3']:.0f} m³</div>
-        <div class="gn-kpi-sub">{ev['cut_fill_per_unit_m3']:.1f} m³/stan. · naklon {ev['mean_building_slope_deg']:.1f}°</div>
+        <div class="gn-kpi-value">{cut_m3:,.0f} / {fill_m3:,.0f} m³</div>
+        <div class="gn-kpi-sub" style="color:{bal_color};">Bilanca: {net_m3:+,.0f} m³ · naklon {ev['mean_building_slope_deg']:.1f}°</div>
       </div>
       <div class="gn-kpi-card">
         <div class="gn-kpi-label">Skupna ocena</div>
@@ -1481,8 +1939,7 @@ def _render_3d_comparison_chart(eval_b: dict[str, Any]) -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
-@st.fragment
-def _render_3d_viewer_fragment(
+def _render_3d_viewer_core(
     bundle: dict[str, Any],
     mcda_res: dict[str, Any] | None,
     gen_b: dict[str, Any],
@@ -1492,28 +1949,61 @@ def _render_3d_viewer_fragment(
     default_concept: str = "A",
     widget_prefix: str = "m3d",
     compact: bool = False,
-) -> tuple[str, dict[str, Any]]:
-    """Interactive 3D Viewer Fragment: Concept A/B/C pills + PyDeck/Plotly 3D toggle + Sun/Shadow controls."""
+    lod_level: str | None = None,
+    selected_building_id: str | None = None,
+    topology_report: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Core Interactive 3D Viewer: Concept A/B/C + LoD 0/1/2 + PyDeck/Plotly 3D + Sun/Shadow controls."""
     c_keys = ["A", "B", "C"]
     c_labels = {k: CONCEPT_SPECS[k]["short_sl"] for k in c_keys}
+    lod_keys = ["LoD 0", "LoD 1", "LoD 2"]
 
-    r1_c1, r1_c2 = st.columns([1.6, 1.4])
-    with r1_c1:
-        concept_key = st.pills(
-            "Urbanistična zasnova",
-            options=c_keys,
-            default=default_concept if default_concept in c_keys else "A",
-            format_func=lambda k: c_labels[k],
-            key=f"{widget_prefix}_concept_{run_id}",
-        ) or default_concept
-    with r1_c2:
-        view_mode = st.pills(
-            "3D Pogled",
-            options=["pydeck", "plotly"],
-            default="pydeck",
-            format_func=lambda x: "🌍 3D Satelitski pogled (PyDeck)" if x == "pydeck" else "⛰️ 3D Model terena (Plotly)",
-            key=f"{widget_prefix}_view_{run_id}",
-        ) or "pydeck"
+    if not compact:
+        r1_c1, r1_c2, r1_c3 = st.columns([1.4, 1.2, 1.2])
+        with r1_c1:
+            concept_key = st.pills(
+                "Urbanistična zasnova",
+                options=c_keys,
+                default=default_concept if default_concept in c_keys else "A",
+                format_func=lambda k: c_labels[k],
+                key=f"{widget_prefix}_concept_{run_id}",
+            ) or default_concept
+        with r1_c2:
+            active_lod = st.pills(
+                "Raven podrobnosti (LoD)",
+                options=lod_keys,
+                default=lod_level if lod_level in lod_keys else st.session_state.get("ws5_lod_level", "LoD 2"),
+                format_func=lambda k: LOD_LEVEL_SPECS[k]["label_sl"],
+                key=f"{widget_prefix}_lod_{run_id}",
+            ) or "LoD 2"
+            st.session_state["ws5_lod_level"] = active_lod
+        with r1_c3:
+            view_mode = st.pills(
+                "3D Pogled",
+                options=["pydeck", "plotly"],
+                default="plotly",
+                format_func=lambda x: "🌍 Satelit (PyDeck)" if x == "pydeck" else "⛰️ Teren 3D (Plotly)",
+                key=f"{widget_prefix}_view_{run_id}",
+            ) or "plotly"
+    else:
+        r1_c1, r1_c2 = st.columns([1.6, 1.4])
+        with r1_c1:
+            concept_key = st.pills(
+                "Urbanistična zasnova",
+                options=c_keys,
+                default=default_concept if default_concept in c_keys else "A",
+                format_func=lambda k: c_labels[k],
+                key=f"{widget_prefix}_concept_{run_id}",
+            ) or default_concept
+        with r1_c2:
+            view_mode = st.pills(
+                "3D Pogled",
+                options=["pydeck", "plotly"],
+                default="pydeck",
+                format_func=lambda x: "🌍 3D Satelitski pogled (PyDeck)" if x == "pydeck" else "⛰️ 3D Model terena (Plotly)",
+                key=f"{widget_prefix}_view_{run_id}",
+            ) or "pydeck"
+        active_lod = lod_level or "LoD 2"
 
     cur_eval = eval_b
     if not compact:
@@ -1558,10 +2048,27 @@ def _render_3d_viewer_fragment(
                 z_exag = 1.5
 
         if season != eval_b.get("season") or abs(hour - float(eval_b.get("hour", 12.0))) > 0.1:
-            cur_eval = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=hour)
+            eval_cache = st.session_state.setdefault("_model_3d_cache", {})
+            ev_key = f"eval:{run_id}:{season}:{hour:.1f}"
+            if ev_key in eval_cache:
+                cur_eval = eval_cache[ev_key]
+            else:
+                cur_eval = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=hour)
+                eval_cache[ev_key] = cur_eval
     else:
         bm_3d = "satellite"
         z_exag = 1.6
+
+    # Look up active topology report for this (run_id, concept_key) if caller didn't pass one explicitly
+    eff_topo = topology_report
+    if eff_topo is None and not compact and st.session_state.get("ws5_highlight_topo_errors", True):
+        eff_topo = (st.session_state.get("ws5_topology_reports") or {}).get(f"{run_id}:{concept_key}")
+
+    # Only highlight selected_building_id if it belongs to the active concept
+    valid_ids = {b["id"] for b in gen_b["concepts"][concept_key]["proposed_buildings"]}
+    eff_sel_id = selected_building_id if (selected_building_id in valid_ids) else (
+        st.session_state.get("ws5_selected_bldg_id") if st.session_state.get("ws5_selected_bldg_id") in valid_ids else None
+    )
 
     ev_item = cur_eval["evaluations"][concept_key]
     _render_3d_kpi_strip(ev_item)
@@ -1570,9 +2077,18 @@ def _render_3d_viewer_fragment(
         st.caption(
             f"☀️ Sončni kot ({SEASON_SPECS[cur_eval['season']]['label_sl']}, {cur_eval['hour']:.0f}:00): "
             f"višina **{cur_eval['sun_alt_deg']:.1f}°**, azimut **{cur_eval['sun_az_deg']:.0f}°** · "
+            f"Prikaz: **{LOD_LEVEL_SPECS[active_lod]['label_sl']}** · "
             f"Držite desni klik ali Ctrl+povlek za nagib in vrtenje v 3D."
         )
-        deck = build_pydeck_3d_scene(gen_b, cur_eval, concept_key=concept_key, basemap_mode=bm_3d)
+        deck = build_pydeck_3d_scene(
+            gen_b,
+            cur_eval,
+            concept_key=concept_key,
+            basemap_mode=bm_3d,
+            lod_level=active_lod,
+            selected_building_id=eff_sel_id,
+            topology_report=eff_topo,
+        )
         st.pydeck_chart(deck, use_container_width=True, height=520)
     else:
         surf_col_mode = st.radio(
@@ -1589,50 +2105,472 @@ def _render_3d_viewer_fragment(
             mcda_result=mcda_res,
             color_by=surf_col_mode,
             z_exag=float(z_exag),
+            lod_level=active_lod,
+            selected_building_id=eff_sel_id,
+            topology_report=eff_topo,
         )
         st.plotly_chart(fig3d, use_container_width=True)
 
-    return concept_key, cur_eval
+    return concept_key, cur_eval, active_lod
+
+
+@st.fragment
+def _render_3d_viewer_fragment(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
+    gen_b: dict[str, Any],
+    eval_b: dict[str, Any],
+    run_id: str,
+    *,
+    default_concept: str = "A",
+    widget_prefix: str = "m3d",
+    compact: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Standalone fragment wrapper for Workspace 1 (AI Assistant) 3D preview."""
+    ck, ev, _ = _render_3d_viewer_core(
+        bundle,
+        mcda_res,
+        gen_b,
+        eval_b,
+        run_id,
+        default_concept=default_concept,
+        widget_prefix=widget_prefix,
+        compact=compact,
+    )
+    return ck, ev
+
+
+def _extract_drawn_polygon_geojson(draw_out: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Safely extract the latest valid Polygon/MultiPolygon GeoJSON geometry from ``st_folium`` Draw output."""
+    if not isinstance(draw_out, dict):
+        return None
+    candidates: list[dict[str, Any]] = []
+    lad = draw_out.get("last_active_drawing")
+    if isinstance(lad, dict):
+        candidates.append(lad)
+    all_d = draw_out.get("all_drawings")
+    if isinstance(all_d, list) and all_d:
+        for item in reversed(all_d):
+            if isinstance(item, dict):
+                candidates.append(item)
+
+    for feat in candidates:
+        geom = feat.get("geometry") if feat.get("type") == "Feature" else feat
+        if isinstance(geom, dict) and geom.get("type") in ("Polygon", "MultiPolygon"):
+            coords = geom.get("coordinates")
+            if coords:
+                return geom
+    return None
+
+
+def _render_ws5_draw_polygon_panel(bundle: dict[str, Any], mcda_res: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Interactive Folium Draw map with GURS DOF 0.25m, Esri Satellite, and GURS Kataster nepremičnin (KN) WMS."""
+    mg = bundle["master_grid"]
+    saved_geom = st.session_state.get("custom_3d_polygon_wgs84")
+
+    # Center map on existing drawn polygon, or Candidate #1, or AOI center
+    c_lat, c_lon = float(mg["center_lat"]), float(mg["center_lon"])
+    zoom_start = 15
+    if saved_geom is not None:
+        s_prev = build_site_info_from_polygon(saved_geom, label="Ročno narisano območje", is_d96=False)
+        if s_prev is not None:
+            c_lat, c_lon = s_prev["centroid_wgs84"]
+            zoom_start = 16
+    elif mcda_res and mcda_res.get("candidate_sites"):
+        c_lat, c_lon = mcda_res["candidate_sites"][0]["centroid_wgs84"]
+        zoom_start = 15
+
+    m = folium.Map(location=[c_lat, c_lon], zoom_start=zoom_start, tiles=None, control_scale=True)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="🛰️ Satelitska podlaga (Esri)",
+        max_zoom=19,
+        show=True,
+    ).add_to(m)
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers="SI.GURS.ZPD:DOF025",
+        fmt="image/jpeg",
+        transparent=False,
+        version="1.3.0",
+        attr="© GURS — DOF 0,25 m",
+        name="🇸🇮 GURS Ortofoto (DOF 0,25 m)",
+        overlay=False,
+        control=True,
+        show=False,
+    ).add_to(m)
+    folium.TileLayer(
+        tiles="OpenStreetMap",
+        name="🛣️ Osnovna karta (OpenStreetMap)",
+        max_zoom=19,
+        show=False,
+    ).add_to(m)
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers=GURS_KN_LAYERS,
+        fmt="image/png",
+        transparent=True,
+        version="1.3.0",
+        attr="© GURS — Kataster nepremičnin",
+        name="📐 GURS Kataster nepremičnin (parcele)",
+        overlay=True,
+        control=True,
+        show=True,
+    ).add_to(m)
+
+    if saved_geom is not None:
+        folium.GeoJson(
+            {"type": "Feature", "geometry": saved_geom, "properties": {"name": "Narisano območje zasnove"}},
+            name="✅ Narisano območje zasnove",
+            style_function=lambda _f: {
+                "color": "#0F766E",
+                "weight": 3,
+                "fillColor": "#14B8A6",
+                "fillOpacity": 0.25,
+            },
+        ).add_to(m)
+
+    Draw(
+        export=False,
+        draw_options={
+            "polygon": True,
+            "rectangle": True,
+            "circle": False,
+            "polyline": False,
+            "marker": False,
+            "circlemarker": False,
+        },
+        edit_options={"edit": True, "remove": True},
+    ).add_to(m)
+    Fullscreen(position="topleft").add_to(m)
+    folium.LayerControl(collapsed=False).add_to(m)
+
+    st.caption(
+        "✏️ Uporabite orodje **Poligon** ali **Pravokotnik** na levi strani karte (lahko sledite mejam **GURS Katastra nepremičnin** "
+        "in preklopite na **GURS Ortofoto 0,25 m** v zgornjem desnem meniju)."
+    )
+    draw_key = f"ws5_draw_map_{st.session_state['bundle_id']}_{st.session_state['ws5_draw_map_nonce']}"
+    draw_out = st_folium(
+        m,
+        width=None,
+        height=440,
+        returned_objects=["last_active_drawing", "all_drawings"],
+        key=draw_key,
+    )
+
+    new_geom = _extract_drawn_polygon_geojson(draw_out)
+    if new_geom is not None:
+        cand_info = build_site_info_from_polygon(new_geom, label="Ročno narisano območje", is_d96=False)
+        if cand_info is not None:
+            st.session_state["custom_3d_polygon_wgs84"] = cand_info["polygon_wgs84"]
+            st.session_state["custom_3d_polygon_area_ha"] = cand_info["area_ha"]
+            saved_geom = cand_info["polygon_wgs84"]
+
+    site_info = (
+        build_site_info_from_polygon(saved_geom, label="Ročno narisano območje", is_d96=False)
+        if saved_geom is not None
+        else None
+    )
+
+    info_c, btn_c = st.columns([3.0, 1.0])
+    with info_c:
+        if site_info is not None:
+            st.success(
+                f"✅ **Narisano območje:** {site_info['area_ha']:.2f} ha ({site_info['area_m2']:,.0f} m²) · "
+                f"D96/TM ({site_info['centroid_d96'][0]:.0f}, {site_info['centroid_d96'][1]:.0f})"
+            )
+        else:
+            st.info("Narišite poligon ali pravokotnik na karti (najmanj 400 m²), da se takoj generirajo 3D zasnove naselja.")
+    with btn_c:
+        if st.button("🗑️ Počisti poligon", use_container_width=True, key="ws5_clear_drawn_poly"):
+            st.session_state["custom_3d_polygon_wgs84"] = None
+            st.session_state["custom_3d_polygon_area_ha"] = 0.0
+            st.session_state["ws5_draw_map_nonce"] = int(st.session_state.get("ws5_draw_map_nonce", 0)) + 1
+            st.rerun()
+
+    return site_info
+
+
+def _render_ws5_upload_parcel_panel() -> dict[str, Any] | None:
+    """Upload a cadastral parcel or site boundary file (.geojson / .gpkg / .zip) in EPSG:3794 or WGS84."""
+    up = st.file_uploader(
+        "📂 Naloži katastrsko parcelo ali mejo območja (.geojson, .gpkg, .zip Shapefile)",
+        type=["geojson", "json", "gpkg", "zip"],
+        key="ws5_parcel_uploader",
+    )
+    if up is not None and up.name != st.session_state.get("uploaded_3d_parcel_name"):
+        gdf = _load_vector_from_source(up.getvalue(), up.name)
+        if gdf is not None and not gdf.empty:
+            poly_gdf = gdf[gdf.geometry.notnull() & gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])].copy()
+            if not poly_gdf.empty:
+                poly_gdf["geometry"] = poly_gdf.geometry.buffer(0)
+                poly_gdf = poly_gdf[~poly_gdf.geometry.is_empty].reset_index(drop=True)
+                st.session_state["uploaded_3d_parcel_gdf"] = poly_gdf
+                st.session_state["uploaded_3d_parcel_name"] = up.name
+            else:
+                st.warning("Datoteka ne vsebuje poligonskih geometrij (parcel).")
+        else:
+            st.warning("Datoteke ni bilo mogoče prebrati. Preverite, ali gre za veljaven GeoJSON, GeoPackage ali Shapefile ZIP.")
+
+    gdf = st.session_state.get("uploaded_3d_parcel_gdf")
+    if gdf is None or gdf.empty:
+        st.info(
+            "Naložite eno ali več katastrskih parcel (GURS KN, izvoz iz QGIS/eProstor) v formatu `.geojson`, `.gpkg` ali `.zip`. "
+            "Koordinatni sistem D96/TM (`EPSG:3794`) ali WGS84 se zazna samodejno."
+        )
+        return None
+
+    # Build human-readable parcel labels
+    id_cols = [c for c in gdf.columns if str(c).lower() in ("parc_st", "parcela", "st_parcele", "eid_parcela", "oznaka", "ime", "name", "id")]
+    labels: list[str] = []
+    for idx, row in gdf.iterrows():
+        area_m2 = float(row.geometry.area)
+        tag = f"Parcela #{idx + 1}"
+        if id_cols:
+            val = row.get(id_cols[0])
+            if val is not None and str(val).strip():
+                tag = f"{id_cols[0]}: {val}"
+        labels.append(f"{tag} ({area_m2 / 10000.0:.2f} ha · {area_m2:,.0f} m²)")
+
+    if len(labels) == 1:
+        selected_indices = [0]
+    else:
+        default_sel = labels[: min(3, len(labels))]
+        chosen = st.multiselect(
+            f"Izberite eno ali več parcel iz datoteke `{st.session_state.get('uploaded_3d_parcel_name', '')}`",
+            options=labels,
+            default=default_sel,
+            key="ws5_uploaded_parcel_select",
+        )
+        selected_indices = [labels.index(lbl) for lbl in chosen] if chosen else [0]
+
+    merged_d96 = unary_union([gdf.iloc[i].geometry for i in selected_indices])
+    site_info = build_site_info_from_polygon(
+        merged_d96,
+        label=f"Uvožena parcela ({st.session_state.get('uploaded_3d_parcel_name', 'parcela')})",
+        is_d96=True,
+    )
+    if site_info is not None:
+        st.success(
+            f"✅ **Izbrano uvoženo območje ({len(selected_indices)} parcel):** "
+            f"{site_info['area_ha']:.2f} ha ({site_info['area_m2']:,.0f} m²) · "
+            f"D96/TM ({site_info['centroid_d96'][0]:.0f}, {site_info['centroid_d96'][1]:.0f})"
+        )
+    else:
+        st.warning("Izbrana parcela je premajhna (< 400 m²) ali neveljavna.")
+    return site_info
 
 
 @st.fragment
 def _render_workspace_5_studio(
     bundle: dict[str, Any],
-    mcda_res: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
     opn_res: dict[str, Any] | None,
 ) -> None:
-    """Full Interactive Workspace 5: 3D Terrain & Settlement Studio + 3-Concept Comparison + Full Report Export."""
-    cands = mcda_res.get("candidate_sites") or []
-    sel_site = st.session_state.get("selected_candidate_site")
+    """Full Interactive Workspace 5: 3-Mode Site Picker + Parametric Settlement Controls + 3D Studio + Cross-Section & Solar Curve."""
+    mode_labels = {
+        "mcda": "🎯 Avtomatsko MCDA območje (Top 5)",
+        "draw": "✏️ Ročno nariši območje na karti",
+        "upload": "📂 Uvozi katastrsko parcelo (.geojson / .gpkg / .zip)",
+    }
+    picked_mode = st.pills(
+        "Vir območja za 3D zasnovo naselja",
+        options=["mcda", "draw", "upload"],
+        default=st.session_state.get("ws5_site_mode", "mcda"),
+        format_func=lambda k: mode_labels[k],
+        key="ws5_site_mode_pills",
+    )
+    if picked_mode is not None:
+        st.session_state["ws5_site_mode"] = picked_mode
+    site_mode = str(st.session_state.get("ws5_site_mode", "mcda"))
 
-    if cands:
-        cand_labels = [
-            f"#{c['rank']} — {c['area_ha']:.2f} ha · ocena {c['mean_score']:.1f}/100 · D96/TM ({c['centroid_d96'][0]:.0f}, {c['centroid_d96'][1]:.0f})"
-            for c in cands
-        ]
-        default_idx = 0
-        if sel_site:
-            for i, c in enumerate(cands):
-                if c["rank"] == sel_site.get("rank"):
-                    default_idx = i
-                    break
-        chosen_lbl = st.selectbox(
-            "🎯 Izberi kandidatno območje (iz Top-5 MCDA)",
-            options=cand_labels,
-            index=default_idx,
-            key="ws5_candidate_selector",
-        )
-        site_info = cands[cand_labels.index(chosen_lbl)]
-        st.session_state["selected_candidate_site"] = site_info
+    site_info: dict[str, Any] | None = None
+    is_custom_poly = False
+    site_sig = "center"
+
+    if site_mode == "mcda":
+        cands = (mcda_res or {}).get("candidate_sites") or []
+        sel_site = st.session_state.get("selected_candidate_site")
+        if cands:
+            cand_labels = [
+                f"#{c['rank']} — {c['area_ha']:.2f} ha · ocena {c['mean_score']:.1f}/100 · {c.get('location_hint', '')} · D96/TM ({c['centroid_d96'][0]:.0f}, {c['centroid_d96'][1]:.0f})"
+                for c in cands
+            ]
+            default_idx = 0
+            if sel_site:
+                for i, c in enumerate(cands):
+                    if c["rank"] == sel_site.get("rank"):
+                        default_idx = i
+                        break
+            chosen_lbl = st.selectbox(
+                "🎯 Izberi kandidatno območje (iz Top-5 MCDA)",
+                options=cand_labels,
+                index=default_idx,
+                key="ws5_candidate_selector",
+            )
+            site_info = cands[cand_labels.index(chosen_lbl)]
+            st.session_state["selected_candidate_site"] = site_info
+            site_sig = f"mcda_r{int(site_info['rank'])}"
+        else:
+            st.info("Uporabljeno je središčno območje analize (2,25 ha), saj MCDA še ni našel povezanih kandidatnih območij.")
+    elif site_mode == "draw":
+        is_custom_poly = True
+        site_info = _render_ws5_draw_polygon_panel(bundle, mcda_res)
+        if site_info is None:
+            return
+        site_sig = f"draw_{site_info['area_m2']:.0f}_{site_info['centroid_d96'][0]:.0f}_{site_info['centroid_d96'][1]:.0f}"
     else:
-        site_info = None
-        st.info("Uporabljeno je središčno območje analize (2,25 ha), saj MCDA ni našel večjih povezanih območij.")
+        is_custom_poly = True
+        site_info = _render_ws5_upload_parcel_panel()
+        if site_info is None:
+            return
+        site_sig = f"up_{site_info['area_m2']:.0f}_{site_info['centroid_d96'][0]:.0f}_{site_info['centroid_d96'][1]:.0f}"
 
-    gen_b = generate_settlement_concepts(site_info, bundle)
-    eval_b = evaluate_settlement_concepts(gen_b, bundle, season="winter", hour=12.0)
-    run_sig = f"{st.session_state['bundle_id']}_{site_info['rank'] if site_info else 0}"
+    # Parametric Urban Design Controls Panel
+    with st.expander("⚙️ Parametri zasnove naselja (stanovanja, etažnost, odmiki, parkirišča, FZP)", expanded=True):
+        p1, p2, p3, p4 = st.columns(4)
+        with p1:
+            target_units = st.slider(
+                "Ciljno št. stanovanj",
+                min_value=6,
+                max_value=250,
+                value=int(st.session_state.get("ws5_target_units", 40)),
+                step=2,
+                key="ws5_target_units_sl",
+            )
+            st.session_state["ws5_target_units"] = int(target_units)
+        with p2:
+            floors_opts = list(FLOORS_OVERRIDE_SPECS.keys())
+            cur_fl = st.session_state.get("ws5_floors_override", "auto")
+            floors_override = st.selectbox(
+                "Etažnost objektov",
+                options=floors_opts,
+                index=floors_opts.index(cur_fl) if cur_fl in floors_opts else 0,
+                format_func=lambda k: FLOORS_OVERRIDE_SPECS[k]["label_sl"],
+                key="ws5_floors_sel",
+            )
+            st.session_state["ws5_floors_override"] = floors_override
+        with p3:
+            pad_opts = list(PAD_STRATEGY_SPECS.keys())
+            cur_pad = st.session_state.get("ws5_pad_strategy", "balanced")
+            pad_strategy = st.selectbox(
+                "Način niveliranja platoja",
+                options=pad_opts,
+                index=pad_opts.index(cur_pad) if cur_pad in pad_opts else 0,
+                format_func=lambda k: PAD_STRATEGY_SPECS[k]["label_sl"],
+                key="ws5_pad_sel",
+            )
+            st.session_state["ws5_pad_strategy"] = pad_strategy
+        with p4:
+            if not is_custom_poly:
+                max_site_area_ha = st.slider(
+                    "Površina jedra naselja [ha]",
+                    min_value=0.5,
+                    max_value=6.0,
+                    value=float(st.session_state.get("ws5_core_area_ha", 2.5)),
+                    step=0.5,
+                    key="ws5_core_area_slider",
+                )
+                st.session_state["ws5_core_area_ha"] = float(max_site_area_ha)
+            else:
+                max_site_area_ha = float(site_info.get("area_ha", 2.5))
+                st.metric("Površina izbrane parcele", f"{max_site_area_ha:.2f} ha", help="Uporabljen je natančen narisan/uvožen poligon.")
 
-    active_concept, final_eval = _render_3d_viewer_fragment(
+        q1, q2, q3, q4 = st.columns(4)
+        with q1:
+            min_spacing_m = st.slider(
+                "Min. odmik med stavbami [m]",
+                min_value=4.0,
+                max_value=16.0,
+                value=float(st.session_state.get("ws5_min_spacing_m", 8.0)),
+                step=1.0,
+                key="ws5_spacing_sl",
+            )
+            st.session_state["ws5_min_spacing_m"] = float(min_spacing_m)
+        with q2:
+            min_setback_m = st.slider(
+                "Min. odmik od meje [m]",
+                min_value=3.0,
+                max_value=10.0,
+                value=float(st.session_state.get("ws5_min_setback_m", 4.0)),
+                step=0.5,
+                key="ws5_setback_sl",
+            )
+            st.session_state["ws5_min_setback_m"] = float(min_setback_m)
+        with q3:
+            parking_per_unit = st.slider(
+                "Parkirišča [PM / stan.]",
+                min_value=1.0,
+                max_value=2.5,
+                value=float(st.session_state.get("ws5_parking_per_unit", 1.5)),
+                step=0.1,
+                key="ws5_park_sl",
+            )
+            st.session_state["ws5_parking_per_unit"] = float(parking_per_unit)
+        with q4:
+            min_green_pct = st.slider(
+                "Min. zelene površine FZP [%]",
+                min_value=20,
+                max_value=65,
+                value=int(st.session_state.get("ws5_min_green_pct", 35)),
+                step=5,
+                key="ws5_green_sl",
+            )
+            st.session_state["ws5_min_green_pct"] = int(min_green_pct)
+
+        underground_c = st.checkbox(
+            "Podzemna garaža za večstanovanjske objekte (Zasnova C — 75 % PM pod zemljo za več zelenih površin)",
+            value=bool(st.session_state.get("ws5_underground_parking_c", True)),
+            key="ws5_ug_park_c",
+        )
+        st.session_state["ws5_underground_parking_c"] = bool(underground_c)
+
+    design_params = SettlementDesignParams(
+        target_units=int(target_units),
+        max_site_area_ha=float(max_site_area_ha),
+        floors_override=str(floors_override),
+        min_building_spacing_m=float(min_spacing_m),
+        min_boundary_setback_m=float(min_setback_m),
+        parking_per_unit=float(parking_per_unit),
+        underground_parking_for_blocks=bool(underground_c),
+        min_green_pct=float(min_green_pct),
+        pad_strategy=str(pad_strategy),
+        is_custom_polygon=bool(is_custom_poly),
+    )
+
+    params_sig = (
+        f"u{design_params.target_units}_a{design_params.max_site_area_ha:.1f}_fl{design_params.floors_override}_"
+        f"sp{design_params.min_building_spacing_m:.1f}_sb{design_params.min_boundary_setback_m:.1f}_"
+        f"pk{design_params.parking_per_unit:.1f}_ug{int(design_params.underground_parking_for_blocks)}_"
+        f"gr{design_params.min_green_pct:.0f}_ps{design_params.pad_strategy}"
+    )
+    run_sig = f"{st.session_state['bundle_id']}_{site_sig}_{params_sig}"
+    m3d_cache = st.session_state.setdefault("_model_3d_cache", {})
+    cache_key = f"gen_eval:{run_sig}:winter:12.0"
+    if cache_key in m3d_cache:
+        gen_b, eval_b = m3d_cache[cache_key]
+    else:
+        gen_b = generate_settlement_concepts(
+            site_info,
+            bundle,
+            params=design_params,
+            mcda_result=mcda_res,
+        )
+        eval_b = evaluate_settlement_concepts(gen_b, bundle, season="winter", hour=12.0)
+        # Keep cache bounded so RAM stays tiny on Streamlit Cloud
+        if len(m3d_cache) > 24:
+            m3d_cache.clear()
+        m3d_cache[cache_key] = (gen_b, eval_b)
+
+    if gen_b.get("is_core_extracted"):
+        site_rank = int(site_info["rank"]) if site_info else 0
+        st.info(
+            f"📐 **3D zasnova soseske:** {gen_b['site_area_ha']:.2f} ha "
+            f"(najbolje ocenjeno jedro znotraj kandidatnega območja #{site_rank}, skupaj {gen_b['full_site_area_ha']:.1f} ha)."
+        )
+
+    active_concept, final_eval, active_lod = _render_3d_viewer_core(
         bundle,
         mcda_res,
         gen_b,
@@ -1643,13 +2581,203 @@ def _render_workspace_5_studio(
         compact=False,
     )
 
+    concept_obj = gen_b["concepts"][active_concept]
+    topo_key = f"{run_sig}:{active_concept}"
+    topo_store = st.session_state.setdefault("ws5_topology_reports", {})
+
+    # -----------------------------------------------------------------------
+    # 5-Rule Topological Validation Panel (with Crimson Red 3D Highlighting)
+    # -----------------------------------------------------------------------
+    st.markdown("#### 🔍 Topološka kontrola 3D zasnove (5 pravil)")
+    t_btn_c, t_tog_c, t_info_c = st.columns([1.4, 1.5, 2.1])
+    with t_btn_c:
+        if st.button("🔍 Zaženi topološko kontrolo", type="primary", use_container_width=True, key=f"ws5_run_topo_{topo_key}"):
+            topo_store[topo_key] = run_topological_validation(
+                concept_obj,
+                site_info,
+                bundle,
+                design_params,
+                existing_buildings=gen_b.get("existing_buildings"),
+            )
+            st.rerun(scope="fragment")
+    with t_tog_c:
+        hl_err = st.checkbox(
+            "🔴 Označi problematične stavbe v 3D",
+            value=bool(st.session_state.get("ws5_highlight_topo_errors", True)),
+            key=f"ws5_hl_topo_{topo_key}",
+        )
+        if hl_err != st.session_state.get("ws5_highlight_topo_errors", True):
+            st.session_state["ws5_highlight_topo_errors"] = bool(hl_err)
+            st.rerun(scope="fragment")
+    active_topo = topo_store.get(topo_key)
+    with t_info_c:
+        if active_topo is not None:
+            if active_topo["invalid_count"] == 0:
+                st.success(
+                    f"✅ Vseh **{active_topo['total_buildings']}** stavb je topološko skladnih ({active_topo['pass_rate_pct']:.1f} %)."
+                )
+            else:
+                st.error(
+                    f"❌ **{active_topo['invalid_count']} / {active_topo['total_buildings']}** stavb ne izpolnjuje vseh pravil "
+                    f"(skladnost {active_topo['pass_rate_pct']:.1f} %)."
+                )
+        else:
+            st.caption("Preveri prekrivanje stavb, minimalne odmike, dostop do ceste, lego na terenu in mejo gradbenega območja.")
+
+    if active_topo is not None:
+        r_pills = []
+        for rk in ("overlap", "spacing_setback", "road_access", "terrain_fit", "within_boundary"):
+            rs = active_topo["rule_summary"][rk]
+            if rs["passed"]:
+                r_pills.append(
+                    f'<span style="display:inline-block;padding:4px 10px;border-radius:999px;background:#ECFDF5;'
+                    f'color:#065F46;border:1px solid #A7F3D0;font-size:0.82rem;font-weight:600;margin-right:6px;margin-bottom:6px;">'
+                    f'✅ {rs["short_sl"]}</span>'
+                )
+            else:
+                r_pills.append(
+                    f'<span style="display:inline-block;padding:4px 10px;border-radius:999px;background:#FEF2F2;'
+                    f'color:#991B1B;border:1px solid #FECACA;font-size:0.82rem;font-weight:600;margin-right:6px;margin-bottom:6px;">'
+                    f'❌ {rs["short_sl"]} ({rs["fail_count"]})</span>'
+                )
+        st.markdown("<div>" + "".join(r_pills) + "</div>", unsafe_allow_html=True)
+        if active_topo["issues_table"]:
+            st.markdown("##### Tabela topoloških napak")
+            st.dataframe(pd.DataFrame(active_topo["issues_table"]), use_container_width=True, hide_index=True)
+
+    # -----------------------------------------------------------------------
+    # Interactive Semantic Building Inspector (Click Footprint + Selectbox)
+    # -----------------------------------------------------------------------
+    st.markdown("#### 🏢 Semantični pregledovalnik posamezne stavbe")
+    bldg_list = concept_obj.get("proposed_buildings") or []
+    if bldg_list:
+        bldg_ids = [b["id"] for b in bldg_list]
+        cur_sel_id = st.session_state.get("ws5_selected_bldg_id")
+        if cur_sel_id not in bldg_ids:
+            cur_sel_id = bldg_ids[0]
+            st.session_state["ws5_selected_bldg_id"] = cur_sel_id
+
+        insp_left, insp_right = st.columns([1.25, 1.75])
+        with insp_left:
+            picked_id = st.selectbox(
+                "Izberi stavbo po ID (ali klikni na tloris spodaj)",
+                options=bldg_ids,
+                index=bldg_ids.index(cur_sel_id),
+                key=f"ws5_bldg_selbox_{topo_key}",
+            )
+            if picked_id != cur_sel_id:
+                st.session_state["ws5_selected_bldg_id"] = picked_id
+                st.rerun(scope="fragment")
+
+            fig_sel = build_building_selector_map_figure(
+                concept_obj,
+                gen_b,
+                selected_building_id=cur_sel_id,
+                topology_report=active_topo if st.session_state.get("ws5_highlight_topo_errors", True) else None,
+            )
+            sel_ev = st.plotly_chart(
+                fig_sel,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="points",
+                key=f"ws5_bldg_clickmap_{topo_key}",
+            )
+            try:
+                pts = (sel_ev or {}).get("selection", {}).get("points", [])
+                if pts:
+                    clicked_bid = pts[0].get("customdata")
+                    if clicked_bid in bldg_ids and clicked_bid != cur_sel_id:
+                        st.session_state["ws5_selected_bldg_id"] = clicked_bid
+                        st.rerun(scope="fragment")
+            except Exception:
+                pass
+
+        with insp_right:
+            sel_bldg = next((b for b in bldg_list if b["id"] == cur_sel_id), bldg_list[0])
+            rec = get_building_semantic_record(sel_bldg, topology_report=active_topo, lod_level=active_lod)
+            topo_badge_bg = "#ECFDF5" if rec["topology_valid"] else "#FEF2F2"
+            topo_badge_fg = "#065F46" if rec["topology_valid"] else "#991B1B"
+            st.markdown(
+                f"""
+                <div class="gn-card" style="padding:0.9rem 1.05rem;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.65rem;flex-wrap:wrap;gap:6px;">
+                    <div style="font-size:1.05rem;font-weight:700;color:#0F172A;">🏢 {rec['id']} — {rec['typology_and_roof']}</div>
+                    <span style="padding:3px 10px;border-radius:999px;background:{topo_badge_bg};color:{topo_badge_fg};font-size:0.80rem;font-weight:600;">{rec['topology_status']}</span>
+                  </div>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:0.65rem;font-size:0.84rem;color:#334155;">
+                    <div style="background:#F8FAFC;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #E2E8F0;">
+                      <div style="font-weight:700;color:#0F766E;margin-bottom:4px;">📍 Identifikacija in lega</div>
+                      <div><b>D96/TM:</b> {rec['d96_str']}</div>
+                      <div><b>WGS84:</b> {rec['wgs84_str']}</div>
+                      <div><b>Kota platoja:</b> {rec['z_pad_m']:.2f} m n.m.</div>
+                    </div>
+                    <div style="background:#F8FAFC;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #E2E8F0;">
+                      <div style="font-weight:700;color:#0F766E;margin-bottom:4px;">📐 Geometrija ({active_lod})</div>
+                      <div><b>Etažnost:</b> {rec['floors_sl']} ({rec['floors']} et.)</div>
+                      <div><b>Kap / Sleme:</b> {rec['eave_height_m']:.1f} m / {rec['ridge_height_m']:.1f} m</div>
+                      <div><b>Tloris / BTP:</b> {rec['footprint_m2']:.0f} m² / {rec['btp_m2']:.0f} m²</div>
+                      <div><b>Prostornina ({active_lod}):</b> {rec['volume_m3']:,.0f} m³</div>
+                    </div>
+                    <div style="background:#F8FAFC;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #E2E8F0;">
+                      <div style="font-weight:700;color:#0F766E;margin-bottom:4px;">🏠 Program in raba</div>
+                      <div><b>Število stanovanj:</b> {rec['units']}</div>
+                      <div><b>Parkirna mesta:</b> {rec['parking_spaces']} PM</div>
+                      <div><b>Streha:</b> {rec['roof_type_sl']}</div>
+                    </div>
+                    <div style="background:#F8FAFC;padding:0.55rem 0.7rem;border-radius:8px;border:1px solid #E2E8F0;">
+                      <div style="font-weight:700;color:#0F766E;margin-bottom:4px;">☀️ Okolje in zemeljska dela</div>
+                      <div><b>Sonce:</b> {rec['daily_sun_hours']:.1f} h/dan ({rec['daily_unshaded_pct']:.1f} %)</div>
+                      <div><b>Izkop / Nasip:</b> {rec['cut_m3']:.0f} m³ / {rec['fill_m3']:.0f} m³</div>
+                      <div><b>Bilanca:</b> {rec['net_balance_m3']:+.0f} m³ · naklon {rec['slope_deg']:.1f}°</div>
+                    </div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            sem_df = build_buildings_semantic_dataframe(concept_obj, topology_report=active_topo, lod_level=active_lod)
+            slug_s = bundle["master_grid"]["municipality_key"] or "slovenija"
+            st.download_button(
+                "💾 Prenesi semantično tabelo stavb (.csv)",
+                data=sem_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"geonaselje_semantika_stavb_{active_concept}_{slug_s}.csv",
+                mime="text/csv",
+                use_container_width=True,
+                key=f"ws5_dl_sem_csv_{topo_key}",
+            )
+
     st.session_state["model_3d_result"] = {
         "gen": gen_b,
         "eval": final_eval,
         "active_concept": active_concept,
         "site_info": site_info,
+        "lod_level": active_lod,
+        "topology_report": active_topo,
     }
     st.session_state["model_3d_run_id"] = run_sig
+
+    # 2-Column Thesis-Ready Engineering Row: 2D Geodetic Cross-Section & Hourly Solar Curve
+    st.markdown("#### 📐 Geodetski prerez terena (Izkop / Nasip) in urni potek osončenosti")
+    ch_left, ch_right = st.columns(2)
+    with ch_left:
+        xsec_axis = st.pills(
+            "Smer 2D prereza terena",
+            options=["steepest", "ew"],
+            default=st.session_state.get("ws5_xsec_axis", "steepest"),
+            format_func=lambda a: "⬇️ Glavna padnica (največji naklon)" if a == "steepest" else "↔️ Prečni prerez (Z–V)",
+            key=f"ws5_xsec_axis_{run_sig}",
+        ) or "steepest"
+        st.session_state["ws5_xsec_axis"] = xsec_axis
+        fig_xsec = build_terrain_cross_section_figure(
+            gen_b["concepts"][active_concept],
+            bundle,
+            axis=xsec_axis,
+        )
+        st.plotly_chart(fig_xsec, use_container_width=True)
+    with ch_right:
+        st.caption("Urni model osončenosti vključuje sence predlaganih stavb, sosednjih OSM stavb ter senčenje horizonta reliefa (DMR).")
+        fig_solar = build_hourly_solar_curve_figure(final_eval)
+        st.plotly_chart(fig_solar, use_container_width=True)
 
     st.success(f"🏆 **Priporočilo modela:** {final_eval['recommended_reason_sl']}")
 
@@ -1657,9 +2785,136 @@ def _render_workspace_5_studio(
     st.dataframe(final_eval["comparison_df"], use_container_width=True, hide_index=True)
     _render_3d_comparison_chart(final_eval)
 
-    # Complete Seminar / Thesis Export Bar
-    st.markdown("#### 💾 Izvoz 3D zasnove in celovitega tehničnega poročila (Deli 1–4)")
+    # -----------------------------------------------------------------------
+    # 3D Multi-Site Benchmark Across Top-5 MCDA Locations (2D vs. 3D Reality)
+    # -----------------------------------------------------------------------
+    cands_for_bench = (mcda_res or {}).get("candidate_sites") or []
+    if len(cands_for_bench) >= 2:
+        st.markdown("#### 🏆 3D primerjava vseh Top 5 lokacij (2D MCDA vs. 3D realnost)")
+        st.caption(
+            "Preveri, ali lokacija #1 iz 2D večkriterijske analize (MCDA) ostane najboljša tudi po dejanski 3D postavitvi "
+            f"enakega naselja (**{CONCEPT_SPECS[active_concept]['short_sl']}**, enaki parametri, odmiki, parkirišča in FZP)."
+        )
+        bench_cache = st.session_state.setdefault("_benchmark_top5_cache", {})
+        bench_season = str(final_eval.get("season", "winter"))
+        bench_key = f"{st.session_state['bundle_id']}_{active_concept}_{params_sig}_{bench_season}"
+
+        b_btn_c, b_stat_c = st.columns([1.8, 2.2])
+        with b_btn_c:
+            if st.button(
+                f"🚀 Primerjaj enako naselje na vseh {min(5, len(cands_for_bench))} MCDA lokacijah",
+                type="primary",
+                use_container_width=True,
+                key=f"ws5_run_bench_{bench_key}",
+            ):
+                with st.spinner("Izvajam 3D postavitev, urno osončenost, bilanco izkopov in topološko kontrolo za Top 5 lokacij..."):
+                    bench_cache[bench_key] = benchmark_top5_sites_in_3d(
+                        cands_for_bench,
+                        bundle,
+                        concept_key=active_concept,
+                        params=design_params,
+                        season=bench_season,
+                        mcda_result=mcda_res,
+                    )
+                st.rerun(scope="fragment")
+        bench_res = bench_cache.get(bench_key)
+        with b_stat_c:
+            if bench_res is not None:
+                w3 = bench_res.get("winner_3d")
+                if w3:
+                    st.caption(
+                        f"Aktivna primerjava: **{CONCEPT_SPECS[active_concept]['short_sl']}** · "
+                        f"Sezona: **{SEASON_SPECS.get(bench_season, {}).get('label_sl', bench_season)}** · "
+                        f"3D zmagovalec: **Lokacija #{w3['rank_2d']}** ({w3['score_3d']:.1f}/100)"
+                    )
+
+        if bench_res is not None:
+            if bench_res.get("rank_changed"):
+                st.warning(f"🔄 {bench_res['benchmark_summary_sl']}")
+            else:
+                st.success(f"✅ {bench_res['benchmark_summary_sl']}")
+
+            st.dataframe(bench_res["comparison_df"], use_container_width=True, hide_index=True)
+
+            bc1, bc2 = st.columns(2)
+            with bc1:
+                st.plotly_chart(build_benchmark_rank_chart(bench_res), use_container_width=True)
+            with bc2:
+                st.plotly_chart(build_benchmark_earthwork_solar_chart(bench_res), use_container_width=True)
+
+            ba1, ba2 = st.columns(2)
+            with ba1:
+                w3 = bench_res.get("winner_3d")
+                if w3 is not None and st.button(
+                    f"🔍 Odpri 3D zmagovalca (Lokacija #{w3['rank_2d']}) v pregledovalniku",
+                    use_container_width=True,
+                    key=f"ws5_open_3d_winner_{bench_key}",
+                ):
+                    st.session_state["ws5_site_mode"] = "mcda"
+                    st.session_state["selected_candidate_site"] = w3["site_info"]
+                    st.rerun(scope="fragment")
+            with ba2:
+                slug_b = bundle["master_grid"]["municipality_key"] or "slovenija"
+                st.download_button(
+                    "💾 Prenesi primerjavo Top 5 (.csv)",
+                    data=bench_res["comparison_df"].to_csv(index=False).encode("utf-8"),
+                    file_name=f"geonaselje_top5_3d_primerjava_{active_concept}_{slug_b}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                    key=f"ws5_dl_bench_csv_{bench_key}",
+                )
+
+    # -----------------------------------------------------------------------
+    # Complete Seminar / Thesis Export Bar + Validated CityJSON v2.0 (EPSG:3794)
+    # -----------------------------------------------------------------------
+    st.markdown("#### 💾 Izvoz 3D modela (CityJSON v2.0, GeoJSON) in celovitega tehničnega poročila")
     slug = bundle["master_grid"]["municipality_key"] or "slovenija"
+
+    # Build & structurally validate CityJSON v2.0 for active concept + active LoD
+    _cj_dict, cj_bytes, cj_val = export_settlement_to_cityjson(
+        concept_obj,
+        site_info,
+        bundle,
+        lod_level=active_lod,
+        include_roads=True,
+        include_green=True,
+        topology_report=active_topo,
+    )
+    lod_slug = active_lod.lower().replace(" ", "")
+
+    cj_c1, cj_c2 = st.columns([1.8, 2.2])
+    with cj_c1:
+        st.download_button(
+            f"🧊 Prenesi 3D model v CityJSON v2.0 ({active_lod}, .city.json)",
+            data=cj_bytes,
+            file_name=f"geonaselje_{slug}_{active_concept}_{lod_slug}.city.json",
+            mime="application/json",
+            type="primary",
+            use_container_width=True,
+            key=f"ws5_dl_cityjson_{topo_key}_{lod_slug}",
+        )
+    with cj_c2:
+        st.link_button(
+            "🌐 Odpri v pregledovalniku ninja.cityjson.org",
+            url="https://ninja.cityjson.org/",
+            use_container_width=True,
+        )
+
+    if cj_val["is_valid"]:
+        st.markdown(
+            f'<div style="padding:6px 12px;border-radius:8px;background:#ECFDF5;border:1px solid #A7F3D0;'
+            f'color:#065F46;font-size:0.83rem;margin-bottom:0.6rem;">'
+            f'✅ <b>Veljaven CityJSON v2.0</b> · <code>EPSG:3794 (D96/TM)</code> · '
+            f'<b>{cj_val["n_city_objects"]}</b> objektov ({cj_val["n_buildings"]} stavb) · '
+            f'<b>{cj_val["n_vertices"]}</b> kvantiziranih oglišč · '
+            f'<b>{cj_val["n_semantic_surfaces"]}</b> semantičnih ploskev (LoD {cj_val["lod"]}). '
+            f'Preneseno datoteko <code>.city.json</code> lahko povlečete neposredno v <b>Ninja</b> ali <b>QGIS (CityJSON Loader)</b>.'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.warning("CityJSON opozorilo: " + "; ".join(cj_val["errors"][:3]))
+
     ex1, ex2, ex3 = st.columns(3)
     with ex1:
         gj_bytes = export_concept_geojson(gen_b, concept_key=active_concept)
@@ -1686,6 +2941,11 @@ def _render_workspace_5_studio(
             opn_result=opn_res,
             model_3d_gen=gen_b,
             model_3d_eval=final_eval,
+            sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
+            topology_report=active_topo,
+            benchmark_result=bench_res if len(cands_for_bench) >= 2 else None,
+            cityjson_validation=cj_val,
+            lod_level=active_lod,
         ).encode("utf-8")
         st.download_button(
             "📄 Celovito tehnično poročilo (.md)",
@@ -1725,6 +2985,8 @@ def _trigger_load_spatial_bundle(
     municipality_key: str | None,
     place_label: str,
     uploaded_files: dict[str, tuple[str, bytes]],
+    aoi_polygon_d96: Any | None = None,
+    aoi_polygon_wgs84: dict[str, Any] | None = None,
 ) -> None:
     prog_bar = st.progress(0.05, text="Začenjam nalaganje prostorskih podatkov (D96/TM)...")
     try:
@@ -1737,10 +2999,13 @@ def _trigger_load_spatial_bundle(
             place_label=place_label,
             uploaded_files=uploaded_files,
             progress_cb=lambda pct, msg: prog_bar.progress(min(1.0, max(0.0, float(pct))), text=msg),
+            aoi_polygon_d96=aoi_polygon_d96,
+            aoi_polygon_wgs84=aoi_polygon_wgs84,
         )
         st.session_state["spatial_bundle"] = bundle
         st.session_state["bundle_id"] = uuid.uuid4().hex[:10]
         st.session_state["overlay_cache"] = {}
+        st.session_state["_model_3d_cache"] = {}
         st.session_state["mcda_result"] = None
         st.session_state["mcda_run_id"] = None
         st.session_state["opn_result"] = None
@@ -1748,6 +3013,9 @@ def _trigger_load_spatial_bundle(
         st.session_state["model_3d_result"] = None
         st.session_state["model_3d_run_id"] = None
         st.session_state["selected_candidate_site"] = None
+        st.session_state["custom_3d_polygon_wgs84"] = None
+        st.session_state["custom_3d_polygon_area_ha"] = 0.0
+        st.session_state["ws5_draw_map_nonce"] = int(st.session_state.get("ws5_draw_map_nonce", 0)) + 1
         st.session_state["aoi_lat"] = bundle["master_grid"]["center_lat"]
         st.session_state["aoi_lon"] = bundle["master_grid"]["center_lon"]
         st.session_state["aoi_label"] = bundle["master_grid"]["municipality_label"]
@@ -1756,15 +3024,43 @@ def _trigger_load_spatial_bundle(
         prog_bar.empty()
 
 
+load_full_muni_clicked = False
+full_muni_query_to_load = ""
+
 with st.sidebar:
     st.markdown("### 🏘️ GeoNaselje 3D")
     st.caption("Izbira območja · Celotna Slovenija (D96/TM)")
 
+    # Prominent Full Slovenian Municipality Search
+    muni_search_q = st.text_input(
+        "🔍 Poišči občino v Sloveniji (celotna občina)",
+        placeholder="npr. Šempeter-Vrtojba, Ravne na Koroškem, Ajdovščina, Bled...",
+        key="sidebar_muni_search_input",
+    )
+    if st.button("🏛️ Naloži celotno občino", use_container_width=True, key="sidebar_load_full_muni_btn"):
+        if muni_search_q.strip():
+            load_full_muni_clicked = True
+            full_muni_query_to_load = muni_search_q.strip()
+        else:
+            st.warning("Vnesite ime slovenske občine (npr. Šempeter-Vrtojba, Ravne na Koroškem, Ajdovščina).")
+
+    st.divider()
+
+    local_registry = scan_local_municipality_data_registry()
+    extra_local_map: dict[str, dict[str, Any]] = {}
     area_choices = [
         "🏆 Šempeter–Vrtojba (Visoka podrobnost)",
         "🏆 Ravne na Koroškem (Visoka podrobnost)",
-        "🇸🇮 Druga občina / kraj v Sloveniji",
     ]
+    for entry in local_registry:
+        if entry["is_primary"]:
+            continue
+        badge_txt = f"✅ {entry['n_official']}/4 uradnih slojev" if entry["n_official"] > 0 else "📂 lokalna mapa"
+        lbl = f"📁 {entry['display_name']} ({badge_txt})"
+        area_choices.append(lbl)
+        extra_local_map[lbl] = entry
+    area_choices.append("🇸🇮 Druga občina / kraj v Sloveniji")
+
     area_mode = st.radio(
         "Način območja",
         options=area_choices,
@@ -1776,24 +3072,39 @@ with st.sidebar:
     )
     st.session_state["selected_area_mode"] = area_mode
 
+    def _render_local_layer_caption(region_lbl: str, slug_key: str) -> None:
+        lf = detect_local_official_files(slug_key)
+        n_loc = sum(1 for v in lf.values() if v is not None)
+        if n_loc > 0:
+            st.caption(f"📍 {region_lbl} · ✅ **{n_loc}/4 uradnih slojev** zaznanih v `data/{slug_key}/`")
+        else:
+            st.caption(
+                f"📍 {region_lbl} · 0/4 lokalnih uradnih slojev (uporabljeni so odprti viri: Copernicus DEM, "
+                f"Sentinel-2, WorldCover, OSM — uradne sloje lahko naložite spodaj ali v `data/{slug_key}/`)."
+            )
+
     if area_mode.startswith("🏆 Šempeter"):
         prof = MUNICIPALITY_PROFILES["sempeter_vrtojba"]
         st.session_state["aoi_lat"] = prof["lat"]
         st.session_state["aoi_lon"] = prof["lon"]
         st.session_state["aoi_label"] = prof["name"]
         st.session_state["aoi_municipality_key"] = "sempeter_vrtojba"
-        local_files = detect_local_official_files("sempeter_vrtojba")
-        n_local = sum(1 for v in local_files.values() if v is not None)
-        st.caption(f"📍 Goriška · {n_local}/4 lokalnih uradnih slojev zaznanih")
+        _render_local_layer_caption("Goriška", "sempeter_vrtojba")
     elif area_mode.startswith("🏆 Ravne"):
         prof = MUNICIPALITY_PROFILES["ravne_na_koroskem"]
         st.session_state["aoi_lat"] = prof["lat"]
         st.session_state["aoi_lon"] = prof["lon"]
         st.session_state["aoi_label"] = prof["name"]
         st.session_state["aoi_municipality_key"] = "ravne_na_koroskem"
-        local_files = detect_local_official_files("ravne_na_koroskem")
-        n_local = sum(1 for v in local_files.values() if v is not None)
-        st.caption(f"📍 Koroška · {n_local}/4 lokalnih uradnih slojev zaznanih")
+        _render_local_layer_caption("Koroška", "ravne_na_koroskem")
+    elif area_mode in extra_local_map:
+        ent = extra_local_map[area_mode]
+        if ent.get("lat") is not None and ent.get("lon") is not None:
+            st.session_state["aoi_lat"] = float(ent["lat"])
+            st.session_state["aoi_lon"] = float(ent["lon"])
+        st.session_state["aoi_label"] = ent["display_name"]
+        st.session_state["aoi_municipality_key"] = ent["slug"]
+        _render_local_layer_caption(ent.get("region", "Slovenija"), ent["slug"])
     else:
         preset_names = [v["name"] for v in SLOVENIA_PRESETS.values()]
         chosen_preset = st.selectbox(
@@ -1825,22 +3136,38 @@ with st.sidebar:
             else:
                 st.warning("Kraja ni bilo mogoče najti. Poskusite drugo ime ali kliknite na zemljevid.")
 
-    radius_m = st.slider(
-        "Polmer območja [m]",
-        min_value=1000,
-        max_value=5000,
-        value=int(st.session_state["aoi_radius_m"]),
-        step=200,
+    # Toggle between Full Municipality Polygon vs. Point-Radius AOI
+    b_mode_labels = {
+        "municipality": "🏛️ Celotna občina (meja občine)",
+        "radius": "⭕ Izbrani radij okoli točke",
+    }
+    b_mode = st.radio(
+        "Meja analize",
+        options=["municipality", "radius"],
+        index=0 if st.session_state.get("aoi_boundary_mode") == "municipality" else 1,
+        format_func=lambda k: b_mode_labels[k],
+        key="sidebar_boundary_mode",
     )
-    st.session_state["aoi_radius_m"] = radius_m
+    st.session_state["aoi_boundary_mode"] = b_mode
 
-    res_choice = st.pills(
-        "Ločljivost mreže (D96/TM)",
-        options=["10 m", "20 m"],
-        default="10 m" if int(st.session_state["aoi_resolution_m"]) <= 10 else "20 m",
-    )
-    resolution_m = 20 if res_choice == "20 m" else 10
-    st.session_state["aoi_resolution_m"] = resolution_m
+    if b_mode == "radius":
+        radius_m = st.slider(
+            "Polmer območja [m]",
+            min_value=1000,
+            max_value=5000,
+            value=int(st.session_state["aoi_radius_m"]),
+            step=200,
+        )
+        st.session_state["aoi_radius_m"] = radius_m
+        res_choice = st.pills(
+            "Ločljivost mreže (D96/TM)",
+            options=["10 m", "20 m"],
+            default="10 m" if int(st.session_state["aoi_resolution_m"]) <= 10 else "20 m",
+        )
+        resolution_m = 20 if res_choice == "20 m" else 10
+        st.session_state["aoi_resolution_m"] = resolution_m
+    else:
+        st.caption("📐 Ločljivost mreže se samodejno prilagodi površini občine (10–40 m, RAM-varno).")
 
     with st.expander("📂 Uradni sloji (Opcijsko: LiDAR, DRSV, GeoZS, OPN)", expanded=False):
         st.caption("Naložite uradne datoteke ali jih shranite v `data/<obcina>/`.")
@@ -1848,6 +3175,7 @@ with st.sidebar:
         up_flood = st.file_uploader("DRSV Poplave (.geojson/.gpkg/.zip/.tif)", type=["geojson", "gpkg", "zip", "tif"], key="up_flood")
         up_landslide = st.file_uploader("GeoZS Plazljivost (.geojson/.gpkg/.zip/.tif)", type=["geojson", "gpkg", "zip", "tif"], key="up_landslide")
         up_opn = st.file_uploader("OPN Namenska raba (.geojson/.gpkg/.zip)", type=["geojson", "gpkg", "zip"], key="up_opn")
+        _render_opn_download_guide()
 
     uploaded_files = _collect_uploaded_files(up_lidar, up_flood, up_landslide, up_opn)
 
@@ -1894,26 +3222,81 @@ with st.sidebar:
         st.session_state["gemini_api_key_free"] = inp_free.strip()
         st.session_state["gemini_api_key_paid"] = inp_paid.strip()
 
+if load_full_muni_clicked and full_muni_query_to_load:
+    with st.spinner(f"Pridobivam uradno mejo občine '{full_muni_query_to_load}' (admin_level=8)..."):
+        muni_b = fetch_slovenian_municipality_boundary(full_muni_query_to_load)
+    if muni_b is not None:
+        st.session_state["aoi_municipality_boundary"] = muni_b
+        st.session_state["aoi_boundary_mode"] = "municipality"
+        st.session_state["aoi_lat"] = muni_b["centroid_wgs84"][0]
+        st.session_state["aoi_lon"] = muni_b["centroid_wgs84"][1]
+        st.session_state["aoi_label"] = muni_b["name"]
+        st.session_state["aoi_municipality_key"] = muni_b.get("municipality_key")
+        _trigger_load_spatial_bundle(
+            lat=float(muni_b["centroid_wgs84"][0]),
+            lon=float(muni_b["centroid_wgs84"][1]),
+            radius_m=int(st.session_state["aoi_radius_m"]),
+            resolution_m=int(muni_b["recommended_res_m"]),
+            municipality_key=muni_b.get("municipality_key"),
+            place_label=str(muni_b["name"]),
+            uploaded_files=uploaded_files,
+            aoi_polygon_d96=muni_b["polygon_d96"],
+            aoi_polygon_wgs84=muni_b["polygon_wgs84"],
+        )
+    else:
+        st.error(f"Meje občine '{full_muni_query_to_load}' ni bilo mogoče pridobiti. Preverite ime ali uporabite način radija.")
+
 if load_clicked:
+    aoi_poly_d96 = None
+    aoi_poly_wgs = None
+    eff_res: int | None = int(st.session_state["aoi_resolution_m"])
+    eff_label = str(st.session_state["aoi_label"])
+    eff_lat = float(st.session_state["aoi_lat"])
+    eff_lon = float(st.session_state["aoi_lon"])
+    eff_muni_key = st.session_state["aoi_municipality_key"]
+
+    if st.session_state.get("aoi_boundary_mode") == "municipality":
+        with st.spinner(f"Pridobivam uradno mejo občine '{eff_label}'..."):
+            muni_b = fetch_slovenian_municipality_boundary(eff_label)
+        if muni_b is not None:
+            st.session_state["aoi_municipality_boundary"] = muni_b
+            aoi_poly_d96 = muni_b["polygon_d96"]
+            aoi_poly_wgs = muni_b["polygon_wgs84"]
+            eff_res = int(muni_b["recommended_res_m"])
+            eff_label = str(muni_b["name"])
+            eff_lat = float(muni_b["centroid_wgs84"][0])
+            eff_lon = float(muni_b["centroid_wgs84"][1])
+            eff_muni_key = muni_b.get("municipality_key") or eff_muni_key
+        else:
+            st.warning(f"Meje občine '{eff_label}' ni bilo mogoče pridobiti — uporabljam radij {st.session_state['aoi_radius_m']} m.")
+
     _trigger_load_spatial_bundle(
-        lat=float(st.session_state["aoi_lat"]),
-        lon=float(st.session_state["aoi_lon"]),
+        lat=eff_lat,
+        lon=eff_lon,
         radius_m=int(st.session_state["aoi_radius_m"]),
-        resolution_m=int(st.session_state["aoi_resolution_m"]),
-        municipality_key=st.session_state["aoi_municipality_key"],
-        place_label=str(st.session_state["aoi_label"]),
+        resolution_m=eff_res,
+        municipality_key=eff_muni_key,
+        place_label=eff_label,
         uploaded_files=uploaded_files,
+        aoi_polygon_d96=aoi_poly_d96,
+        aoi_polygon_wgs84=aoi_poly_wgs,
     )
 
 # ---------------------------------------------------------------------------
 # Compact Header & 5 Top Workspaces (st.pills)
 # ---------------------------------------------------------------------------
 active_bundle = st.session_state["spatial_bundle"]
-active_place_badge = (
-    f"📍 {active_bundle['master_grid']['municipality_label']} · {active_bundle['master_grid']['resolution_m']:.0f} m"
-    if active_bundle
-    else f"📍 {st.session_state['aoi_label']} (pripravljeno)"
-)
+if active_bundle:
+    _mg_hdr = active_bundle["master_grid"]
+    if _mg_hdr.get("is_full_municipality"):
+        active_place_badge = (
+            f"🏛️ Celotna {_mg_hdr['municipality_label']} · {_mg_hdr.get('area_km2', 0.0):.1f} km² "
+            f"({_mg_hdr['area_ha']:.0f} ha) · Mreža {_mg_hdr['resolution_m']:.0f} m"
+        )
+    else:
+        active_place_badge = f"📍 {_mg_hdr['municipality_label']} · {_mg_hdr['resolution_m']:.0f} m"
+else:
+    active_place_badge = f"📍 {st.session_state['aoi_label']} (pripravljeno)"
 
 st.markdown(
     f"""
@@ -1983,7 +3366,83 @@ if active_ws == WORKSPACES[0]:
                 note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
                 st.caption(f"{badge}{note}")
 
-                if msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
+                if msg.get("action") == "ask_clarification":
+                    cl1, cl2, cl3 = st.columns(3)
+                    with cl1:
+                        if st.button("🏆 Šempeter–Vrtojba (MCDA)", key=f"clar_sv_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Šempetru–Vrtojbi"
+                            st.rerun()
+                    with cl2:
+                        if st.button("🏆 Ravne na Koroškem (MCDA)", key=f"clar_rk_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Ravnah na Koroškem"
+                            st.rerun()
+                    with cl3:
+                        if st.button("🏛️ Celotna občina Ajdovščina", key=f"clar_aj_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Analiziraj celotno občino Ajdovščina in poišči najboljše lokacije za stanovanjsko naselje"
+                            st.rerun()
+                elif msg.get("map_export") is not None:
+                    mexp = msg["map_export"]
+                    st.image(mexp["png_bytes"], use_container_width=True)
+                    me1, me2 = st.columns(2)
+                    with me1:
+                        st.download_button(
+                            "🖨️ Prenesi 300 DPI karto (.png)",
+                            data=mexp["png_bytes"],
+                            file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.png",
+                            mime="image/png",
+                            key=f"chat_mexp_png_{m_idx}",
+                            use_container_width=True,
+                        )
+                    with me2:
+                        st.download_button(
+                            "📄 Prenesi 300 DPI karto (.pdf)",
+                            data=mexp["pdf_bytes"],
+                            file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.pdf",
+                            mime="application/pdf",
+                            key=f"chat_mexp_pdf_{m_idx}",
+                            use_container_width=True,
+                        )
+                elif msg.get("cityjson_export") is not None:
+                    cjexp = msg["cityjson_export"]
+                    cjv = cjexp.get("validation") or {}
+                    cjc1, cjc2 = st.columns(2)
+                    with cjc1:
+                        st.download_button(
+                            f"🧊 Prenesi CityJSON v2.0 ({cjexp.get('lod_level', 'LoD 2')}, .city.json)",
+                            data=cjexp["cityjson_bytes"],
+                            file_name=cjexp.get("filename", "geonaselje.city.json"),
+                            mime="application/json",
+                            type="primary",
+                            key=f"chat_cj_dl_{m_idx}",
+                            use_container_width=True,
+                        )
+                    with cjc2:
+                        st.link_button(
+                            "🌐 Odpri v ninja.cityjson.org",
+                            url="https://ninja.cityjson.org/",
+                            use_container_width=True,
+                        )
+                    if cjv.get("is_valid"):
+                        st.success(
+                            f"✅ Veljaven CityJSON v2.0 · EPSG:3794 · {cjv.get('n_city_objects', 0)} objektov · "
+                            f"{cjv.get('n_vertices', 0)} oglišč · {cjv.get('n_semantic_surfaces', 0)} semantičnih ploskev."
+                        )
+                elif msg.get("benchmark_result") is not None:
+                    br = msg["benchmark_result"]
+                    st.dataframe(br["comparison_df"], use_container_width=True, hide_index=True)
+                    st.plotly_chart(build_benchmark_rank_chart(br), use_container_width=True)
+                    if st.button("🏙️ Odpri v 5. 3D Studio", key=f"chat_bench_ws5_{m_idx}", type="primary"):
+                        st.session_state["_jump_to_ws"] = WORKSPACES[4]
+                        st.rerun()
+                elif msg.get("sensitivity_result") is not None:
+                    sr = msg["sensitivity_result"]
+                    stab_rows = sr.get("candidate_stability") or []
+                    if stab_rows:
+                        st.dataframe(pd.DataFrame(stab_rows), use_container_width=True, hide_index=True)
+                    if st.button("⚖️ Odpri v 3. MCDA", key=f"chat_sens_ws3_{m_idx}", type="primary"):
+                        st.session_state["_jump_to_ws"] = WORKSPACES[2]
+                        st.rerun()
+                elif msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_mcda = st.session_state["mcda_result"]
                     cur_m3d = st.session_state["model_3d_result"]
@@ -2000,9 +3459,33 @@ if active_ws == WORKSPACES[0]:
                     )
                     st.markdown("##### 📊 Primerjava zasnov (A, B, C)")
                     st.dataframe(cur_m3d["eval"]["comparison_df"], use_container_width=True, hide_index=True)
-                    if st.button("🏙️ Odpri celoten 3D studio (Zavihek 5)", key=f"jump_3d_{m_idx}", type="primary"):
-                        st.session_state["_jump_to_ws"] = WORKSPACES[4]
-                        st.rerun()
+                    a3_1, a3_2, a3_3, a3_4, a3_5 = st.columns(5)
+                    with a3_1:
+                        if st.button("🏆 Top 5 v 3D", key=f"chat_3d_bench_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Primerjaj vseh 5 lokacij v 3D in preveri, ali je lokacija #1 še vedno najboljša"
+                            st.rerun()
+                    with a3_2:
+                        if st.button("🔍 Topološka kontrola", key=f"chat_3d_topo_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Zaženi topološko kontrolo 3D naselja"
+                            st.rerun()
+                    with a3_3:
+                        if st.button("🧊 Izvozi CityJSON v2.0", key=f"chat_3d_cj_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Izvozi 3D model v CityJSON v2.0"
+                            st.rerun()
+                    with a3_4:
+                        gj_b = export_concept_geojson(cur_m3d["gen"], concept_key=cur_m3d.get("active_concept", "A"))
+                        st.download_button(
+                            "💾 GeoJSON",
+                            data=gj_b,
+                            file_name=f"geonaselje_3d_{cur_b['master_grid']['municipality_key'] or 'slovenija'}.geojson",
+                            mime="application/geo+json",
+                            key=f"dl_3d_gj_{m_idx}",
+                            use_container_width=True,
+                        )
+                    with a3_5:
+                        if st.button("🏙️ 5. 3D Studio", key=f"jump_3d_{m_idx}", type="primary", use_container_width=True):
+                            st.session_state["_jump_to_ws"] = WORKSPACES[4]
+                            st.rerun()
                 elif msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_mcda = st.session_state["mcda_result"]
@@ -2028,10 +3511,10 @@ if active_ws == WORKSPACES[0]:
                         ]
                     )
                     st.dataframe(conc_tbl, use_container_width=True, hide_index=True)
-                    qb1, qb2 = st.columns(2)
+                    qb1, qb2, qb3 = st.columns(3)
                     with qb1:
-                        if st.button("🏛️ Odpri podrobno v 4. Primerjava z OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
-                            st.session_state["_jump_to_ws"] = WORKSPACES[3]
+                        if st.button("🏙️ 3D zasnova", key=f"opn_to_3d_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
                             st.rerun()
                     with qb2:
                         png_bytes = render_geonaselje_print_map(
@@ -2042,13 +3525,17 @@ if active_ws == WORKSPACES[0]:
                             fmt="png",
                         )
                         st.download_button(
-                            "🖨️ Prenesi 300 DPI karto (.png)",
+                            "🖨️ 300 DPI karta OPN (.png)",
                             data=png_bytes,
                             file_name=f"geonaselje_opn_{cur_b['master_grid']['municipality_key'] or 'slovenija'}_300dpi.png",
                             mime="image/png",
                             key=f"dl_opn_png_{m_idx}",
                             use_container_width=True,
                         )
+                    with qb3:
+                        if st.button("🏛️ Odpri v 4. OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
+                            st.session_state["_jump_to_ws"] = WORKSPACES[3]
+                            st.rerun()
                 elif msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_mcda = st.session_state["mcda_result"]
@@ -2067,9 +3554,42 @@ if active_ws == WORKSPACES[0]:
                             use_container_width=True,
                             hide_index=True,
                         )
-                    if st.button("⚖️ Prilagodi uteži v 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary"):
-                        st.session_state["_jump_to_ws"] = WORKSPACES[2]
-                        st.rerun()
+                    mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
+                    with mc1:
+                        if st.button("🌲 Brez gozdov", key=f"mcda_noforest_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Ponovi z izključitvijo gozdov"
+                            st.rerun()
+                    with mc2:
+                        if st.button("📈 Občutljivost", key=f"mcda_sens_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Preveri občutljivost MCDA uteži"
+                            st.rerun()
+                    with mc3:
+                        if st.button("🏛️ Primerjaj OPN", key=f"mcda_opn_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Zdaj primerjaj te rezultate z OPN"
+                            st.rerun()
+                    with mc4:
+                        if st.button("🏙️ 3D za #1", key=f"mcda_3d_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
+                            st.rerun()
+                    with mc5:
+                        mcda_png = render_geonaselje_print_map(
+                            cur_b,
+                            mcda_result=cur_mcda,
+                            map_type="mcda",
+                            fmt="png",
+                        )
+                        st.download_button(
+                            "🖨️ 300 DPI (.png)",
+                            data=mcda_png,
+                            file_name=f"geonaselje_mcda_{cur_b['master_grid']['municipality_key'] or 'slovenija'}_300dpi.png",
+                            mime="image/png",
+                            key=f"dl_mcda_png_{m_idx}",
+                            use_container_width=True,
+                        )
+                    with mc6:
+                        if st.button("⚖️ 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary", use_container_width=True):
+                            st.session_state["_jump_to_ws"] = WORKSPACES[2]
+                            st.rerun()
                 elif msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
                     cur_b = st.session_state["spatial_bundle"]
                     cur_bid = st.session_state["bundle_id"]
@@ -2109,6 +3629,19 @@ if active_ws == WORKSPACES[0]:
                     active_mcda=st.session_state["mcda_result"],
                     active_opn=st.session_state["opn_result"],
                     active_model_3d=st.session_state["model_3d_result"],
+                    active_sensitivity=st.session_state.get("mcda_sensitivity_result"),
+                    active_design_params=SettlementDesignParams(
+                        target_units=int(st.session_state.get("ws5_target_units", 40)),
+                        max_site_area_ha=float(st.session_state.get("ws5_core_area_ha", 2.5)),
+                        floors_override=str(st.session_state.get("ws5_floors_override", "auto")),
+                        min_building_spacing_m=float(st.session_state.get("ws5_min_spacing_m", 8.0)),
+                        min_boundary_setback_m=float(st.session_state.get("ws5_min_setback_m", 4.0)),
+                        parking_per_unit=float(st.session_state.get("ws5_parking_per_unit", 1.5)),
+                        underground_parking_for_blocks=bool(st.session_state.get("ws5_underground_parking_c", True)),
+                        min_green_pct=float(st.session_state.get("ws5_min_green_pct", 35)),
+                        pad_strategy=str(st.session_state.get("ws5_pad_strategy", "balanced")),
+                    ),
+                    active_lod_level=str(st.session_state.get("ws5_lod_level", "LoD 2")),
                     opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
@@ -2120,14 +3653,29 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["spatial_bundle"] = exec_res["bundle"]
                     st.session_state["bundle_id"] = uuid.uuid4().hex[:10]
                     st.session_state["overlay_cache"] = {}
+                    st.session_state["_model_3d_cache"] = {}
                     mg_new = exec_res["bundle"]["master_grid"]
                     st.session_state["aoi_lat"] = mg_new["center_lat"]
                     st.session_state["aoi_lon"] = mg_new["center_lon"]
                     st.session_state["aoi_label"] = mg_new["municipality_label"]
                     st.session_state["aoi_municipality_key"] = mg_new["municipality_key"]
+                    # Sync sidebar area radio & boundary mode on next rerun so sidebar matches active AI analysis
+                    mkey_new = mg_new.get("municipality_key")
+                    if mkey_new == "sempeter_vrtojba":
+                        st.session_state["_sync_sidebar_area_mode"] = "🏆 Šempeter–Vrtojba (Visoka podrobnost)"
+                    elif mkey_new == "ravne_na_koroskem":
+                        st.session_state["_sync_sidebar_area_mode"] = "🏆 Ravne na Koroškem (Visoka podrobnost)"
+                    else:
+                        st.session_state["_sync_sidebar_area_mode"] = "🇸🇮 Druga občina / kraj v Sloveniji"
+                    st.session_state["_sync_sidebar_boundary_mode"] = (
+                        "municipality" if mg_new.get("is_full_municipality") else "radius"
+                    )
 
                 if exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None:
                     _sync_mcda_state_from_result(exec_res["mcda_result"])
+
+                if exec_res.get("ran_sensitivity") and exec_res.get("sensitivity_result") is not None:
+                    st.session_state["mcda_sensitivity_result"] = exec_res["sensitivity_result"]
 
                 if exec_res.get("ran_opn") and exec_res.get("opn_result") is not None:
                     st.session_state["opn_result"] = exec_res["opn_result"]
@@ -2138,6 +3686,8 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["model_3d_run_id"] = uuid.uuid4().hex[:10]
                     if exec_res["model_3d_result"].get("site_info"):
                         st.session_state["selected_candidate_site"] = exec_res["model_3d_result"]["site_info"]
+                elif exec_res.get("ran_topology") and exec_res.get("model_3d_result") is not None:
+                    st.session_state["model_3d_result"] = exec_res["model_3d_result"]
 
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
@@ -2146,6 +3696,10 @@ if active_ws == WORKSPACES[0]:
                     mcda_result=exec_res.get("mcda_result"),
                     opn_result=exec_res.get("opn_result"),
                     model_3d_result=exec_res.get("model_3d_result"),
+                    sensitivity_result=exec_res.get("sensitivity_result"),
+                    benchmark_result=exec_res.get("benchmark_result"),
+                    topology_result=exec_res.get("topology_result"),
+                    cityjson_export=exec_res.get("cityjson_export"),
                     module_note=exec_res.get("module_note", ""),
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
@@ -2163,9 +3717,9 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "cityjson_export": None, "map_export": None, "action": "chat_qa"}
 
-            show_bundle = exec_res.get("bundle") is not None
+            show_bundle = exec_res.get("bundle") is not None and exec_res.get("action") != "ask_clarification"
             show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
             show_opn = bool(exec_res.get("ran_opn") and exec_res.get("opn_result") is not None)
             show_3d = bool(exec_res.get("ran_model_3d") and exec_res.get("model_3d_result") is not None)
@@ -2173,10 +3727,15 @@ if active_ws == WORKSPACES[0]:
                 {
                     "role": "assistant",
                     "content": reply["reply_md"],
+                    "action": exec_res.get("action", "chat_qa"),
                     "used_model": reply.get("used_model"),
                     "api_tier": reply.get("api_tier"),
                     "failover_note": reply.get("failover_note", ""),
                     "focus_layer": reply.get("focus_layer", "solar_index"),
+                    "map_export": exec_res.get("map_export"),
+                    "cityjson_export": exec_res.get("cityjson_export"),
+                    "sensitivity_result": exec_res.get("sensitivity_result") if exec_res.get("ran_sensitivity") else None,
+                    "benchmark_result": exec_res.get("benchmark_result") if exec_res.get("ran_benchmark") else None,
                     "show_bundle": show_bundle,
                     "show_mcda": show_mcda,
                     "show_opn": show_opn,
@@ -2189,6 +3748,7 @@ if active_ws == WORKSPACES[0]:
 # WORKSPACE 2: 🗺️ 2. Podatki in Dejavniki
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[1]:
+    _render_methodology_popover("ws2_relief")
     bundle = st.session_state["spatial_bundle"]
     bundle_id = st.session_state["bundle_id"]
 
@@ -2254,6 +3814,7 @@ elif active_ws == WORKSPACES[1]:
                 )
                 st.rerun()
     else:
+        _render_data_provenance_strip(bundle)
         _render_kpi_strip(bundle)
         st.caption(
             "Kliknite na zemljevid, če želite premakniti središče analize na drugo lokacijo v Sloveniji, "

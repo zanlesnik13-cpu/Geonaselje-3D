@@ -31,13 +31,23 @@ from mcda_primernost import (
     DEFAULT_WEIGHTS,
     MCDA_PRESETS,
     run_mcda_analysis,
+    run_mcda_sensitivity_analysis,
 )
-from model_3d import SEASON_SPECS, evaluate_settlement_concepts, generate_settlement_concepts
-from opn_primerjava import run_opn_comparison
+from model_3d import (
+    SEASON_SPECS,
+    SettlementDesignParams,
+    benchmark_top5_sites_in_3d,
+    evaluate_settlement_concepts,
+    export_settlement_to_cityjson,
+    generate_settlement_concepts,
+    run_topological_validation,
+)
+from opn_primerjava import render_geonaselje_print_map, run_opn_comparison
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
     SPATIAL_LAYER_SPECS,
+    fetch_slovenian_municipality_boundary,
     geocode_slovenia_place,
     load_all_spatial_factors,
     match_municipality_profile,
@@ -439,8 +449,14 @@ def format_model_tier_badge(used_model: str | None, api_tier: str | None) -> str
 VALID_GEONASELJE_ACTIONS: tuple[str, ...] = (
     "load_spatial_factors",
     "run_mcda",
+    "sensitivity_mcda",
     "compare_opn",
     "model_3d",
+    "topological_check",
+    "benchmark_top5_3d",
+    "export_cityjson",
+    "generate_map",
+    "ask_clarification",
     "chat_qa",
 )
 
@@ -448,7 +464,7 @@ _GEONASELJE_ROUTER_PROMPT = """You are the intent router for **GeoNaselje 3D**, 
 
 Analyze the user's message, conversation context, and currently loaded municipality (if any), and return ONLY a strict JSON object with these exact keys:
 {
-  "action": "load_spatial_factors" | "run_mcda" | "compare_opn" | "model_3d" | "chat_qa",
+  "action": "load_spatial_factors" | "run_mcda" | "sensitivity_mcda" | "compare_opn" | "model_3d" | "topological_check" | "benchmark_top5_3d" | "export_cityjson" | "generate_map" | "ask_clarification" | "chat_qa",
   "place_name": "<Slovenian municipality/town name if mentioned, else empty string>",
   "radius_m": <integer 1000..5000 or null if not specified>,
   "focus_layer": "elevation_m" | "slope_deg" | "aspect_deg" | "solar_index" | "ndvi" | "worldcover" | "dist_roads_m" | "dist_services_m" | "flood_hazard_score" | "landslide_hazard_score" | "rgb",
@@ -461,8 +477,14 @@ Analyze the user's message, conversation context, and currently loaded municipal
 Routing rules:
 - "load_spatial_factors": User asks to load, inspect, or analyze individual factors (terrain, elevation, slope, solar exposure, vegetation/land cover, roads/services accessibility, or flood/landslide constraints) without asking for combined suitability ranking.
 - "run_mcda": User asks for multi-criteria suitability analysis, finding the best locations for a new residential neighborhood, adjusting weights, or excluding forests/slopes and recalculating suitability (MCDA / večkriterijska analiza / primernost / najboljše lokacije / izključi gozdove).
+- "sensitivity_mcda": User asks to run sensitivity analysis on MCDA weights or check rank stability (analiza občutljivosti / stabilnost ranga / OAT ±20%).
 - "compare_opn": User asks to compare results against municipal zoning (OPN / namenska raba prostora / stavbna zemljišča).
 - "model_3d": User asks to generate a 3D neighborhood layout, buildings, parcels, or 3D visualization (3D zasnova naselja / 3D model / postavitev stavb).
+- "topological_check": User asks to run topological validation on the 3D settlement (topološka kontrola / prekrivanje stavb / odmiki / dostop do ceste).
+- "benchmark_top5_3d": User asks to compare all Top-5 MCDA locations in 3D or test whether 2D #1 remains #1 after 3D placement (primerjaj vseh 5 lokacij v 3D / 2D vs 3D / dodana vrednost 3D).
+- "export_cityjson": User asks to export the 3D settlement model to CityJSON v2.0 (.city.json / Ninja).
+- "generate_map": User asks for a printable 300 DPI PNG/PDF report map.
+- "ask_clarification": Genuinely vague request with no area loaded yet and no location named.
 - "chat_qa": User asks a conceptual/methodological question OR asks a follow-up question about the ALREADY loaded municipality/results without requesting new data or recalculation.
 
 Return ONLY valid JSON without markdown code fences or commentary.
@@ -513,7 +535,20 @@ def _extract_mcda_overrides_local(norm_msg: str) -> tuple[str | None, dict[str, 
     constraints_override: dict[str, Any] = {}
 
     # Detect exclusion / constraint directives
-    if any(k in norm_msg for k in ("izkljuci gozd", "izkljuciti gozd", "brez gozd", "ohrani gozd", "varstvo gozd", "preserve forest", "exclude forest")):
+    if any(
+        k in norm_msg
+        for k in (
+            "izkljuci gozd",
+            "izkljuciti gozd",
+            "izkljucitvijo gozd",
+            "izkljucitev gozd",
+            "brez gozd",
+            "ohrani gozd",
+            "varstvo gozd",
+            "preserve forest",
+            "exclude forest",
+        )
+    ):
         constraints_override["exclude_forest"] = True
         preset_name = "forest_protection"
     elif any(k in norm_msg for k in ("vkljuci gozd", "dovoljuj gozd", "include forest")):
@@ -533,26 +568,30 @@ def _extract_mcda_overrides_local(norm_msg: str) -> tuple[str | None, dict[str, 
     elif any(k in norm_msg for k in ("uravnotez", "trajnostn")):
         preset_name = preset_name or "balanced"
 
-    # Detect weight emphasis cues ("večji poudarek na ...", "pomembna je ...", "prednost ...")
-    has_emphasis = any(
+    # Explicit percentage weight cues (e.g. "daj 35 % teže osončenosti")
+    m_pct = re.search(r"\b(\d{1,2})\s*%", norm_msg)
+    explicit_pct = float(m_pct.group(1)) if m_pct and 5 <= int(m_pct.group(1)) <= 70 else None
+
+    # Detect weight emphasis cues ("večji poudarek na ...", "pomembna je ...", "prednost ...", "daj 35 % ...")
+    has_emphasis = (explicit_pct is not None) or any(
         k in norm_msg
-        for k in ("poudar", "pomembn", "utez", "prednost", "vecj", "fokus", "weight", "priorit", "focus", "more")
+        for k in ("poudar", "pomembn", "utez", "teze", "prednost", "vecj", "fokus", "weight", "priorit", "focus", "more")
     )
     if has_emphasis:
         if any(k in norm_msg for k in ("osoncen", "sonc", "solar", "jug")):
-            weights_override["solar"] = 32.0
+            weights_override["solar"] = explicit_pct or 32.0
         if any(k in norm_msg for k in ("poplav", "plaz", "varnost", "nevarn", "hazard", "flood")):
-            weights_override["hazards"] = 30.0
+            weights_override["hazards"] = explicit_pct or 30.0
         if any(k in norm_msg for k in ("storite", "storitv", "sola", "vrtec", "trgovin", "service")):
-            weights_override["services"] = 30.0
+            weights_override["services"] = explicit_pct or 30.0
         if any(k in norm_msg for k in ("cest", "promet", "dostop", "road")):
-            weights_override["roads"] = 28.0
+            weights_override["roads"] = explicit_pct or 28.0
         if any(k in norm_msg for k in ("naklon", "ravn", "slope", "flat")):
-            weights_override["slope"] = 30.0
+            weights_override["slope"] = explicit_pct or 30.0
         if any(k in norm_msg for k in ("komunal", "pozidav", "infrastruktur", "utilit")):
-            weights_override["utilities"] = 25.0
+            weights_override["utilities"] = explicit_pct or 25.0
         if any(k in norm_msg for k in ("gozd", "narav", "vegetac", "raba tal", "landcover")):
-            weights_override["landcover"] = 25.0
+            weights_override["landcover"] = explicit_pct or 25.0
 
     return preset_name, weights_override, constraints_override
 
@@ -642,9 +681,60 @@ def _route_geonaselje_local(
         "best location",
     )
 
-    if any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
+    map_export_triggers = (
+        "300 dpi",
+        "300dpi",
+        "karto za porocilo",
+        "karta za porocilo",
+        "pdf kart",
+        "png kart",
+        "izvozi kart",
+        "natisni kart",
+        "pripravi kart",
+        "naredi kart",
+        "export map",
+        "print map",
+    )
+
+    cityjson_triggers = ("cityjson", "city.json", "city json", "ninja.cityjson", "izvozi 3d model", "izvozi city")
+    topology_triggers = ("topolosk", "topologij", "prekrivanj", "topology", "validacij 3d", "kontrola odmikov")
+    benchmark_triggers = (
+        "vseh 5 lokacij",
+        "top 5 lokacij",
+        "top5 lokacij",
+        "primerjaj vseh 5",
+        "2d vs 3d",
+        "2d vs. 3d",
+        "dodano vrednost 3d",
+        "dodana vrednost 3d",
+        "se vedno najboljs",
+        "še vedno najboljša",
+        "benchmark",
+    )
+    sensitivity_triggers = (
+        "obcutljivost",
+        "stabilnost",
+        "oat",
+        "tornado",
+        "sensitivity",
+        "spremenimo utez",
+    )
+
+    if any(k in norm for k in cityjson_triggers):
+        action = "export_cityjson"
+    elif any(k in norm for k in map_export_triggers):
+        action = "generate_map"
+    elif any(k in norm for k in topology_triggers):
+        action = "topological_check"
+    elif any(k in norm for k in benchmark_triggers):
+        action = "benchmark_top5_3d"
+    elif any(k in norm for k in sensitivity_triggers):
+        action = "sensitivity_mcda"
+    elif any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
         action = "model_3d"
-    elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "primerj", "skladnost", "neizkoriscen", "konflikt")):
+    elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "skladnost", "neizkoriscen", "konflikt")) or (
+        "primerj" in norm and "lokacij" not in norm
+    ):
         action = "compare_opn"
     elif any(k in norm for k in mcda_triggers) or bool(weights_override) or ("exclude_forest" in constraints_override):
         action = "run_mcda"
@@ -685,6 +775,20 @@ def _route_geonaselje_local(
     else:
         action = "chat_qa"
 
+    # Vague request with NO active bundle and NO specified location -> ask_clarification!
+    vague_triggers = ("naredi analiz", "izvedi analiz", "primerjaj lokacij", "poisci lokacij", "izvedi mcda", "kaksne so lokacij", "do analysis")
+    if (
+        active_bundle is None
+        and detected_place is None
+        and (
+            any(k in norm for k in vague_triggers)
+            or (action in ("load_spatial_factors", "run_mcda", "compare_opn", "model_3d") and len(norm.split()) <= 4)
+        )
+    ):
+        action = "ask_clarification"
+
+    map_type = "opn" if any(k in norm for k in ("opn", "skladnost", "odstopanj")) else "mcda"
+
     include_mixed_cu = not any(k in norm for k in ("brez cu", "izkljuci cu", "brez centraln", "exclude cu"))
     m_thr = re.search(r"(?:prag|threshold)[^0-9]{0,12}(\d{2})", norm)
     suitability_threshold = float(m_thr.group(1)) if m_thr and 40 <= int(m_thr.group(1)) <= 90 else 65.0
@@ -692,6 +796,27 @@ def _route_geonaselje_local(
     # Part 4 3D parameters
     m_cand = re.search(r"(?:kandidat|obmocj|lokacij)[^0-9]{0,8}#?([1-5])\b", norm)
     candidate_rank = int(m_cand.group(1)) if m_cand else 1
+
+    m_units = re.search(r"(\d{1,3})\s*(?:stanovan|enot|units)", norm)
+    target_units: int | None = int(m_units.group(1)) if m_units and 6 <= int(m_units.group(1)) <= 250 else None
+
+    floors_override = "auto"
+    if "p+3" in norm or "4 etaz" in norm:
+        floors_override = "P+3"
+    elif "p+2" in norm or "3 etaz" in norm:
+        floors_override = "P+2"
+    elif "p+1" in norm or "2 etaz" in norm:
+        floors_override = "P+1"
+    elif re.search(r"\b1 etaz\b", norm):
+        floors_override = "P"
+
+    lod_level: str | None = None
+    if "lod 0" in norm or "lod0" in norm:
+        lod_level = "LoD 0"
+    elif "lod 1" in norm or "lod1" in norm:
+        lod_level = "LoD 1"
+    elif "lod 2" in norm or "lod2" in norm:
+        lod_level = "LoD 2"
 
     preferred_concept: str | None = None
     if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstne" not in norm):
@@ -707,12 +832,19 @@ def _route_geonaselje_local(
     elif any(k in norm for k in ("enakonoc", "pomlad", "jesen", "marec", "equinox")):
         season = "equinox"
 
+    full_municipality = (
+        radius_m is None
+        and any(k in norm for k in ("celotna obcin", "celotno obcin", "celotni obcin", "vsa obcin", "meja obcin", "obcina ", "obcino ", "obcini "))
+    )
+
     place_name = detected_place["name"] if detected_place else (active_label or "Šempeter–Vrtojba")
     return {
         "action": action,
         "place": detected_place,
         "place_name": place_name,
         "radius_m": radius_m,
+        "full_municipality": bool(full_municipality),
+        "map_type": map_type,
         "focus_layer": focus_layer,
         "preset_name": preset_name,
         "weights_override": weights_override,
@@ -721,6 +853,9 @@ def _route_geonaselje_local(
         "include_mixed_cu": include_mixed_cu,
         "candidate_rank": candidate_rank,
         "preferred_concept": preferred_concept,
+        "target_units": target_units,
+        "floors_override": floors_override,
+        "lod_level": lod_level,
         "season": season,
         "language": lang,
         "router_engine": "local",
@@ -845,6 +980,8 @@ def route_geonaselje_message(
             "candidate_rank": local_route["candidate_rank"],
             "preferred_concept": local_route["preferred_concept"],
             "season": local_route["season"],
+            "full_municipality": local_route.get("full_municipality", False),
+            "map_type": local_route.get("map_type", "mcda"),
             "language": lang,
             "router_engine": "gemini",
             "used_model": res["used_model"],
@@ -865,37 +1002,52 @@ def execute_geonaselje_plan(
     active_mcda: dict[str, Any] | None = None,
     active_opn: dict[str, Any] | None = None,
     active_model_3d: dict[str, Any] | None = None,
+    active_sensitivity: dict[str, Any] | None = None,
+    active_benchmark: dict[str, Any] | None = None,
+    active_design_params: SettlementDesignParams | dict[str, Any] | None = None,
+    active_lod_level: str = "LoD 2",
     opn_gdf: Any = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
     default_resolution_m: float | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute a routed GeoNaselje 3D action (Spatial factors, MCDA, OPN concordance, and/or 3D settlement design)."""
+    """Execute a routed GeoNaselje 3D action reusing cached spatial, MCDA, OPN, and 3D data whenever possible."""
     action = str(route.get("action") or "chat_qa")
     place = route.get("place")
 
-    if action == "chat_qa":
+    if action in ("chat_qa", "ask_clarification"):
         return {
             "bundle": active_bundle,
             "mcda_result": active_mcda,
             "opn_result": active_opn,
             "model_3d_result": active_model_3d,
+            "sensitivity_result": active_sensitivity,
+            "benchmark_result": active_benchmark,
+            "topology_result": (active_model_3d or {}).get("topology_report") if isinstance(active_model_3d, dict) else None,
+            "cityjson_export": None,
+            "map_export": None,
             "loaded_new": False,
             "ran_mcda": False,
+            "ran_sensitivity": False,
             "ran_opn": False,
             "ran_model_3d": False,
+            "ran_topology": False,
+            "ran_benchmark": False,
             "action": action,
             "focus_layer": route.get("focus_layer", "solar_index"),
             "module_note": "",
         }
 
-    # Reuse active_bundle if same municipality & radius are already loaded
+    # Reuse active_bundle if same municipality & mode/radius are already loaded
+    want_full_muni = bool(route.get("full_municipality"))
     need_load = active_bundle is None
     if not need_load and place is not None:
         cur_name = str(active_bundle.get("master_grid", {}).get("municipality_label") or "")
         if _normalize_ascii(place["name"]) != _normalize_ascii(cur_name):
             need_load = True
+    if not need_load and want_full_muni and not bool(active_bundle.get("master_grid", {}).get("is_full_municipality")):
+        need_load = True
     if not need_load and route.get("radius_m"):
         cur_rad = float(active_bundle.get("master_grid", {}).get("radius_m") or 0)
         if abs(cur_rad - float(route["radius_m"])) > 150.0:
@@ -913,28 +1065,66 @@ def execute_geonaselje_plan(
                 "municipality_key": prof["key"],
                 "default_radius_m": int(prof["default_radius_m"]),
             }
+        aoi_poly_d96 = None
+        aoi_poly_wgs = None
+        eff_res = default_resolution_m
+        eff_label = place["name"]
+        eff_muni_key = place.get("municipality_key")
+        if want_full_muni:
+            muni_b = fetch_slovenian_municipality_boundary(place["name"])
+            if muni_b is not None:
+                aoi_poly_d96 = muni_b["polygon_d96"]
+                aoi_poly_wgs = muni_b["polygon_wgs84"]
+                eff_res = muni_b["recommended_res_m"]
+                eff_label = muni_b["name"]
+                eff_muni_key = muni_b.get("municipality_key") or eff_muni_key
         rad = float(route.get("radius_m") or place.get("default_radius_m") or default_radius_m)
         bundle = load_all_spatial_factors(
             lat=float(place["lat"]),
             lon=float(place["lon"]),
             radius_m=rad,
-            resolution_m=default_resolution_m,
-            municipality_key=place.get("municipality_key"),
-            place_label=place["name"],
+            resolution_m=eff_res,
+            municipality_key=eff_muni_key,
+            place_label=eff_label,
             uploaded_files=uploaded_files,
             progress_cb=progress_cb,
+            aoi_polygon_d96=aoi_poly_d96,
+            aoi_polygon_wgs84=aoi_poly_wgs,
         )
         loaded_new = True
 
     mcda_result = active_mcda if not loaded_new else None
     opn_result = active_opn if not loaded_new else None
     model_3d_result = active_model_3d if not loaded_new else None
+    sensitivity_result = active_sensitivity if not loaded_new else None
+    benchmark_result = active_benchmark if not loaded_new else None
+    topology_result = (model_3d_result or {}).get("topology_report") if isinstance(model_3d_result, dict) else None
+    cityjson_export: dict[str, Any] | None = None
     ran_mcda = False
+    ran_sensitivity = False
     ran_opn = False
     ran_model_3d = False
+    ran_topology = False
+    ran_benchmark = False
     module_note = ""
 
-    if action in {"run_mcda", "compare_opn", "model_3d"} and bundle is not None:
+    def _build_design_params() -> SettlementDesignParams:
+        if isinstance(active_design_params, SettlementDesignParams):
+            p = SettlementDesignParams(**active_design_params.to_dict())
+        elif isinstance(active_design_params, dict):
+            valid_f = set(SettlementDesignParams.__dataclass_fields__.keys())
+            p = SettlementDesignParams(**{k: v for k, v in active_design_params.items() if k in valid_f})
+        else:
+            p = SettlementDesignParams(target_units=40, max_site_area_ha=2.5)
+        if route.get("target_units") is not None:
+            p.target_units = int(route["target_units"])
+        if route.get("floors_override") and route["floors_override"] != "auto":
+            p.floors_override = str(route["floors_override"])
+        return p.sanitized()
+
+    eff_lod = str(route.get("lod_level") or active_lod_level or "LoD 2")
+
+    if action in {"run_mcda", "sensitivity_mcda", "compare_opn", "model_3d", "topological_check", "benchmark_top5_3d", "export_cityjson"} and bundle is not None:
         if action == "run_mcda" or mcda_result is None:
             if progress_cb is not None:
                 try:
@@ -964,7 +1154,25 @@ def execute_geonaselje_plan(
             )
             ran_mcda = True
 
-    if action == "compare_opn" and bundle is not None and mcda_result is not None:
+    if action == "sensitivity_mcda" and bundle is not None and mcda_result is not None:
+        if progress_cb is not None:
+            try:
+                progress_cb(0.92, "Izvajam analizo občutljivosti MCDA (OAT ±20 % + 4 scenariji)...")
+            except Exception:
+                pass
+        base_w = mcda_result.get("weights_pct") or DEFAULT_WEIGHTS
+        base_c = mcda_result.get("constraints_used") or DEFAULT_CONSTRAINTS
+        cands = mcda_result.get("candidate_sites") or []
+        sensitivity_result = run_mcda_sensitivity_analysis(
+            bundle,
+            base_weights=base_w,
+            constraints=base_c,
+            base_candidates=cands,
+            perturbation_pct=20.0,
+        )
+        ran_sensitivity = True
+
+    elif action == "compare_opn" and bundle is not None and mcda_result is not None:
         if progress_cb is not None:
             try:
                 progress_cb(0.95, "Izvajam primerjavo skladnosti in odstopanj z občinskim prostorskim načrtom (OPN)...")
@@ -978,36 +1186,166 @@ def execute_geonaselje_plan(
             include_mixed_cu=bool(route.get("include_mixed_cu", True)),
         )
         ran_opn = True
-    elif action == "model_3d" and bundle is not None and mcda_result is not None:
+
+    elif action in {"model_3d", "topological_check", "export_cityjson"} and bundle is not None and mcda_result is not None:
+        d_params = _build_design_params()
+        need_gen = (action == "model_3d") or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
+        if need_gen:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.92, "Generiram 3D zasnove naselja (LoD 0–2, urna osončenost, izkopi/nasipi)...")
+                except Exception:
+                    pass
+            cands = mcda_result.get("candidate_sites") or []
+            req_rank = max(1, int(route.get("candidate_rank", 1)))
+            site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
+            season = str(route.get("season") or "winter")
+            gen_b = generate_settlement_concepts(site_info, bundle, params=d_params, mcda_result=mcda_result)
+            eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
+            pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
+            topology_result = run_topological_validation(
+                gen_b["concepts"][pref_c],
+                site_info,
+                bundle,
+                d_params,
+                existing_buildings=gen_b.get("existing_buildings"),
+            )
+            model_3d_result = {
+                "gen": gen_b,
+                "eval": eval_b,
+                "active_concept": pref_c,
+                "site_info": site_info,
+                "lod_level": eff_lod,
+                "topology_report": topology_result,
+                "design_params": d_params.to_dict(),
+            }
+            ran_model_3d = True
+            ran_topology = True
+        else:
+            gen_b = model_3d_result["gen"]
+            eval_b = model_3d_result["eval"]
+            pref_c = route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
+            site_info = model_3d_result.get("site_info")
+            eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
+
+        if action == "topological_check":
+            topology_result = run_topological_validation(
+                gen_b["concepts"][pref_c],
+                site_info,
+                bundle,
+                d_params,
+                existing_buildings=gen_b.get("existing_buildings"),
+            )
+            model_3d_result = dict(model_3d_result)
+            model_3d_result["topology_report"] = topology_result
+            model_3d_result["active_concept"] = pref_c
+            ran_topology = True
+
+        elif action == "export_cityjson":
+            if topology_result is None:
+                topology_result = run_topological_validation(
+                    gen_b["concepts"][pref_c],
+                    site_info,
+                    bundle,
+                    d_params,
+                    existing_buildings=gen_b.get("existing_buildings"),
+                )
+                model_3d_result = dict(model_3d_result)
+                model_3d_result["topology_report"] = topology_result
+                ran_topology = True
+            _cj_d, cj_bytes, cj_val = export_settlement_to_cityjson(
+                gen_b["concepts"][pref_c],
+                site_info,
+                bundle,
+                lod_level=eff_lod,
+                include_roads=True,
+                include_green=True,
+                topology_report=topology_result,
+            )
+            slug = bundle["master_grid"].get("municipality_key") or "slovenija"
+            lod_slug = eff_lod.lower().replace(" ", "")
+            cityjson_export = {
+                "cityjson_bytes": cj_bytes,
+                "validation": cj_val,
+                "filename": f"geonaselje_{slug}_{pref_c}_{lod_slug}.city.json",
+                "concept_key": pref_c,
+                "lod_level": eff_lod,
+            }
+
+    elif action == "benchmark_top5_3d" and bundle is not None and mcda_result is not None:
         if progress_cb is not None:
             try:
-                progress_cb(0.94, "Generiram 3D zasnove naselja (A: hiše, B: vrstne, C: vila bloki) in ocenjujem osončenost ter izkope...")
+                progress_cb(0.94, "Primerjam enako 3D zasnovo naselja na vseh Top-5 MCDA lokacijah (2D vs. 3D)...")
             except Exception:
                 pass
         cands = mcda_result.get("candidate_sites") or []
-        req_rank = max(1, int(route.get("candidate_rank", 1)))
-        site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
+        d_params = _build_design_params()
+        ckey = route.get("preferred_concept") or ((model_3d_result or {}).get("active_concept") if isinstance(model_3d_result, dict) else None) or "A"
         season = str(route.get("season") or "winter")
-        gen_b = generate_settlement_concepts(site_info, bundle)
-        eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
-        pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
-        model_3d_result = {
-            "gen": gen_b,
-            "eval": eval_b,
-            "active_concept": pref_c,
-            "site_info": site_info,
+        benchmark_result = benchmark_top5_sites_in_3d(
+            cands,
+            bundle,
+            concept_key=ckey,
+            params=d_params,
+            season=season,
+            mcda_result=mcda_result,
+        )
+        ran_benchmark = True
+
+    map_export: dict[str, Any] | None = None
+    if action == "generate_map" and bundle is not None:
+        if progress_cb is not None:
+            try:
+                progress_cb(0.95, "Pripravljam 300 DPI kartografski izpis (PNG + PDF) v D96/TM...")
+            except Exception:
+                pass
+        if mcda_result is None:
+            mcda_result = run_mcda_analysis(bundle)
+            ran_mcda = True
+        req_map_type = str(route.get("map_type") or "mcda")
+        if req_map_type == "opn" and opn_result is None:
+            opn_result = run_opn_comparison(bundle, mcda_result, opn_gdf=opn_gdf)
+            ran_opn = True
+        eff_map_type = "opn" if (req_map_type == "opn" and opn_result is not None) else "mcda"
+        png_bytes = render_geonaselje_print_map(
+            bundle,
+            mcda_result=mcda_result,
+            opn_result=opn_result,
+            map_type=eff_map_type,
+            fmt="png",
+        )
+        pdf_bytes = render_geonaselje_print_map(
+            bundle,
+            mcda_result=mcda_result,
+            opn_result=opn_result,
+            map_type=eff_map_type,
+            fmt="pdf",
+        )
+        slug = bundle["master_grid"].get("municipality_key") or "slovenija"
+        map_export = {
+            "png_bytes": png_bytes,
+            "pdf_bytes": pdf_bytes,
+            "map_type": eff_map_type,
+            "slug": slug,
         }
-        ran_model_3d = True
 
     return {
         "bundle": bundle,
         "mcda_result": mcda_result,
         "opn_result": opn_result,
         "model_3d_result": model_3d_result,
+        "sensitivity_result": sensitivity_result,
+        "benchmark_result": benchmark_result,
+        "topology_result": topology_result,
+        "cityjson_export": cityjson_export,
+        "map_export": map_export,
         "loaded_new": loaded_new,
         "ran_mcda": ran_mcda,
+        "ran_sensitivity": ran_sensitivity,
         "ran_opn": ran_opn,
         "ran_model_3d": ran_model_3d,
+        "ran_topology": ran_topology,
+        "ran_benchmark": ran_benchmark,
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -1021,14 +1359,78 @@ _GEONASELJE_NARRATIVE_PROMPT = """Si vrhunski slovenski geodet in urbanist v apl
 
 Pravila pisanja odgovora:
 1. Piši jasno, strokovno, jedrnato in strukturirano v **slovenščini** (razen če uporabnik piše v angleščini).
-2. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `suitability_score`, `opn_validated_pct`, `jaccard_iou_pct`, `exclude_forest`, `master_grid`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze.
-3. Ko so podani rezultati večkriterijske analize (MCDA), predstavi uporabljene uteži (%), trde omejitve (ha), površine razredov primernosti (ha in %) ter primerjavo najboljših kandidatnih območij.
-4. Ko so podani rezultati primerjave z OPN, jasno predstavi:
-   - ali gre za uradni občinski OPN ali za informativni proxy OPN,
-   - natančne metrične kazalnike (skladnost OPN v %, pokritost modela z OPN v %, površine skladnih območij, neizkoriščenega potenciala in konfliktov v ha ter indeks prekrivanja IoU),
-   - glavne vzroke konfliktov in najboljša območja neizkoriščenega potenciala,
-   - strokovno urbanistično interpretacijo vzrokov za odstopanja med fizikalno-infrastrukturnim modelom in OPN (varstvo najboljših kmetijskih zemljišč K1, lastniška struktura, varstvena območja Natura 2000 in kulturna dediščina, strateške prioritete občine in demografski načrti).
+2. **Oblikovanje naslovov:** Uporabljaj IZKLJUČNO `###` in `####` naslove — **NIKOLI** ne uporabljaj ogromnih `#` (H1) ali `##` (H2) naslovov, saj se odgovor prikazuje znotraj klepetalnega mehurčka.
+3. **STROGO PREPOVEDANO** je navajanje surovih imen Python spremenljivk ali JSON ključev (npr. `solar_index`, `dist_services_m`, `suitability_score`, `opn_validated_pct`, `jaccard_iou_pct`, `exclude_forest`, `master_grid`). Vedno uporabljaj naravne slovenske geodetske in urbanistične izraze.
+4. **Geografsko ozadje:** Vsako analizo začni z 2–3 jedrnatimi stavki o lokalnem geografskem kontekstu občine ali doline (relief, dolinsko dno vs. pobočja, poselitveni vzorec).
+5. **Metodološka iskrenost (obvezna opozorila):**
+   - Če gozd obsega več kot 45 % območja in gozdovi NISO bili izključeni, na to izrecno opozori in predlagaj ponovitev z ukazom *»Ponovi z izključitvijo gozdov«*.
+   - Jasno navedi, ali DMR, poplavna nevarnost, plazljivost in OPN temeljijo na **uradnih slovenskih slojih** ali na **informativnih odprtih modelih** (Copernicus DEM + OSM/WorldCover).
+   - Jasno navedi, ali analiza zajema **celotno upravno mejo občine** ali **radialni izsek (polmer X m)**.
+6. **Brez podvajanja tabele kandidatov:** Uporabniški vmesnik neposredno pod karto že prikaže interaktivno tabelo vseh 5 kandidatnih območij — zato v besedilu **NE ponavljaj** velike Markdown tabele vseh 5 kandidatov! Namesto tega jedrnato ovrednoti **Top 3 izstopajoča območja** z njihovo lego (npr. **Območje #1 (1,4 km JV od centra)**), prednostmi, kompromisi (naklon vs. osončenost vs. storitve vs. gozd) in konkretnim urbanističnim priporočilom.
+7. **Primerjava z OPN:** Jasno predstavi vir OPN (uradni vs. informativni proxy), ključne metrične kazalnike (ha, %, IoU), glavne vzroke konfliktov ter urbanistično interpretacijo odstopanj (K1 kmetijska zemljišča, lastništvo, Natura 2000, kulturna dediščina, strateške prioritete občine).
+8. **Naslednji koraki:** Vsak analitični odgovor zaključi z **2–3 konkretnimi predlogi**, kaj lahko uporabnik naslednje vpraša v klepetu.
 """
+
+
+def _geographic_context_sl(place: str, mg: dict[str, Any], st: dict[str, Any]) -> str:
+    """Return a concise 2-sentence Slovenian geographic framing for the analyzed area."""
+    norm = _normalize_ascii(place)
+    elev_min = _fmt_num(st.get("elev_min_m"), 0, "m")
+    elev_max = _fmt_num(st.get("elev_max_m"), 0, "m")
+    slope_mean = _fmt_num(st.get("slope_mean_deg"), 1, "°")
+
+    if "ravne" in norm and "korosk" in norm:
+        return (
+            f"**Ozadje območja:** Ravne na Koroškem ležijo v ozki, reliefno razgibani **Mežiški dolini**, "
+            f"kjer poselitev in industrija zasedata dolinsko dno ob reki Meži, okoliška predalpska pobočja ({elev_min}–{elev_max}, "
+            f"povpr. naklon {slope_mean}) pa so strma in močno gozdnata. Zaradi tega so ravne, dobro osončene terase nad poplavnim pasom prostorsko zelo dragocene."
+        )
+    if "sempeter" in norm or "vrtojb" in norm:
+        return (
+            f"**Ozadje območja:** Šempeter–Vrtojba leži v spodnji **Vipavski oz. Goriški ravnini** tik ob državni meji in prometnem koridorju proti Novi Gorici. "
+            f"Prevladuje položnejši, nadpovprečno dobro osončen relief ({elev_min}–{elev_max}, povpr. naklon {slope_mean}) s potokom Vrtojbica ter izrazitim prepletom urbanih, infrastrukturnih in rodovitnih kmetijskih površin."
+        )
+    return (
+        f"**Ozadje območja:** Obravnavano območje **{place}** obsega relief v višinskem razponu **{elev_min}–{elev_max}** "
+        f"(povprečni naklon **{slope_mean}**), kjer primernost za novo stanovanjsko gradnjo določa ravnovesje med nakloni, "
+        f"osončenostjo, naravnimi omejitvami in bližino obstoječe infrastrukture."
+    )
+
+
+def _methodological_caveats_sl(
+    bundle: dict[str, Any],
+    mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
+) -> list[str]:
+    """Build honest, concise methodological caveat bullets (forest, provenance, AOI mode)."""
+    mg = bundle.get("master_grid") or {}
+    st = bundle.get("stats") or {}
+    caveats: list[str] = []
+
+    forest_pct = st.get("forest_pct")
+    cused = (mcda_result or {}).get("constraints_used") or {}
+    if forest_pct is not None and float(forest_pct) > 45.0 and not bool(cused.get("exclude_forest", False)):
+        caveats.append(
+            f"**Opozorilo glede gozdov:** Gozd pokriva **{float(forest_pct):.1f} %** območja in v tej analizi **ni bil trdo izključen**, "
+            f"zato nekatera večja kandidatna območja vključujejo tudi gozdnata pobočja. Priporočam hiter preizkus z ukazom *»Ponovi z izključitvijo gozdov«*."
+        )
+
+    if mg.get("is_full_municipality"):
+        aoi_txt = f"celotno upravno mejo občine (**{mg.get('area_km2', 0.0):.1f} km²**, mreža **{mg.get('resolution_m', 10):.0f} m**)"
+    else:
+        aoi_txt = f"radialni izsek (**polmer {mg.get('radius_m', 2400):.0f} m**, površina **{mg.get('area_ha', 0.0):.1f} ha**, mreža **{mg.get('resolution_m', 10):.0f} m**)"
+
+    dem_lbl = bundle.get("dem_source", "Copernicus DEM")
+    fl_lbl = bundle.get("flood_provenance", "informativni model")
+    ls_lbl = bundle.get("landslide_provenance", "informativni model")
+    opn_note = ""
+    if opn_result is not None:
+        opn_note = f"; OPN: **{opn_result.get('opn_source_label')}**"
+    caveats.append(
+        f"**Obseg in viri podatkov:** Analiza pokriva {aoi_txt}. "
+        f"DMR: **{dem_lbl}**; poplave: **{fl_lbl}**; plazljivost: **{ls_lbl}**{opn_note}."
+    )
+    return caveats
 
 
 def _fmt_num(val: Any, digits: int = 1, unit: str = "") -> str:
@@ -1046,6 +1448,7 @@ def _build_mcda_context_text(mcda_result: dict[str, Any] | None) -> str:
         return ""
     s = mcda_result["summary"]
     wpct = mcda_result.get("weights_pct") or {}
+    cused = mcda_result.get("constraints_used") or {}
     weights_str = ", ".join(f"{CRITERIA_META[k]['short_sl']}: {wpct.get(k, 0):.1f} %" for k in CRITERIA_KEYS)
 
     excl_lines = [
@@ -1059,17 +1462,22 @@ def _build_mcda_context_text(mcda_result: dict[str, Any] | None) -> str:
     ]
     cand_lines = []
     for c in (mcda_result.get("candidate_sites") or [])[:5]:
+        loc_h = c.get("location_hint") or ""
+        loc_str = f" ({loc_h})" if loc_h else ""
+        f_sh = c.get("forest_share_pct")
+        f_str = f", delež gozda {f_sh:.0f} %" if f_sh is not None else ""
         cand_lines.append(
-            f"  - {c['label']}: površina {c['area_ha']:.2f} ha, povprečna ocena {c['mean_score']:.1f}/100 "
+            f"  - {c['label']}{loc_str}: površina {c['area_ha']:.2f} ha, povprečna ocena {c['mean_score']:.1f}/100 "
             f"(maks. {c['max_score']:.1f}), naklon {_fmt_num(c.get('mean_slope_deg'), 1, '°')}, "
             f"osončenost {_fmt_num(c.get('mean_solar_index'), 1)}/100, "
             f"oddaljenost do cest {_fmt_num(c.get('mean_dist_roads_m'), 0, 'm')}, "
-            f"oddaljenost do storitev {_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}"
+            f"oddaljenost do storitev {_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}{f_str}"
         )
 
     return (
         "\nREZULTATI VEČKRITERIJSKE ANALIZE PRIMERNOSITI (MCDA, D96/TM):\n"
         f"Uporabljene uteži: {weights_str}\n"
+        f"Gozd trdo izključen: {'DA' if cused.get('exclude_forest') else 'NE'}\n"
         f"Skupaj izključeno: {s['excluded_ha']:.1f} ha ({s['excluded_pct']:.1f} % območja)\n"
         + ("Posamezne trde omejitve:\n" + "\n".join(excl_lines) + "\n" if excl_lines else "")
         + "Razredi primernosti (površine v D96/TM):\n"
@@ -1124,12 +1532,19 @@ def _build_model_3d_context_text(model_3d_result: dict[str, Any] | None) -> str:
     ]
     for ck in ("A", "B", "C"):
         e = ev_b["evaluations"][ck]
+        cut_m3 = float(e.get("cut_m3", e.get("total_cut_fill_m3", 0.0) * 0.5))
+        fill_m3 = float(e.get("fill_m3", e.get("total_cut_fill_m3", 0.0) * 0.5))
+        net_m3 = float(e.get("net_balance_m3", cut_m3 - fill_m3))
+        sun_h = float(e.get("daily_sun_hours", e.get("direct_sun_hours", 0.0)))
+        sun_pct = float(e.get("daily_unshaded_pct", e.get("unshaded_pct", 0.0)))
         lines.append(
-            f"  - {e['name_sl']}: {e['n_units']} stanovanj, BTP {e['total_btp_m2']:.0f} m², "
-            f"FZ {e['fz']:.3f}, FI {e['fi']:.2f}, zelene površine (FZP) {e['fzp_pct']:.1f} %, "
-            f"ceste {e['road_length_m']:.0f} m, povprečni naklon {e['mean_building_slope_deg']:.1f}°, "
-            f"izkop/nasip {e['total_cut_fill_m3']:.0f} m³ ({e['cut_fill_per_unit_m3']:.1f} m³/stan.), "
-            f"nezasenčenost fasad {e['unshaded_pct']:.1f} % ({e['direct_sun_hours']:.1f} h/dan), "
+            f"  - {e['name_sl']}: {e['n_units']}/{e.get('target_units', e['n_units'])} stanovanj "
+            f"({e.get('limiting_factor', 'Cilj dosežen')}), {e.get('total_parking_spaces', 0)} PM, "
+            f"BTP {e['total_btp_m2']:.0f} m², FZ {e['fz']:.3f}, FI {e['fi']:.2f}, "
+            f"zelene površine (FZP) {e['fzp_pct']:.1f} %, ceste {e['road_length_m']:.0f} m, "
+            f"povprečni naklon {e['mean_building_slope_deg']:.1f}°, "
+            f"izkop {cut_m3:.0f} m³, nasip {fill_m3:.0f} m³, bilanca {net_m3:+.0f} m³, "
+            f"dnevno sonce {sun_h:.1f} h/dan ({sun_pct:.1f} % nezasenčenosti), "
             f"skupna ocena {e['composite_score']:.1f}/100"
         )
     lines.append(f"Priporočena zasnova: {ev_b['recommended_reason_sl']}\n")
@@ -1185,9 +1600,25 @@ def _generate_local_geonaselje_reply(
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
     model_3d_result: dict[str, Any] | None = None,
+    sensitivity_result: dict[str, Any] | None = None,
+    benchmark_result: dict[str, Any] | None = None,
+    topology_result: dict[str, Any] | None = None,
+    cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
+    action = str(route.get("action") or "chat_qa")
+
+    if action == "ask_clarification":
+        return (
+            "### Katero območje v Sloveniji želite analizirati?\n"
+            "Za natančno prostorsko analizo v sistemu **D96/TM (EPSG:3794)** mi prosim sporočite izbrano občino ali kraj. "
+            "Izberite eno izmed spodnjih možnosti ali vpišite poljubno slovensko občino:\n\n"
+            "- **Šempeter–Vrtojba** *(Goriška — položna, močno osončena dolina, visoka podrobnost)*\n"
+            "- **Ravne na Koroškem** *(Mežiška dolina — razgiban relief, reka Meža, izraziti nakloni)*\n"
+            "- **Celotna občina po izbiri** *(npr. »Analiziraj celotno občino Ajdovščina« ali »Poišči najboljše lokacije v Kranju«)*"
+        )
+
     if not isinstance(bundle, dict) or not bundle.get("master_grid"):
         return (
             "### Dobrodošli v GeoNaselje 3D\n"
@@ -1199,86 +1630,178 @@ def _generate_local_geonaselje_reply(
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
     place = mg.get("municipality_label", "Izbrano območje")
+    geo_ctx = _geographic_context_sl(place, mg, st)
+    caveats = _methodological_caveats_sl(bundle, mcda_result=mcda_result, opn_result=opn_result)
 
-    if isinstance(model_3d_result, dict) and model_3d_result.get("eval") and route.get("action") == "model_3d":
+    if action == "export_cityjson" and isinstance(cityjson_export, dict):
+        v = cityjson_export.get("validation") or {}
+        stat_line = (
+            f"✅ **Veljaven CityJSON v2.0** (`EPSG:3794`, `scale = 0.001 m`)"
+            if v.get("is_valid")
+            else f"⚠️ Opozorilo validacije: {'; '.join(v.get('errors') or [])}"
+        )
+        return (
+            f"### Izvoz 3D modela v standard CityJSON v2.0: {place}\n"
+            f"{stat_line}\n\n"
+            f"- **Datoteka:** `{cityjson_export.get('filename', 'geonaselje.city.json')}` (**{cityjson_export.get('lod_level', 'LoD 2')}**, Zasnova **{cityjson_export.get('concept_key', 'A')}**)\n"
+            f"- **Vsebina:** **{v.get('n_city_objects', 0)}** objektov (**{v.get('n_buildings', 0)}** stavb), "
+            f"**{v.get('n_vertices', 0)}** kvantiziranih oglišč, **{v.get('n_semantic_surfaces', 0)}** semantičnih ploskev (`GroundSurface`, `WallSurface`, `RoofSurface`).\n"
+            f"- Datoteko lahko neposredno odprete v **[ninja.cityjson.org](https://ninja.cityjson.org/)** ali v **QGIS (CityJSON Loader)**.\n\n"
+            "#### Predlagani naslednji koraki\n"
+            "- *»Primerjaj vseh 5 lokacij v 3D«*\n"
+            "- *»Zaženi topološko kontrolo 3D naselja«*"
+        )
+
+    if action == "sensitivity_mcda" and isinstance(sensitivity_result, dict):
+        top_crit = sensitivity_result.get("most_influential_criterion") or "—"
+        if isinstance(top_crit, dict):
+            top_crit = top_crit.get("label_sl") or top_crit.get("criterion") or "—"
+        stab_pct = float(sensitivity_result.get("top1_stability_pct", 0.0))
+        n_runs = int(sensitivity_result.get("n_scenarios", 18))
+        c5_rng = sensitivity_result.get("class5_area_range_ha") or (0.0, 0.0)
+        c5_min = float(c5_rng[0]) if len(c5_rng) >= 1 else 0.0
+        c5_max = float(c5_rng[1]) if len(c5_rng) >= 2 else c5_min
+        return (
+            f"### Analiza občutljivosti MCDA (OAT ±20 % + scenariji): {place}\n"
+            f"Testiranih je bilo **{n_runs}** scenarijev (enoatributne spremembe ±20 % za vseh 7 kriterijev ter 4 urbanistični scenariji):\n\n"
+            f"- **Stabilnost zmagovalca (#1):** **{stab_pct:.1f} %** scenarijev ohranja isto kandidatno lokacijo na 1. mestu.\n"
+            f"- **Najbolj vpliven kriterij:** **{top_crit}**.\n"
+            f"- **Razpon površin Razreda 5 (≥ 80):** od **{c5_min:.1f} ha** do **{c5_max:.1f} ha**.\n\n"
+            "Podrobni graf stabilnosti rangov in Tornado graf sta prikazana spodaj.\n\n"
+            "#### Predlagani naslednji koraki\n"
+            "- *»Primerjaj vseh 5 lokacij v 3D in preveri, ali je #1 še vedno najboljša«*\n"
+            "- *»Primerjaj rezultate z občinskim prostorskim načrtom (OPN)«*"
+        )
+
+    if action == "topological_check" and isinstance(topology_result, dict):
+        tr = topology_result
+        rs = tr.get("rule_summary") or {}
+        rule_lines = [
+            f"- {'✅' if info['passed'] else '❌'} **{info['label_sl']}:** "
+            + ("vse stavbe skladne" if info["passed"] else f"**{info['fail_count']}** kršitev")
+            for info in rs.values()
+        ]
+        return (
+            f"### Topološka kontrola 3D zasnove (5 pravil): {place}\n"
+            f"Preverjenih je bilo **{tr.get('total_buildings', 0)}** predlaganih stavb — "
+            f"skladnost: **{tr.get('valid_count', 0)} / {tr.get('total_buildings', 0)} ({tr.get('pass_rate_pct', 100.0):.1f} %)**.\n\n"
+            + "\n".join(rule_lines)
+            + "\n\n"
+            "#### Predlagani naslednji koraki\n"
+            "- *»Izvozi 3D model v CityJSON v2.0«*\n"
+            "- *»Primerjaj vseh 5 lokacij v 3D«*"
+        )
+
+    if action == "benchmark_top5_3d" and isinstance(benchmark_result, dict):
+        br = benchmark_result
+        lines = [
+            f"### 3D primerjava vseh Top 5 lokacij (2D MCDA vs. 3D realnost): {place}",
+            br.get("benchmark_summary_sl", ""),
+            "",
+            "Podrobna primerjalna tabela in grafa (2D vs. 3D ocena ter izkopi/nasipi in osončenost) sta prikazana spodaj.",
+            "",
+            "#### Predlagani naslednji koraki",
+            "- *»Izvozi 3D model v CityJSON v2.0«*",
+            "- *»Zaženi topološko kontrolo 3D naselja«*",
+        ]
+        return "\n".join(lines)
+
+    if action == "generate_map":
+        mtype_lbl = "skladnosti z OPN" if route.get("map_type") == "opn" else "primernosti prostora (MCDA)"
+        return (
+            f"### Kartografski izpis (300 DPI) pripravljen: {place}\n"
+            f"Izdelana sta tiskana karta **{mtype_lbl}** v ločljivosti **300 DPI** z mrežo **D96/TM (EPSG:3794)**, "
+            f"merilno skalo, severnico in legendo. Datoteki **PNG** in **PDF** lahko prenesete neposredno spodaj.\n\n"
+            "#### Predlagani naslednji koraki\n"
+            "- *»Primerjaj rezultate z občinskim prostorskim načrtom (OPN)«*\n"
+            "- *»Izdelaj 3D zasnovo naselja za kandidatno območje #1«*"
+        )
+
+    if isinstance(model_3d_result, dict) and model_3d_result.get("eval") and action == "model_3d":
         gen_b = model_3d_result["gen"]
         ev_b = model_3d_result["eval"]
         season_lbl = SEASON_SPECS.get(ev_b.get("season", "winter"), {}).get("label_sl", "Zima")
+        lod_lbl = model_3d_result.get("lod_level", "LoD 2")
+        topo_rep = model_3d_result.get("topology_report") or topology_result
+        topo_line = (
+            f"- **Topološka kontrola (5 pravil):** **{topo_rep['valid_count']}/{topo_rep['total_buildings']}** stavb skladnih (**{topo_rep['pass_rate_pct']:.1f} %**)."
+            if isinstance(topo_rep, dict)
+            else ""
+        )
         lines = [
-            f"### 3D zasnova stanovanjskega naselja in primerjava 3 zasnov: {place}",
+            f"### 3D zasnova stanovanjskega naselja ({lod_lbl}) in primerjava 3 zasnov: {place}",
+            geo_ctx,
+            "",
             (
-                f"Na izbranem območju **{gen_b['site_label']}** (**{gen_b['site_area_ha']:.2f} ha**, D96/TM) "
+                f"Na območju **{gen_b['site_label']}** (**{gen_b['site_area_ha']:.2f} ha**, D96/TM) "
                 f"so bile izdelane in ovrednotene tri urbanistične zasnove pri sončnem kotu za **{season_lbl}**:"
             ),
             "",
         ]
         for ck in ("A", "B", "C"):
             e = ev_b["evaluations"][ck]
+            cut_m3 = float(e.get("cut_m3", 0.0))
+            fill_m3 = float(e.get("fill_m3", 0.0))
+            net_m3 = float(e.get("net_balance_m3", cut_m3 - fill_m3))
             lines.append(
-                f"- **{e['name_sl']}:** **{e['n_units']}** stanovanj (BTP **{e['total_btp_m2']:.0f} m²**), "
-                f"faktor zazidanosti **{e['fz']:.3f}**, faktor izrabe **{e['fi']:.2f}**, zelene površine **{e['fzp_pct']:.1f} %**, "
-                f"nezasenčenost južnih fasad **{e['unshaded_pct']:.1f} %** (**{e['direct_sun_hours']:.1f} h/dan**), "
-                f"povprečni naklon pod objekti **{e['mean_building_slope_deg']:.1f}°**, "
-                f"ocenjena zemeljska dela **{e['total_cut_fill_m3']:.0f} m³** (**{e['cut_fill_per_unit_m3']:.1f} m³/stan.**), "
+                f"- **{e['name_sl']}:** **{e['n_units']}/{e.get('target_units', e['n_units'])}** stanovanj "
+                f"({e.get('total_parking_spaces', 0)} PM, BTP **{e['total_btp_m2']:.0f} m²**), "
+                f"FZ **{e['fz']:.3f}**, FI **{e['fi']:.2f}**, FZP **{e['fzp_pct']:.1f} %**, "
+                f"sonce **{e.get('daily_sun_hours', e['direct_sun_hours']):.1f} h/dan** (**{e.get('daily_unshaded_pct', e['unshaded_pct']):.1f} %**), "
+                f"izkop **{cut_m3:.0f} m³**, nasip **{fill_m3:.0f} m³** (bilanca **{net_m3:+.0f} m³**), "
                 f"skupna ocena **{e['composite_score']:.1f} / 100**."
             )
+        if topo_line:
+            lines.extend(["", topo_line])
         lines.extend(
             [
                 "",
                 "#### Urbanistično priporočilo",
                 ev_b["recommended_reason_sl"],
                 "",
-                "Spodaj lahko v 3D pregledovalniku interaktivno preklapljate med zasnovami **A, B in C** ter med **3D satelitskim pogledom** in **3D modelom reliefa**.",
+                "#### Naslednji koraki",
+                "- *»Primerjaj vseh 5 lokacij v 3D«*",
+                "- *»Zaženi topološko kontrolo 3D naselja«*",
+                "- *»Izvozi 3D model v CityJSON v2.0«*",
             ]
         )
         return "\n".join(lines)
 
-    if isinstance(opn_result, dict) and opn_result.get("metrics") and route.get("action") == "compare_opn":
+    if isinstance(opn_result, dict) and opn_result.get("metrics") and action == "compare_opn":
         m = opn_result["metrics"]
-        is_off = opn_result["opn_source_mode"] == "official"
-        src_note = (
-            f"Primerjava temelji na **uradnem sloju OPN ({opn_result['opn_source_label']})**."
-            if is_off
-            else (
-                "Primerjava trenutno temelji na **informativnem proxy sloju OPN** (obstoječa pozidava + 50 m pas). "
-                "Za končno strokovno presojo naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP)."
-            )
-        )
         causes = [c for c in (opn_result.get("conflict_causes") or []) if c["area_ha"] > 0]
         causes_str = ", ".join(f"{c['vzrok']} ({c['area_ha']:.1f} ha)" for c in causes[:3]) or "ni izrazitih konfliktov"
         pots = opn_result.get("top_potential_zones") or []
 
         lines = [
             f"### Primerjava skladnosti in odstopanj z OPN: {place}",
-            f"{src_note} Vse površine so izračunane v metričnem sistemu **D96/TM (EPSG:3794)** pri pragu primernosti **{opn_result['suitability_threshold']:.0f}/100**.",
+            geo_ctx,
             "",
-            "#### Ključni kazalniki skladnosti",
+            "#### Ključni kazalniki skladnosti (D96/TM)",
             (
                 f"- **Skladno (OPN + Model):** **{m['concordant_ha']:.1f} ha** — model potrjuje "
-                f"**{m['opn_validated_pct']:.1f} %** vseh stanovanjskih površin OPN kot primernih, "
-                f"medtem ko je **{m['model_covered_by_opn_pct']:.1f} %** najprimernejših površin modela že zajetih v OPN "
-                f"(indeks prostorskega prekrivanja IoU: **{m['jaccard_iou_pct']:.1f} %**)."
+                f"**{m['opn_validated_pct']:.1f} %** stanovanjskih površin OPN, "
+                f"**{m['model_covered_by_opn_pct']:.1f} %** primernih površin modela pa je že v OPN "
+                f"(indeks prekrivanja IoU: **{m['jaccard_iou_pct']:.1f} %**)."
             ),
-            f"- **Neizkoriščen potencial:** **{m['potential_ha']:.1f} ha** zemljišč je po naravnih in infrastrukturnih merilih primernih, vendar trenutno niso opredeljena kot stanovanjska v OPN.",
-            f"- **Konflikti / odstopanja:** **{m['conflict_ha']:.1f} ha** stanovanjskih površin OPN model ocenjuje kot neprimernih ali omejenih — glavni vzroki: {causes_str}.",
+            f"- **Neizkoriščen potencial:** **{m['potential_ha']:.1f} ha** primernih površin zunaj stanovanjskih con OPN.",
+            f"- **Konflikti / odstopanja:** **{m['conflict_ha']:.1f} ha** (glavni vzroki: {causes_str}).",
         ]
-
         if pots:
             lines.append("")
-            lines.append("#### Največja območja neizkoriščenega potenciala")
+            lines.append("#### Izstopajoča območja neizkoriščenega potenciala")
             for p in pots[:3]:
                 lines.append(f"- **{p['label']}:** **{p['area_ha']:.2f} ha**, povprečna ocena **{p['mean_score']:.1f} / 100**.")
-
         lines.extend(
             [
                 "",
-                "#### Urbanistična interpretacija odstopanj",
-                (
-                    "Odstopanja med večkriterijskim modelom in veljavnim OPN so pričakovana in pomembna za strokovno presojo. "
-                    "Občinski prostorski načrt poleg fizikalnih in infrastrukturnih dejavnikov upošteva tudi **varstvo najboljših kmetijskih zemljišč (K1)**, "
-                    "**lastniško strukturo**, **varstvena območja (Natura 2000, kulturna dediščina)**, demografske projekcije ter dolgoročne strateške prioritete občine. "
-                    "Območja neizkoriščenega potenciala zato predstavljajo zgolj strokovno izhodišče za nadaljnje preverjanje pri prihodnjih spremembah OPN."
-                ),
+                "#### Metodološke opombe in urbanistična presoja",
+                *[f"- {cv}" for cv in caveats],
+                "- Odstopanja so pričakovana, saj OPN upošteva tudi **varstvo najboljših kmetijskih zemljišč (K1)**, **lastništvo**, **Naturo 2000**, kulturno dediščino in dolgoročno strategijo občine.",
+                "",
+                "#### Naslednji koraki",
+                "- *»Pripravi 300 DPI PDF karto skladnosti z OPN za poročilo«*",
+                "- *»Izdelaj 3D zasnovo naselja za kandidatno območje #1«*",
             ]
         )
         return "\n".join(lines)
@@ -1293,29 +1816,30 @@ def _generate_local_geonaselje_reply(
 
         lines = [
             f"### Večkriterijska analiza primernosti (MCDA): {place}",
-            (
-                f"Analiza je bila izvedena v uradnem koordinatnem sistemu **D96/TM (EPSG:3794)** "
-                f"(ločljivost **{mg.get('resolution_m', 10):.0f} m**, površina **{s['total_area_ha']:.1f} ha**)."
-            ),
+            geo_ctx,
             "",
-            f"- **Uporabljene uteži kriterijev:** {weights_str}.",
-            f"- **Trde omejitve (maska izključitve):** Skupaj izključenih **{s['excluded_ha']:.1f} ha** (**{s['excluded_pct']:.1f} %** območja) — glavni razlogi: {excl_str}.",
+            "#### Povzetek prostorske ocene (D96/TM)",
+            f"- **Uteži kriterijev:** {weights_str}.",
+            f"- **Trde omejitve:** Izključenih **{s['excluded_ha']:.1f} ha** (**{s['excluded_pct']:.1f} %** območja) — glavni razlogi: {excl_str}.",
             (
-                f"- **Razredi primernosti:** Najprimernejše površine (Razred 5, ≥ 80) obsegajo **{s['class5_ha']:.1f} ha** "
+                f"- **Primernost prostora:** Najprimernejše površine (Razred 5, ≥ 80) obsegajo **{s['class5_ha']:.1f} ha** "
                 f"(**{s['class5_pct']:.1f} %**), zelo primerne (Razred 4, 65–80) pa **{s['class4_ha']:.1f} ha** "
-                f"(**{s['class4_pct']:.1f} %**). Povprečna ocena neizključenega prostora znaša **{s['mean_score']:.1f} / 100**."
+                f"(**{s['class4_pct']:.1f} %**). Povprečna ocena neizključenega prostora je **{s['mean_score']:.1f} / 100**."
             ),
         ]
 
         if cands:
             lines.append("")
-            lines.append("#### Najboljša kandidatna območja za novo stanovanjsko naselje")
-            for c in cands[:5]:
+            lines.append("#### Izstopajoče lokacije (Top 3 — polna tabela vseh 5 območij je pod karto)")
+            for c in cands[:3]:
+                loc_h = c.get("location_hint") or ""
+                loc_tag = f" ({loc_h})" if loc_h else ""
+                f_sh = c.get("forest_share_pct")
+                f_note = f", gozd **{f_sh:.0f} %**" if (f_sh is not None and f_sh >= 15.0) else ""
                 lines.append(
-                    f"- **{c['label']}:** **{c['area_ha']:.2f} ha**, povprečna ocena **{c['mean_score']:.1f} / 100**, "
-                    f"naklon **{_fmt_num(c.get('mean_slope_deg'), 1, '°')}**, osončenost **{_fmt_num(c.get('mean_solar_index'), 0)}/100**, "
-                    f"oddaljenost do cest **{_fmt_num(c.get('mean_dist_roads_m'), 0, 'm')}**, "
-                    f"do javnih storitev **{_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}**."
+                    f"- **Območje #{c['rank']}{loc_tag}:** **{c['area_ha']:.1f} ha**, ocena **{c['mean_score']:.1f} / 100** "
+                    f"(naklon **{_fmt_num(c.get('mean_slope_deg'), 1, '°')}**, osončenost **{_fmt_num(c.get('mean_solar_index'), 0)}/100**, "
+                    f"storitve **{_fmt_num(c.get('mean_dist_services_m'), 0, 'm')}**{f_note})."
                 )
         else:
             lines.append("")
@@ -1324,10 +1848,13 @@ def _generate_local_geonaselje_reply(
         lines.extend(
             [
                 "",
-                (
-                    f"*Metodološka opomba:* Model reliefa temelji na **{bundle.get('dem_source')}**, "
-                    f"poplavna nevarnost na **{bundle.get('flood_provenance')}**, plazljivost pa na **{bundle.get('landslide_provenance')}**."
-                ),
+                "#### Metodološke opombe",
+                *[f"- {cv}" for cv in caveats],
+                "",
+                "#### Predlagani naslednji koraki",
+                "- *»Ponovi z izključitvijo gozdov«* (za izločitev gozdnatih pobočij)",
+                "- *»Primerjaj rezultate z občinskim prostorskim načrtom (OPN)«*",
+                "- *»Izdelaj 3D zasnovo naselja za območje #1«*",
             ]
         )
         return "\n".join(lines)
@@ -1335,47 +1862,37 @@ def _generate_local_geonaselje_reply(
     # Standard Part 1 spatial factors report
     lines = [
         f"### Prostorska ocena območja: {place}",
+        geo_ctx,
+        "",
+        "#### Ključne prostorske ugotovitve (D96/TM)",
         (
-            f"Analiza je bila izvedena na enotni metrični mreži **D96/TM (EPSG:3794)** z ločljivostjo "
-            f"**{mg.get('resolution_m', 10):.0f} m** na površini **{_fmt_num(st.get('area_ha'), 1, 'ha')}** "
-            f"(*{mg.get('mode_label_sl')}*)."
+            f"- **Relief in nakloni:** Višinski razpon **{_fmt_num(st.get('elev_min_m'), 0, 'm')}–{_fmt_num(st.get('elev_max_m'), 0, 'm')}** "
+            f"(povpr. naklon **{_fmt_num(st.get('slope_mean_deg'), 1, '°')}**); **{_fmt_num(st.get('pct_buildable_slope_le12'), 1, '%')}** območja ima ugoden naklon ≤ 12°."
+        ),
+        (
+            f"- **Osončenost:** Povprečni indeks **{_fmt_num(st.get('solar_mean'), 1)} / 100** "
+            f"(**{_fmt_num(st.get('pct_high_solar_ge70'), 1, '%')}** dobro osončenih južnih leg)."
+        ),
+        (
+            f"- **Infrastruktura (OSM):** **{st.get('osm_roads', 0)}** cestnih odsekov, **{st.get('osm_buildings', 0)}** stavb, "
+            f"**{st.get('osm_services', 0)}** javnih storitev (mediana do cest **{_fmt_num(st.get('dist_roads_median_m'), 0, 'm')}**, "
+            f"do storitev **{_fmt_num(st.get('dist_services_median_m'), 0, 'm')}**)."
+        ),
+        (
+            f"- **Naravne omejitve:** Poplavno tveganje **{_fmt_num(st.get('pct_flood_risk_ge40'), 1, '%')}**, "
+            f"plazljivost **{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')}**."
         ),
         "",
-        "#### Ključne prostorske ugotovitve",
-        (
-            f"- **Relief in nakloni:** Nadmorska višina se giblje med **{_fmt_num(st.get('elev_min_m'), 0, 'm')}** "
-            f"in **{_fmt_num(st.get('elev_max_m'), 0, 'm')}** (povprečni naklon **{_fmt_num(st.get('slope_mean_deg'), 1, '°')}**). "
-            f"Približno **{_fmt_num(st.get('pct_buildable_slope_le12'), 1, '%')}** območja ima gradbeno ugoden naklon do 12° "
-            f"*(vir: {bundle.get('dem_source')})*."
-        ),
-        (
-            f"- **Osončenost in mikroklima:** Povprečni indeks osončenosti znaša "
-            f"**{_fmt_num(st.get('solar_mean'), 1)} / 100**, pri čemer je **{_fmt_num(st.get('pct_high_solar_ge70'), 1, '%')}** "
-            f"površin nadpovprečno dobro osončenih (južne, jugovzhodne in jugozahodne lege)."
-        ),
-        (
-            f"- **Infrastruktura in javne storitve:** Iz baze OpenStreetMap je bilo zajetih "
-            f"**{st.get('osm_buildings', 0)}** obstoječih stavb, **{st.get('osm_roads', 0)}** cestnih odsekov in "
-            f"**{st.get('osm_services', 0)}** točk javnih storitev. Mediana oddaljenosti do cest znaša "
-            f"**{_fmt_num(st.get('dist_roads_median_m'), 0, 'm')}**, do javnih storitev pa "
-            f"**{_fmt_num(st.get('dist_services_median_m'), 0, 'm')}**."
-        ),
-        (
-            f"- **Naravne omejitve:** Povišano poplavno tveganje obsega **{_fmt_num(st.get('pct_flood_risk_ge40'), 1, '%')}** "
-            f"površine (*{bundle.get('flood_provenance')}*), povišana plazljivost pa "
-            f"**{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')}** (*{bundle.get('landslide_provenance')}*)."
-        ),
+        "#### Metodološke opombe",
+        *[f"- {cv}" for cv in caveats],
+        "",
+        "#### Predlagani naslednji koraki",
+        "- *»Poišči najboljše lokacije za novo stanovanjsko naselje (MCDA)«*",
+        "- *»Ponovi z večjim poudarkom na osončenosti in brez gozdov«*",
     ]
 
     if module_note:
-        lines.extend(["", f"> **Naslednji korak:** {module_note}"])
-    else:
-        lines.extend(
-            [
-                "",
-                "Nadaljujte z vprašanjem za **MCDA analizo**, **primerjavo z OPN** ali **3D zasnovo naselja**.",
-            ]
-        )
+        lines.extend(["", f"> **Opomba:** {module_note}"])
 
     return "\n".join(lines)
 
@@ -1388,6 +1905,10 @@ def generate_geonaselje_reply(
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
     model_3d_result: dict[str, Any] | None = None,
+    sensitivity_result: dict[str, Any] | None = None,
+    benchmark_result: dict[str, Any] | None = None,
+    topology_result: dict[str, Any] | None = None,
+    cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
@@ -1395,6 +1916,28 @@ def generate_geonaselje_reply(
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict[str, Any]:
     """Generate a crisp urban-planning narrative via Gemini (Free->Paid failover) or clean local report."""
+    # Short-circuit deterministic export/check actions cleanly without burning API quota
+    if route.get("action") in ("ask_clarification", "generate_map", "export_cityjson", "topological_check", "sensitivity_mcda", "benchmark_top5_3d"):
+        return {
+            "reply_md": _generate_local_geonaselje_reply(
+                route,
+                bundle,
+                mcda_result=mcda_result,
+                opn_result=opn_result,
+                model_3d_result=model_3d_result,
+                sensitivity_result=sensitivity_result,
+                benchmark_result=benchmark_result,
+                topology_result=topology_result,
+                cityjson_export=cityjson_export,
+                module_note=module_note,
+            ),
+            "used_model": "GeoNaselje 3D Usmerjevalnik",
+            "api_tier": None,
+            "failover_note": "",
+            "action": route.get("action", "chat_qa"),
+            "focus_layer": route.get("focus_layer", "solar_index"),
+        }
+
     keys = get_gemini_api_keys(free_key=free_api_key, paid_key=paid_api_key)
     if not (keys["has_free"] or keys["has_paid"]):
         return {
@@ -1404,6 +1947,10 @@ def generate_geonaselje_reply(
                 mcda_result=mcda_result,
                 opn_result=opn_result,
                 model_3d_result=model_3d_result,
+                sensitivity_result=sensitivity_result,
+                benchmark_result=benchmark_result,
+                topology_result=topology_result,
+                cityjson_export=cityjson_export,
                 module_note=module_note,
             ),
             "used_model": "Lokalni analizator (brez API ključa)",

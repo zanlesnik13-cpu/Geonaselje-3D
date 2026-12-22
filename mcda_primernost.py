@@ -197,36 +197,37 @@ SUITABILITY_CLASSES: dict[int, dict[str, Any]] = {
         "label_sl": "1 — Izključeno / Neprimerno (< 35)",
         "short_sl": "Izključeno / Neprimerno",
         "hex": "#94A3B8",
-        "rgba": (148, 163, 184, 175),
+        "rgba": (148, 163, 184, 64),
     },
     2: {
         "label_sl": "2 — Slabo primerno (35–50)",
         "short_sl": "Slabo primerno",
         "hex": "#F97316",
-        "rgba": (249, 115, 22, 205),
+        "rgba": (249, 115, 22, 180),
     },
     3: {
         "label_sl": "3 — Zmerno primerno (50–65)",
         "short_sl": "Zmerno primerno",
         "hex": "#FACC15",
-        "rgba": (250, 204, 21, 210),
+        "rgba": (250, 204, 21, 195),
     },
     4: {
         "label_sl": "4 — Zelo primerno (65–80)",
         "short_sl": "Zelo primerno",
         "hex": "#34D399",
-        "rgba": (52, 211, 153, 220),
+        "rgba": (52, 211, 153, 218),
     },
     5: {
         "label_sl": "5 — Najprimernejše (≥ 80)",
         "short_sl": "Najprimernejše",
         "hex": "#0F766E",
-        "rgba": (15, 118, 110, 235),
+        "rgba": (15, 118, 110, 232),
     },
 }
 
 SUITABILITY_CLASS_RGBA_MAP: dict[int, tuple[int, int, int, int]] = {
-    k: v["rgba"] for k, v in SUITABILITY_CLASSES.items()
+    0: (0, 0, 0, 0),
+    **{k: v["rgba"] for k, v in SUITABILITY_CLASSES.items()},
 }
 
 EXCLUSION_RGBA_MAP: dict[int, tuple[int, int, int, int]] = {
@@ -574,6 +575,22 @@ def find_top_candidate_sites(
     selected = best_zones[: max(1, int(top_n))]
 
     to_wgs84 = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True)
+    center_e = float(mg["center_e"])
+    center_n = float(mg["center_n"])
+    forest_arr = _get_raster_array(spatial_bundle, "forest_mask", fill_value=0.0)
+    compass_dirs = ("S", "SV", "V", "JV", "J", "JZ", "Z", "SZ")
+
+    def _format_location_hint(e_val: float, n_val: float) -> str:
+        de = e_val - center_e
+        dn = n_val - center_n
+        dist_m = math.hypot(de, dn)
+        if dist_m < 250.0:
+            return "v središču"
+        az_deg = (math.degrees(math.atan2(de, dn)) + 360.0) % 360.0
+        c_idx = int((az_deg + 22.5) // 45.0) % 8
+        dist_km = dist_m / 1000.0
+        dist_txt = f"{dist_km:.1f}".replace(".", ",")
+        return f"{dist_txt} km {compass_dirs[c_idx]} od centra"
 
     def _safe_mean(arr: np.ndarray, mask: np.ndarray) -> float | None:
         vals = arr[mask]
@@ -587,6 +604,9 @@ def find_top_candidate_sites(
         ce = float(np.mean(x_coords[cols]))
         cn = float(np.mean(y_coords[rows]))
         clon, clat = to_wgs84.transform(ce, cn)
+        loc_hint = _format_location_hint(ce, cn)
+        f_vals = forest_arr[zmask]
+        forest_share_pct = round(float(np.mean(np.nan_to_num(f_vals, nan=0.0) > 0.5) * 100.0), 1) if f_vals.size > 0 else 0.0
 
         min_e = float(np.min(x_coords[cols]) - res_m * 0.5)
         max_e = float(np.max(x_coords[cols]) + res_m * 0.5)
@@ -614,6 +634,8 @@ def find_top_candidate_sites(
             {
                 "rank": idx,
                 "label": f"Kandidatno območje #{idx}",
+                "location_hint": loc_hint,
+                "forest_share_pct": forest_share_pct,
                 "area_ha": round(z["area_ha"], 2),
                 "mean_score": round(z["mean_score"], 1),
                 "max_score": round(z["max_score"], 1),
@@ -651,12 +673,14 @@ def run_mcda_analysis(
     h, w = int(mg["height"]), int(mg["width"])
     res_m = float(mg["resolution_m"])
     cell_area_ha = (res_m * res_m) / 10000.0
-    total_area_ha = h * w * cell_area_ha
+    aoi_mask_raw = spatial_bundle.get("aoi_mask")
+    aoi_mask = np.asarray(aoi_mask_raw, dtype=bool) if aoi_mask_raw is not None else np.ones((h, w), dtype=bool)
+    total_area_ha = max(1e-6, float(np.sum(aoi_mask)) * cell_area_ha)
 
     norm_w = normalize_weights(weights)
     criteria = normalize_criteria(spatial_bundle)
     excl_res = build_exclusion_mask(spatial_bundle, constraints=constraints)
-    excl_mask = excl_res["exclusion_mask"]
+    excl_mask = np.asarray(excl_res["exclusion_mask"], dtype=bool) & aoi_mask
 
     # Weighted Linear Combination (vectorized float32)
     score = np.zeros((h, w), dtype=np.float32)
@@ -664,20 +688,20 @@ def run_mcda_analysis(
         score += float(norm_w[k]) * np.asarray(criteria[k].values, dtype=np.float32)
     score = np.clip(score, 0.0, 100.0).astype(np.float32)
 
-    # Strictly enforce hard exclusion mask -> NaN in continuous raster, Class 1 in classified raster
-    score_masked = np.where(excl_mask, np.nan, score).astype(np.float32)
-    score_zeroed = np.where(excl_mask, 0.0, score).astype(np.float32)
+    # Strictly enforce hard exclusion mask AND municipality polygon mask
+    score_masked = np.where((~aoi_mask) | excl_mask, np.nan, score).astype(np.float32)
+    score_zeroed = np.where((~aoi_mask) | excl_mask, 0.0, score).astype(np.float32)
 
-    # 5 Geodetic Suitability Classes (uint8 1..5)
-    cls = np.ones((h, w), dtype=np.uint8)
-    valid = (~excl_mask) & np.isfinite(score_masked)
+    # 5 Geodetic Suitability Classes (uint8 1..5 inside aoi_mask, 0 = transparent outside)
+    cls = np.where(aoi_mask, 1, 0).astype(np.uint8)
+    valid = aoi_mask & (~excl_mask) & np.isfinite(score_masked)
     cls = np.where(valid & (score_masked >= 35.0) & (score_masked < 50.0), 2, cls)
     cls = np.where(valid & (score_masked >= 50.0) & (score_masked < 65.0), 3, cls)
     cls = np.where(valid & (score_masked >= 65.0) & (score_masked < 80.0), 4, cls)
     cls = np.where(valid & (score_masked >= 80.0), 5, cls)
     cls = cls.astype(np.uint8)
 
-    # Exact metric class areas in EPSG:3794
+    # Exact metric class areas in EPSG:3794 strictly inside aoi_mask
     class_areas: list[dict[str, Any]] = []
     for cid in (1, 2, 3, 4, 5):
         px = int(np.sum(cls == cid))
@@ -704,7 +728,7 @@ def run_mcda_analysis(
 
     candidates = find_top_candidate_sites(
         score_masked,
-        excl_mask,
+        excl_mask | (~aoi_mask),
         spatial_bundle,
         min_area_ha=min_area_ha,
         min_score=min_score,
@@ -759,4 +783,295 @@ def run_mcda_analysis(
             "min_area_ha": float(min_area_ha),
         },
         "preset_key": preset_key or "custom",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. MCDA Sensitivity Analysis (OAT ±% Weight Perturbations + 4 Scenarios)
+# ---------------------------------------------------------------------------
+def _perturb_weights_oat(
+    base_norm_w: dict[str, float],
+    target_key: str,
+    delta_frac: float,
+) -> dict[str, float]:
+    """Perturb one criterion weight by relative ``delta_frac`` (e.g. +0.20 / -0.20) and re-normalize to 1.0."""
+    w = dict(base_norm_w)
+    new_val = max(0.0, min(0.95, float(w[target_key]) * (1.0 + float(delta_frac))))
+    w[target_key] = new_val
+    other_keys = [k for k in CRITERIA_KEYS if k != target_key]
+    other_sum = sum(float(w[k]) for k in other_keys)
+    rem = max(0.0, 1.0 - new_val)
+    if other_sum > 1e-9:
+        scale = rem / other_sum
+        for k in other_keys:
+            w[k] = float(w[k]) * scale
+    else:
+        for k in other_keys:
+            w[k] = rem / max(1, len(other_keys))
+    return w
+
+
+def run_mcda_sensitivity_analysis(
+    spatial_bundle: dict[str, Any],
+    base_weights: dict[str, float] | None = None,
+    constraints: dict[str, Any] | None = None,
+    base_candidates: list[dict[str, Any]] | None = None,
+    *,
+    perturbation_pct: float = 20.0,
+    criteria_override: dict[str, xr.DataArray] | None = None,
+    exclusion_mask_override: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Run vectorized One-At-A-Time (OAT) ±perturbation_pct weight sweeps + 4 planning scenarios (< 1 s).
+
+    Evaluates rank stability of the base Top-5 candidate sites across 18 total scenarios
+    (14 OAT runs + 4 built-in planning presets) and quantifies criterion influence on Class 5 area.
+    """
+    from rasterio.features import rasterize as _rio_rasterize
+
+    mg = spatial_bundle["master_grid"]
+    h, w = int(mg["height"]), int(mg["width"])
+    res_m = float(mg["resolution_m"])
+    cell_area_ha = (res_m * res_m) / 10000.0
+
+    aoi_mask_raw = spatial_bundle.get("aoi_mask")
+    aoi_mask = np.asarray(aoi_mask_raw, dtype=bool) if aoi_mask_raw is not None else np.ones((h, w), dtype=bool)
+
+    base_norm_w = normalize_weights(base_weights)
+    criteria = criteria_override if criteria_override is not None else normalize_criteria(spatial_bundle)
+    if exclusion_mask_override is not None:
+        excl_mask = np.asarray(exclusion_mask_override, dtype=bool) & aoi_mask
+    else:
+        excl_res = build_exclusion_mask(spatial_bundle, constraints=constraints)
+        excl_mask = np.asarray(excl_res["exclusion_mask"], dtype=bool) & aoi_mask
+
+    valid_mask = aoi_mask & (~excl_mask)
+    valid_flat_idx = np.flatnonzero(valid_mask.ravel())
+    n_valid = int(valid_flat_idx.size)
+
+    # Stack 7 criterion rasters on valid pixels ONLY: shape (7, n_valid) -> ultra-fast BLAS matmul!
+    crit_mat = np.zeros((len(CRITERIA_KEYS), max(1, n_valid)), dtype=np.float32)
+    if n_valid > 0:
+        for ci, k in enumerate(CRITERIA_KEYS):
+            arr = np.asarray(criteria[k].values, dtype=np.float32).ravel()
+            crit_mat[ci, :] = np.nan_to_num(arr[valid_flat_idx], nan=0.0)
+
+    # Compute base run reference
+    base_w_vec = np.array([base_norm_w[k] for k in CRITERIA_KEYS], dtype=np.float32)
+    base_scores_v = np.clip(base_w_vec @ crit_mat, 0.0, 100.0) if n_valid > 0 else np.zeros(1, dtype=np.float32)
+    base_mean_score = float(np.mean(base_scores_v)) if n_valid > 0 else 0.0
+    base_class5_ha = float(np.sum(base_scores_v >= 80.0)) * cell_area_ha if n_valid > 0 else 0.0
+
+    # Prepare base candidates list (if not supplied, compute quickly from base scores)
+    cands = list(base_candidates or [])[:5]
+    if not cands and n_valid > 0:
+        full_sc = np.full(h * w, np.nan, dtype=np.float32)
+        full_sc[valid_flat_idx] = base_scores_v
+        cands = find_top_candidate_sites(
+            full_sc.reshape(h, w),
+            ~valid_mask,
+            spatial_bundle,
+            min_area_ha=1.0,
+            min_score=70.0,
+            top_n=5,
+        )
+
+    # Pre-compute each candidate's mean criterion vector (7,) -> O(1) score per scenario!
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    tf = mg["transform"]
+    x_coords = np.asarray(mg["x_coords"], dtype=np.float64)
+    y_coords = np.asarray(mg["y_coords"], dtype=np.float64)
+    cand_crit_means: list[np.ndarray] = []
+    for c in cands:
+        cmask = None
+        if c.get("polygon_wgs84"):
+            try:
+                g_d96 = shapely_transform(to_d96, shape(c["polygon_wgs84"]))
+                cmask = (
+                    _rio_rasterize(
+                        [(g_d96, 1)],
+                        out_shape=(h, w),
+                        transform=tf,
+                        fill=0,
+                        dtype=np.uint8,
+                        all_touched=True,
+                    )
+                    > 0
+                ) & valid_mask
+            except Exception:
+                cmask = None
+        if cmask is None or not np.any(cmask):
+            # Bbox fallback
+            bb = c.get("bbox_d96")
+            if bb and len(bb) == 4:
+                cmask = (
+                    ((y_coords[:, None] >= bb[1]) & (y_coords[:, None] <= bb[3]))
+                    & ((x_coords[None, :] >= bb[0]) & (x_coords[None, :] <= bb[2]))
+                    & valid_mask
+                )
+        vec = np.zeros(len(CRITERIA_KEYS), dtype=np.float32)
+        if cmask is not None and np.any(cmask):
+            for ci, k in enumerate(CRITERIA_KEYS):
+                vals = np.asarray(criteria[k].values, dtype=np.float32)[cmask]
+                fin = vals[np.isfinite(vals)]
+                vec[ci] = float(np.mean(fin)) if fin.size > 0 else 50.0
+        else:
+            vec[:] = float(c.get("mean_score", 70.0))
+        cand_crit_means.append(vec)
+
+    cand_mat = np.vstack(cand_crit_means) if cand_crit_means else np.zeros((0, len(CRITERIA_KEYS)), dtype=np.float32)
+    n_cands = len(cands)
+
+    # Assemble all 18 scenarios: 14 OAT (±perturbation_pct%) + 4 built-in planning scenarios
+    delta_f = max(0.05, min(0.50, float(perturbation_pct) / 100.0))
+    pct_int = int(round(delta_f * 100.0))
+    scenarios: list[dict[str, Any]] = []
+    for k in CRITERIA_KEYS:
+        lbl = CRITERIA_META[k]["short_sl"]
+        scenarios.append(
+            {
+                "id": f"oat_{k}_plus",
+                "label_sl": f"{lbl} +{pct_int}%",
+                "type": "oat_plus",
+                "criterion_key": k,
+                "weights": _perturb_weights_oat(base_norm_w, k, +delta_f),
+            }
+        )
+        scenarios.append(
+            {
+                "id": f"oat_{k}_minus",
+                "label_sl": f"{lbl} -{pct_int}%",
+                "type": "oat_minus",
+                "criterion_key": k,
+                "weights": _perturb_weights_oat(base_norm_w, k, -delta_f),
+            }
+        )
+    for pkey, pspec in MCDA_PRESETS.items():
+        scenarios.append(
+            {
+                "id": f"preset_{pkey}",
+                "label_sl": f"Scenarij: {pspec['short_sl']}",
+                "type": "preset",
+                "criterion_key": None,
+                "weights": normalize_weights(pspec["weights"]),
+            }
+        )
+
+    # Vectorized evaluation across all 18 scenarios
+    w_matrix = np.array([[sc["weights"][k] for k in CRITERIA_KEYS] for sc in scenarios], dtype=np.float32)  # (18, 7)
+    all_scores_v = np.clip(w_matrix @ crit_mat, 0.0, 100.0) if n_valid > 0 else np.zeros((len(scenarios), 1), dtype=np.float32)
+    cand_scores_mat = np.clip(w_matrix @ cand_mat.T, 0.0, 100.0) if n_cands > 0 else np.zeros((len(scenarios), 0), dtype=np.float32)
+
+    scenario_runs: list[dict[str, Any]] = []
+    ranks_per_cand: list[list[int]] = [[] for _ in range(n_cands)]
+    scores_per_cand: list[list[float]] = [[] for _ in range(n_cands)]
+    oat_lookup: dict[tuple[str, str], dict[str, float]] = {}
+
+    for s_idx, sc in enumerate(scenarios):
+        sc_vals = all_scores_v[s_idx]
+        m_sc = float(np.mean(sc_vals)) if n_valid > 0 else 0.0
+        c5_ha = float(np.sum(sc_vals >= 80.0)) * cell_area_ha if n_valid > 0 else 0.0
+
+        # Rank base candidates (1 = highest score)
+        run_ranks: list[int] = []
+        if n_cands > 0:
+            c_sc = cand_scores_mat[s_idx]
+            order = np.argsort(-c_sc, kind="stable")
+            rk_arr = np.empty(n_cands, dtype=int)
+            for pos, orig_i in enumerate(order, start=1):
+                rk_arr[int(orig_i)] = pos
+            run_ranks = [int(r) for r in rk_arr]
+            for ci in range(n_cands):
+                ranks_per_cand[ci].append(run_ranks[ci])
+                scores_per_cand[ci].append(round(float(c_sc[ci]), 1))
+
+        scenario_runs.append(
+            {
+                "scenario_id": sc["id"],
+                "label_sl": sc["label_sl"],
+                "type": sc["type"],
+                "mean_score": round(m_sc, 2),
+                "class5_ha": round(c5_ha, 2),
+                "ranks": run_ranks,
+            }
+        )
+        if sc["criterion_key"] is not None:
+            oat_lookup[(sc["criterion_key"], sc["type"])] = {"mean_score": m_sc, "class5_ha": c5_ha}
+
+    # Candidate stability summary table
+    candidate_stability: list[dict[str, Any]] = []
+    for ci, c in enumerate(cands):
+        rks = ranks_per_cand[ci]
+        scs = scores_per_cand[ci]
+        avg_rk = float(np.mean(rks)) if rks else float(ci + 1)
+        min_rk = int(np.min(rks)) if rks else (ci + 1)
+        max_rk = int(np.max(rks)) if rks else (ci + 1)
+        pct_first = float(np.mean([r == 1 for r in rks]) * 100.0) if rks else 0.0
+        sc_min = float(np.min(scs)) if scs else float(c.get("mean_score", 0.0))
+        sc_max = float(np.max(scs)) if scs else float(c.get("mean_score", 0.0))
+        rk_span = max_rk - min_rk
+        if rk_span == 0:
+            stab_lbl = "Visoka"
+        elif rk_span == 1:
+            stab_lbl = "Zmerna"
+        else:
+            stab_lbl = "Občutljiva"
+
+        loc_h = c.get("location_hint") or ""
+        cand_name = f"#{c['rank']} ({loc_h})" if loc_h else f"#{c['rank']}"
+        candidate_stability.append(
+            {
+                "Kandidat": cand_name,
+                "Osnovni rang": int(c["rank"]),
+                "Povp. rang": round(avg_rk, 2),
+                "Min–Maks rang": f"{min_rk}–{max_rk}",
+                "Delež na 1. mestu [%]": round(pct_first, 1),
+                "Razpon ocene (min–maks)": f"{sc_min:.1f}–{sc_max:.1f}",
+                "Ocena stabilnosti": stab_lbl,
+            }
+        )
+
+    top1_stability_pct = round(
+        float(np.mean([r == 1 for r in ranks_per_cand[0]]) * 100.0) if (n_cands > 0 and ranks_per_cand[0]) else 0.0,
+        1,
+    )
+
+    # Tornado sensitivity by criterion (OAT +20% vs -20%)
+    sensitivity_by_criterion: list[dict[str, Any]] = []
+    for k in CRITERIA_KEYS:
+        p_info = oat_lookup.get((k, "oat_plus"), {"mean_score": base_mean_score, "class5_ha": base_class5_ha})
+        m_info = oat_lookup.get((k, "oat_minus"), {"mean_score": base_mean_score, "class5_ha": base_class5_ha})
+        d_score = abs(p_info["mean_score"] - m_info["mean_score"])
+        d_ha = abs(p_info["class5_ha"] - m_info["class5_ha"])
+        sensitivity_by_criterion.append(
+            {
+                "criterion_key": k,
+                "label_sl": CRITERIA_META[k]["short_sl"],
+                "score_plus": round(p_info["mean_score"], 2),
+                "score_minus": round(m_info["mean_score"], 2),
+                "delta_score": round(d_score, 2),
+                "class5_ha_plus": round(p_info["class5_ha"], 2),
+                "class5_ha_minus": round(m_info["class5_ha"], 2),
+                "delta_class5_ha": round(d_ha, 2),
+                "signed_delta_ha_plus": round(p_info["class5_ha"] - base_class5_ha, 2),
+                "signed_delta_ha_minus": round(m_info["class5_ha"] - base_class5_ha, 2),
+            }
+        )
+    sensitivity_by_criterion.sort(key=lambda r: (r["delta_class5_ha"], r["delta_score"]), reverse=True)
+    most_influential = sensitivity_by_criterion[0] if sensitivity_by_criterion else None
+
+    c5_all = [r["class5_ha"] for r in scenario_runs]
+    c5_range = (round(min(c5_all), 1), round(max(c5_all), 1)) if c5_all else (0.0, 0.0)
+
+    return {
+        "n_scenarios": len(scenario_runs),
+        "perturbation_pct": float(perturbation_pct),
+        "base_mean_score": round(base_mean_score, 2),
+        "base_class5_ha": round(base_class5_ha, 2),
+        "top1_stability_pct": top1_stability_pct,
+        "most_influential_criterion": most_influential,
+        "class5_area_range_ha": c5_range,
+        "candidate_stability": candidate_stability,
+        "sensitivity_by_criterion": sensitivity_by_criterion,
+        "scenario_runs": scenario_runs,
+        "candidate_labels": [r["Kandidat"] for r in candidate_stability],
     }

@@ -1,21 +1,28 @@
 """
-model_3d.py — Interactive 3D Terrain, Existing Buildings & 3-Concept Residential Settlement Engine.
+model_3d.py — Interactive 3D Terrain, Existing Buildings & Parametric 3-Concept Settlement Engine.
 
-Operates in Slovenian D96/TM (EPSG:3794) for exact metric layout, cut-and-fill earthworks,
-and ~46°N solar self-shading geometry, projecting cleanly to WGS84 for key-free 3D web viewing:
-1. ``generate_settlement_concepts``: Parametric layout of Concepts A (Detached Houses),
-   B (Row Houses), and C (Multi-Family Villa Blocks) strictly inside the candidate polygon.
-2. ``evaluate_settlement_concepts``: Quantitative comparison (FZ, FI, FZP %, cut/fill m³,
-   winter/equinox/summer solar unshaded %, composite 0–100 score).
-3. ``build_pydeck_3d_scene``: Key-free PyDeck 3D urban map with live sun shadows & OSM context.
-4. ``build_plotly_3d_terrain_scene``: True 3D DEM relief surface + 3D extruded buildings (Mesh3d).
-5. ``export_concept_geojson`` & ``build_full_technical_report_md``: Complete Parts 1–4 report export.
+Operates strictly in Slovenian D96/TM (EPSG:3794) for exact metric layout, parametric urban
+controls (target units, floors, setbacks, spacing, parking, min green FZP), hourly astronomical
+solar insolation (neighbor shadows + DEM horizon shading), separate cut/fill earthwork balance,
+and 2D geodetic terrain cross-sections, projecting cleanly to WGS84 for key-free 3D web viewing:
+1. ``SettlementDesignParams`` & ``generate_settlement_concepts``: Parametric layout of Concepts
+   A (Detached Houses), B (Row Houses), and C (Multi-Family Villa Blocks) strictly inside an
+   MCDA candidate site, user-drawn polygon, or imported cadastral parcel.
+2. ``compute_cut_fill_balance``: Separate cut (m³), fill (m³), and net material balance (cut - fill)
+   on a 2 m interpolated DEM sub-grid under every building working bench.
+3. ``compute_hourly_solar_insolation``: True hourly astronomical solar path (06:00–19:00) with
+   STRtree-indexed neighbor shadows (proposed + existing OSM buildings) and DEM horizon checks.
+4. ``evaluate_settlement_concepts``: Quantitative comparison across A, B, and C.
+5. ``build_pydeck_3d_scene`` & ``build_plotly_3d_terrain_scene``: Key-free 3D viewers.
+6. ``build_terrain_cross_section_figure`` & ``build_hourly_solar_curve_figure``: Thesis-ready 2D charts.
+7. ``export_concept_geojson`` & ``build_full_technical_report_md``: Complete Parts 1–4 report export.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
 
@@ -24,21 +31,46 @@ import pandas as pd
 import plotly.graph_objects as go
 import pydeck as pdk
 from pyproj import Transformer
+from scipy.interpolate import RegularGridInterpolator
 from shapely.affinity import rotate as shapely_rotate
-from shapely.affinity import translate as shapely_translate
-from shapely.geometry import Polygon, box, mapping, shape
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box, mapping, shape
+from shapely.geometry.polygon import orient as shapely_orient
 from shapely.ops import transform as shapely_transform, unary_union
+from shapely.prepared import prep as shapely_prep
+from shapely.strtree import STRtree
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
 
 # ---------------------------------------------------------------------------
-# Concept Definitions & Solar Ephemeris for Slovenia (~46°N)
+# Concept Definitions, LoD / Roof Specs, Parametric Controls & Solar Ephemeris
 # ---------------------------------------------------------------------------
+LOD_LEVEL_SPECS: dict[str, dict[str, str]] = {
+    "LoD 0": {"label_sl": "LoD 0 (Tlorisi)", "desc_sl": "2D tlorisne projekcije na terenu"},
+    "LoD 1": {"label_sl": "LoD 1 (Kvadri)", "desc_sl": "Ekstrudirani prizmatični volumni z ravno streho"},
+    "LoD 2": {"label_sl": "LoD 2 (Strehe)", "desc_sl": "Arhitekturne strešne oblike (dvokapnica, štirikapnica, atika)"},
+}
+
+ROOF_TYPE_LABELS_SL: dict[str, str] = {
+    "gable": "Dvokapnica",
+    "hip": "Štirikapnica",
+    "shed": "Enokapnica",
+    "flat_parapet": "Ravna streha z atiko",
+}
+
+TOPOLOGY_RULE_META: dict[str, dict[str, str]] = {
+    "overlap": {"label_sl": "Prekrivanje stavb", "short_sl": "Prekrivanje"},
+    "spacing_setback": {"label_sl": "Minimalni odmiki", "short_sl": "Odmiki"},
+    "road_access": {"label_sl": "Dostop do ceste", "short_sl": "Dostop do ceste"},
+    "terrain_fit": {"label_sl": "Pravilna lega na terenu", "short_sl": "Lega na terenu"},
+    "within_boundary": {"label_sl": "Znotraj območja gradnje", "short_sl": "Znotraj območja"},
+}
+
 CONCEPT_SPECS: dict[str, dict[str, Any]] = {
     "A": {
         "key": "A",
         "name_sl": "Zasnova A — Prostostoječe enodružinske hiše",
         "short_sl": "🏠 Zasnova A (Hiše)",
+        "typology_sl": "Prostostoječa hiša",
         "density_label": "Nizka gostota",
         "hex": "#0F766E",
         "rgb": [15, 118, 110, 230],
@@ -53,6 +85,7 @@ CONCEPT_SPECS: dict[str, dict[str, Any]] = {
         "key": "B",
         "name_sl": "Zasnova B — Vrstne hiše",
         "short_sl": "🏘️ Zasnova B (Vrstne)",
+        "typology_sl": "Vrstna hiša",
         "density_label": "Srednja gostota",
         "hex": "#2563EB",
         "rgb": [37, 99, 235, 230],
@@ -67,6 +100,7 @@ CONCEPT_SPECS: dict[str, dict[str, Any]] = {
         "key": "C",
         "name_sl": "Zasnova C — Manjši večstanovanjski objekti (Vila bloki)",
         "short_sl": "🏢 Zasnova C (Vila bloki)",
+        "typology_sl": "Večstanovanjski objekt (vila blok)",
         "density_label": "Kompaktna urbana zasnova",
         "hex": "#D97706",
         "rgb": [217, 119, 6, 230],
@@ -79,33 +113,137 @@ CONCEPT_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
+FLOORS_OVERRIDE_SPECS: dict[str, dict[str, Any]] = {
+    "auto": {"label_sl": "Avtomatsko po zasnovi", "floors": None, "height_m": None},
+    "P": {"label_sl": "P (1 etaža, 4,0 m)", "floors": 1, "height_m": 4.0},
+    "P+1": {"label_sl": "P+1 (2 etaži, 7,5 m)", "floors": 2, "height_m": 7.5},
+    "P+2": {"label_sl": "P+2 (3 etaže, 10,5 m)", "floors": 3, "height_m": 10.5},
+    "P+3": {"label_sl": "P+3 (4 etaže, 13,5 m)", "floors": 4, "height_m": 13.5},
+}
+
+PAD_STRATEGY_SPECS: dict[str, dict[str, str]] = {
+    "balanced": {"label_sl": "Uravnotežen plato (srednja kota)"},
+    "cut_to_min": {"label_sl": "Vkop na spodnjo koto"},
+    "fill_to_max": {"label_sl": "Nasip na zgornjo koto"},
+}
+
 SEASON_SPECS: dict[str, dict[str, Any]] = {
     "winter": {"label_sl": "❄️ Zima (21. 12.)", "decl_deg": -23.44, "daylight_h": 8.5},
     "equinox": {"label_sl": "🌤️ Enakonočje (21. 3.)", "decl_deg": 0.0, "daylight_h": 12.0},
     "summer": {"label_sl": "☀️ Poletje (21. 6.)", "decl_deg": 23.44, "daylight_h": 15.5},
 }
 
-# Key-free MapLibre raster style for Esri World Imagery (no Mapbox token needed)
-_ESRI_SATELLITE_STYLE: dict[str, Any] = {
-    "version": 8,
-    "sources": {
-        "esri-sat": {
-            "type": "raster",
-            "tiles": [
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-            ],
-            "tileSize": 256,
-            "attribution": "Esri World Imagery",
-        }
-    },
-    "layers": [{"id": "esri-sat-layer", "type": "raster", "source": "esri-sat"}],
-}
 
-_CARTO_LIGHT_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+@dataclass
+class SettlementDesignParams:
+    """Realistic Slovenian urban-planning parameters and hard sanity caps for 3D settlement design."""
+
+    target_units: int = 40
+    max_site_area_ha: float = 2.5
+    floors_override: str = "auto"
+    min_building_spacing_m: float = 8.0
+    min_boundary_setback_m: float = 4.0
+    parking_per_unit: float = 1.5
+    underground_parking_for_blocks: bool = True
+    min_green_pct: float = 35.0
+    pad_strategy: str = "balanced"
+    is_custom_polygon: bool = False
+
+    def sanitized(self) -> "SettlementDesignParams":
+        """Return a clamped, validated copy of the parameters."""
+        fl = str(self.floors_override or "auto")
+        if fl not in FLOORS_OVERRIDE_SPECS:
+            fl = "auto"
+        ps = str(self.pad_strategy or "balanced")
+        if ps not in PAD_STRATEGY_SPECS:
+            ps = "balanced"
+        return SettlementDesignParams(
+            target_units=max(6, min(250, int(round(float(self.target_units))))),
+            max_site_area_ha=max(0.5, min(6.0, float(self.max_site_area_ha))),
+            floors_override=fl,
+            min_building_spacing_m=max(4.0, min(16.0, float(self.min_building_spacing_m))),
+            min_boundary_setback_m=max(3.0, min(10.0, float(self.min_boundary_setback_m))),
+            parking_per_unit=max(1.0, min(2.5, float(self.parking_per_unit))),
+            underground_parking_for_blocks=bool(self.underground_parking_for_blocks),
+            min_green_pct=max(20.0, min(65.0, float(self.min_green_pct))),
+            pad_strategy=ps,
+            is_custom_polygon=bool(self.is_custom_polygon),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def coerce_design_params(params: SettlementDesignParams | dict[str, Any] | None) -> SettlementDesignParams:
+    """Accept a ``SettlementDesignParams``, a dict, or ``None`` and return a sanitized dataclass."""
+    if isinstance(params, SettlementDesignParams):
+        return params.sanitized()
+    if isinstance(params, dict):
+        valid_fields = {f for f in SettlementDesignParams.__dataclass_fields__}
+        filtered = {k: v for k, v in params.items() if k in valid_fields and v is not None}
+        return SettlementDesignParams(**filtered).sanitized()
+    return SettlementDesignParams().sanitized()
+
+
+def build_site_info_from_polygon(
+    poly_geom: dict[str, Any] | Polygon,
+    *,
+    label: str = "Ročno narisano območje",
+    is_d96: bool = False,
+    rank: int = 0,
+) -> dict[str, Any] | None:
+    """Convert a WGS84 GeoJSON dict or Shapely polygon (WGS84 or EPSG:3794) into a validated ``site_info`` dict."""
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    try:
+        geom = shape(poly_geom) if isinstance(poly_geom, dict) else poly_geom
+        if geom is None or geom.is_empty:
+            return None
+        if not geom.is_valid:
+            geom = geom.buffer(0)
+        if geom.geom_type == "GeometryCollection":
+            polys = [g for g in geom.geoms if g.geom_type in ("Polygon", "MultiPolygon")]
+            if not polys:
+                return None
+            geom = unary_union(polys)
+        if is_d96:
+            poly_d96 = geom
+            poly_wgs = shapely_transform(to_wgs, poly_d96)
+        else:
+            poly_wgs = geom
+            poly_d96 = shapely_transform(to_d96, poly_wgs)
+
+        if not poly_d96.is_valid:
+            poly_d96 = poly_d96.buffer(0)
+        if poly_d96.geom_type == "MultiPolygon":
+            poly_d96 = max(poly_d96.geoms, key=lambda g: g.area)
+            poly_wgs = shapely_transform(to_wgs, poly_d96)
+        if poly_d96.geom_type != "Polygon" or float(poly_d96.area) < 400.0:
+            return None
+
+        c_d96 = poly_d96.centroid
+        clon, clat = to_wgs(c_d96.x, c_d96.y)
+        area_m2 = float(poly_d96.area)
+        area_ha = area_m2 / 10000.0
+        return {
+            "rank": int(rank),
+            "label": str(label),
+            "area_m2": round(area_m2, 1),
+            "area_ha": round(area_ha, 2),
+            "centroid_d96": (round(float(c_d96.x), 1), round(float(c_d96.y), 1)),
+            "centroid_wgs84": (round(float(clat), 6), round(float(clon), 6)),
+            "bbox_d96": tuple(round(float(v), 1) for v in poly_d96.bounds),
+            "bbox_wgs84": tuple(round(float(v), 6) for v in poly_wgs.bounds),
+            "polygon_wgs84": mapping(poly_wgs),
+            "polygon_d96": poly_d96,
+            "is_custom_polygon": True,
+        }
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
-# Solar Position & Raster Sampling Helpers
+# Solar Position & DEM Bilinear Interpolation Helpers
 # ---------------------------------------------------------------------------
 def compute_sun_position(season: str = "winter", hour: float = 12.0, lat_deg: float = 46.0) -> tuple[float, float]:
     """Return ``(altitude_deg, azimuth_deg_clockwise_from_N)`` at ~46°N for a given season and solar hour."""
@@ -140,37 +278,64 @@ def _sample_raster_at_en(arr: np.ndarray, master_grid: dict[str, Any], e: float,
     return val if math.isfinite(val) else fallback
 
 
-def _sample_building_terrain(
-    poly_d96: Polygon,
+def _build_dem_interpolator(
     elev_arr: np.ndarray,
-    slope_arr: np.ndarray,
-    solar_arr: np.ndarray,
     master_grid: dict[str, Any],
-) -> tuple[float, float, float, float]:
-    """Sample DEM elevation, slope, solar index, and cut-and-fill volume [m³] under a building footprint."""
-    coords = list(poly_d96.exterior.coords)[:-1]
-    c = poly_d96.centroid
-    sample_pts = [(float(c.x), float(c.y))] + [(float(x), float(y)) for x, y in coords]
-    # Add edge midpoints for smoother pad volume integration
-    for i in range(len(coords)):
-        x1, y1 = coords[i]
-        x2, y2 = coords[(i + 1) % len(coords)]
-        sample_pts.append(((x1 + x2) * 0.5, (y1 + y2) * 0.5))
+) -> tuple[RegularGridInterpolator, float]:
+    """Build a fast bilinear RegularGridInterpolator over ``EPSG:3794`` (y ascending, x ascending)."""
+    x_coords = np.asarray(master_grid["x_coords"], dtype=np.float64)
+    y_coords = np.asarray(master_grid["y_coords"], dtype=np.float64)
+    z = np.asarray(elev_arr, dtype=np.float64)
+    finite = np.isfinite(z)
+    fallback_z = float(np.nanmedian(z)) if np.any(finite) else 200.0
+    if not np.all(finite):
+        z = np.where(finite, z, fallback_z)
 
-    elevs = [_sample_raster_at_en(elev_arr, master_grid, ex, ny, 150.0) for ex, ny in sample_pts]
-    slopes = [_sample_raster_at_en(slope_arr, master_grid, ex, ny, 3.0) for ex, ny in sample_pts]
-    solars = [_sample_raster_at_en(solar_arr, master_grid, ex, ny, 75.0) for ex, ny in sample_pts]
+    # RegularGridInterpolator expects strictly ascending grid axes
+    if y_coords.size > 1 and y_coords[0] > y_coords[-1]:
+        y_asc = y_coords[::-1]
+        z_asc = z[::-1, :]
+    else:
+        y_asc = y_coords
+        z_asc = z
 
-    mean_elev = float(np.mean(elevs))
-    mean_slope = float(np.mean(slopes))
-    mean_solar = float(np.mean(solars))
-    mean_abs_dz = float(np.mean([abs(z - mean_elev) for z in elevs]))
-    # Balanced cut-and-fill volume for leveling the building pad to mean_elev
-    cut_fill_m3 = 0.5 * mean_abs_dz * float(poly_d96.area)
-    return round(mean_elev, 2), round(mean_slope, 2), round(mean_solar, 1), round(cut_fill_m3, 1)
+    if x_coords.size > 1 and x_coords[0] > x_coords[-1]:
+        x_asc = x_coords[::-1]
+        z_asc = z_asc[:, ::-1]
+    else:
+        x_asc = x_coords
+
+    interp = RegularGridInterpolator(
+        (y_asc, x_asc),
+        z_asc,
+        method="linear",
+        bounds_error=False,
+        fill_value=None,
+    )
+    return interp, fallback_z
+
+
+def _sample_dem_points(
+    interp: RegularGridInterpolator,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    fallback_z: float,
+) -> np.ndarray:
+    pts = np.column_stack([np.asarray(ys, dtype=np.float64), np.asarray(xs, dtype=np.float64)])
+    vals = np.asarray(interp(pts), dtype=np.float64)
+    return np.where(np.isfinite(vals), vals, fallback_z)
 
 
 def _extract_site_polygon_d96(site_info: dict[str, Any] | None, master_grid: dict[str, Any]) -> Polygon:
+    if site_info and isinstance(site_info.get("polygon_d96"), Polygon) and not site_info["polygon_d96"].is_empty:
+        geom = site_info["polygon_d96"]
+        if not geom.is_valid:
+            geom = geom.buffer(0)
+        if geom.geom_type == "MultiPolygon":
+            geom = max(geom.geoms, key=lambda g: g.area)
+        if geom.area >= 400.0:
+            return geom
+
     to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
     if site_info and site_info.get("polygon_wgs84"):
         try:
@@ -180,7 +345,7 @@ def _extract_site_polygon_d96(site_info: dict[str, Any] | None, master_grid: dic
                 geom_d96 = geom_d96.buffer(0)
             if geom_d96.geom_type == "MultiPolygon":
                 geom_d96 = max(geom_d96.geoms, key=lambda g: g.area)
-            if geom_d96.area >= 2500.0:
+            if geom_d96.area >= 400.0:
                 return geom_d96
         except Exception:
             pass
@@ -197,128 +362,673 @@ def _poly_to_wgs84_ring(poly_d96: Polygon, to_wgs: Any) -> list[list[float]]:
     return [[round(float(x), 6), round(float(y), 6)] for x, y in pw.exterior.coords]
 
 
+def extract_neighborhood_core(
+    site_poly: Polygon,
+    suitability_score: np.ndarray | None,
+    master_grid: dict[str, Any],
+    *,
+    target_area_ha: float = 2.5,
+) -> tuple[Polygon, bool]:
+    """Extract the highest-scoring compact neighborhood core (~target_area_ha) from a large candidate polygon.
+
+    If ``site_poly`` is already <= ``1.15 * target_area_ha``, returns ``(site_poly, False)`` unchanged.
+    """
+    target_ha = max(0.5, min(6.0, float(target_area_ha)))
+    target_m2 = target_ha * 10000.0
+    if float(site_poly.area) <= target_m2 * 1.15:
+        return site_poly, False
+
+    peak_e, peak_n = float(site_poly.representative_point().x), float(site_poly.representative_point().y)
+    if suitability_score is not None:
+        try:
+            sc_arr = np.asarray(suitability_score, dtype=np.float32)
+            x_coords = np.asarray(master_grid["x_coords"], dtype=np.float64)
+            y_coords = np.asarray(master_grid["y_coords"], dtype=np.float64)
+            minx, miny, maxx, maxy = site_poly.bounds
+            cols = np.where((x_coords >= minx) & (x_coords <= maxx))[0]
+            rows = np.where((y_coords >= miny) & (y_coords <= maxy))[0]
+            if rows.size > 0 and cols.size > 0:
+                sub = sc_arr[np.ix_(rows, cols)]
+                finite_mask = np.isfinite(sub)
+                if np.any(finite_mask):
+                    flat_vals = np.where(finite_mask, sub, -1.0).ravel()
+                    top_k = min(25, flat_vals.size)
+                    top_idx = np.argpartition(flat_vals, -top_k)[-top_k:]
+                    top_idx = top_idx[np.argsort(flat_vals[top_idx])[::-1]]
+                    n_cols = cols.size
+                    prep_site = shapely_prep(site_poly)
+                    for fi in top_idx:
+                        if flat_vals[fi] < 0.0:
+                            break
+                        rr = rows[int(fi // n_cols)]
+                        cc = cols[int(fi % n_cols)]
+                        cx_p, cy_p = float(x_coords[cc]), float(y_coords[rr])
+                        if prep_site.contains(Point(cx_p, cy_p)):
+                            peak_e, peak_n = cx_p, cy_p
+                            break
+        except Exception:
+            pass
+
+    side = math.sqrt(target_m2)
+    half = 0.5 * side
+    for scale in (1.0, 1.25, 1.55):
+        h_s = half * scale
+        cand_box = box(peak_e - h_s, peak_n - h_s, peak_e + h_s, peak_n + h_s)
+        clipped = site_poly.intersection(cand_box)
+        if clipped.geom_type == "MultiPolygon":
+            clipped = max(clipped.geoms, key=lambda g: g.area)
+        if clipped.geom_type == "Polygon" and not clipped.is_empty and clipped.area >= 0.55 * target_m2:
+            return clipped, True
+
+    rp = site_poly.representative_point()
+    cand_box = box(rp.x - half * 1.2, rp.y - half * 1.2, rp.x + half * 1.2, rp.y + half * 1.2)
+    clipped = site_poly.intersection(cand_box)
+    if clipped.geom_type == "MultiPolygon":
+        clipped = max(clipped.geoms, key=lambda g: g.area)
+    if clipped.geom_type == "Polygon" and not clipped.is_empty and clipped.area >= 2000.0:
+        return clipped, True
+    return site_poly, False
+
+
 # ---------------------------------------------------------------------------
-# 1. Parametric Settlement Layout Generator (Concepts A, B, C in EPSG:3794)
+# 1. Separate Cut (m³), Fill (m³) & Net Material Balance Integration
 # ---------------------------------------------------------------------------
+def compute_cut_fill_balance(
+    buildings: list[dict[str, Any]],
+    roads: list[dict[str, Any]] | None,
+    spatial_bundle: dict[str, Any],
+    pad_strategy: str = "balanced",
+) -> dict[str, Any]:
+    """Compute separate cut (m³), fill (m³), and net earthwork balance (cut - fill) on a 2 m interpolated DEM sub-grid.
+
+    Updates each building dict in-place with ``z_pad_m``, ``base_elev_m``, ``cut_m3``, ``fill_m3``,
+    ``net_balance_m3``, and ``cut_fill_m3`` (total earthwork = cut + fill).
+    """
+    mg = spatial_bundle["master_grid"]
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    interp, fallback_z = _build_dem_interpolator(elev_arr, mg)
+    strategy = pad_strategy if pad_strategy in PAD_STRATEGY_SPECS else "balanced"
+
+    total_cut = 0.0
+    total_fill = 0.0
+    step_m = 2.0
+
+    for b in buildings:
+        poly_d96: Polygon = b["poly_d96"]
+        bench = poly_d96.buffer(1.0)
+        minx, miny, maxx, maxy = bench.bounds
+        xs = np.arange(minx + 0.5 * step_m, maxx, step_m, dtype=np.float64)
+        ys = np.arange(miny + 0.5 * step_m, maxy, step_m, dtype=np.float64)
+        if xs.size == 0:
+            xs = np.array([float(bench.centroid.x)], dtype=np.float64)
+        if ys.size == 0:
+            ys = np.array([float(bench.centroid.y)], dtype=np.float64)
+
+        xx, yy = np.meshgrid(xs, ys)
+        gx = xx.ravel()
+        gy = yy.ravel()
+
+        prep_bench = shapely_prep(bench)
+        inside_idx = [idx for idx in range(gx.size) if prep_bench.contains(Point(float(gx[idx]), float(gy[idx])))]
+        if inside_idx:
+            sx = gx[inside_idx]
+            sy = gy[inside_idx]
+        else:
+            coords = list(bench.exterior.coords)[:-1]
+            c = bench.centroid
+            sx = np.array([c.x] + [p[0] for p in coords], dtype=np.float64)
+            sy = np.array([c.y] + [p[1] for p in coords], dtype=np.float64)
+
+        dem_vals = _sample_dem_points(interp, sx, sy, fallback_z)
+        cell_area = float(bench.area) / max(1, dem_vals.size)
+
+        if strategy == "cut_to_min":
+            z_pad = float(np.min(dem_vals))
+        elif strategy == "fill_to_max":
+            z_pad = float(np.max(dem_vals))
+        else:
+            z_pad = float(np.mean(dem_vals))
+
+        dz = dem_vals - z_pad
+        cut_m3 = float(np.sum(np.maximum(0.0, dz)) * cell_area)
+        fill_m3 = float(np.sum(np.maximum(0.0, -dz)) * cell_area)
+        net_m3 = cut_m3 - fill_m3
+        tot_m3 = cut_m3 + fill_m3
+
+        b["z_pad_m"] = round(z_pad, 2)
+        b["base_elev_m"] = round(z_pad, 2)
+        b["cut_m3"] = round(cut_m3, 1)
+        b["fill_m3"] = round(fill_m3, 1)
+        b["net_balance_m3"] = round(net_m3, 1)
+        b["cut_fill_m3"] = round(tot_m3, 1)
+
+        total_cut += cut_m3
+        total_fill += fill_m3
+
+    net_balance = total_cut - total_fill
+    total_earthwork = total_cut + total_fill
+    return {
+        "cut_m3": round(total_cut, 1),
+        "fill_m3": round(total_fill, 1),
+        "net_balance_m3": round(net_balance, 1),
+        "total_earthwork_m3": round(total_earthwork, 1),
+        "pad_strategy": strategy,
+        "pad_strategy_label": PAD_STRATEGY_SPECS[strategy]["label_sl"],
+        "n_buildings": len(buildings),
+        "n_roads": len(roads or []),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Parametric Settlement Layout Generator (Concepts A, B, C in EPSG:3794)
+# ---------------------------------------------------------------------------
+def _effective_building_spec(concept_key: str, params: SettlementDesignParams) -> dict[str, Any]:
+    """Apply optional ``floors_override`` cleanly to base Concept A/B/C dimensions and capacities."""
+    base = dict(CONCEPT_SPECS[concept_key])
+    ov = FLOORS_OVERRIDE_SPECS.get(params.floors_override, FLOORS_OVERRIDE_SPECS["auto"])
+    if ov["floors"] is not None:
+        new_floors = int(ov["floors"])
+        new_h = float(ov["height_m"])
+        ratio = float(new_floors) / max(1.0, float(base["floors"]))
+        base["floors"] = new_floors
+        base["height_m"] = new_h
+        base["btp_per_bldg"] = round(float(base["btp_per_bldg"]) * ratio, 1)
+        if concept_key == "C":
+            base["units_per_bldg"] = max(2, int(round(float(base["units_per_bldg"]) * ratio)))
+    return base
+
+
 def _place_concept_buildings(
     site_poly: Polygon,
     concept_key: str,
     rot_deg: float,
+    params: SettlementDesignParams,
     *,
-    setback_m: float = 4.0,
-) -> tuple[list[Polygon], list[Polygon], float]:
-    """Place non-overlapping building footprints and internal access roads strictly inside ``site_poly``."""
-    spec = CONCEPT_SPECS[concept_key]
+    hard_cap_override: int | None = None,
+) -> dict[str, Any]:
+    """Place strictly non-overlapping buildings, internal access roads, and surface parking bays inside ``site_poly``."""
+    spec = _effective_building_spec(concept_key, params)
     bw = float(spec["b_w"])
     bd = float(spec["b_d"])
+    height_m = float(spec["height_m"])
+    units_per_bldg = int(spec["units_per_bldg"])
     origin = site_poly.centroid
+    site_area_m2 = max(1.0, float(site_poly.area))
+
+    target_units = int(params.target_units)
+    spacing_m = float(params.min_building_spacing_m)
+    setback_m = float(params.min_boundary_setback_m)
+    min_green_pct = float(params.min_green_pct)
+    parking_per_unit = float(params.parking_per_unit)
+    surface_park_factor = 0.25 if (concept_key == "C" and params.underground_parking_for_blocks) else 1.0
+
+    # Compute building count cap cleanly from target_units (never thousands!)
+    needed_bldgs = max(1, int(math.ceil(float(target_units) / max(1, units_per_bldg))))
+    cap = needed_bldgs if hard_cap_override is None else min(needed_bldgs, max(1, int(hard_cap_override)))
 
     # Rotate site into local solar/contour frame where X = along-row, Y = North-South row spacing
     site_local = shapely_rotate(site_poly, -rot_deg, origin=origin, use_radians=False)
     buildable_local = site_local.buffer(-setback_m)
-    if buildable_local.is_empty or buildable_local.area < 400.0:
-        buildable_local = site_local.buffer(-1.0)
+    if buildable_local.is_empty or buildable_local.area < bw * bd:
+        buildable_local = site_local.buffer(-max(1.5, setback_m * 0.5))
+    if buildable_local.is_empty or buildable_local.area < bw * bd:
+        buildable_local = site_local.buffer(-0.5)
     if buildable_local.is_empty:
         buildable_local = site_local
+
+    prep_buildable = shapely_prep(buildable_local)
+    road_clip_poly = site_local.buffer(-min(2.0, setback_m * 0.5))
+    if road_clip_poly.is_empty:
+        road_clip_poly = site_local
 
     minx, miny, maxx, maxy = buildable_local.bounds
     buildings_local: list[Polygon] = []
     roads_local: list[Polygon] = []
+    parking_local: list[Polygon] = []
     road_length_m = 0.0
+    road_area_est = 0.0
+    achieved_units = 0
+    stopped_by_green = False
+    stopped_by_target = False
 
+    def _can_add_building(cand_area: float, extra_road_area: float = 0.0) -> bool:
+        """Check FZP green-space constraint before accepting the next building."""
+        if not buildings_local:
+            return True
+        proj_units = achieved_units + units_per_bldg
+        proj_bldg_area = sum(p.area for p in buildings_local) + cand_area
+        proj_road_area = road_area_est + extra_road_area
+        proj_park_spaces = math.ceil(proj_units * parking_per_unit)
+        proj_surf_park = proj_park_spaces * 25.0 * surface_park_factor
+        # Parking bays cannot exceed remaining open space, but check honest projected impervious share
+        proj_green_pct = (1.0 - (proj_bldg_area + proj_road_area + proj_surf_park) / site_area_m2) * 100.0
+        return proj_green_pct >= min_green_pct - 1e-6
+
+    def _overlaps_existing(cand: Polygon, allowed_touch: bool = False) -> bool:
+        for prev in buildings_local:
+            if allowed_touch:
+                if cand.intersects(prev) and not cand.touches(prev):
+                    return True
+            else:
+                if cand.distance(prev) < spacing_m - 0.15:
+                    return True
+        for rd in roads_local:
+            if cand.intersects(rd):
+                return True
+        return False
+
+    road_w = 6.0
     if concept_key == "A":
-        # Detached houses: 10x12 m, 20 m along-row pitch, 28 m row-to-row pitch + 6 m road
-        step_x, step_y = 20.0, 28.0
+        step_x = bw + spacing_m
+        row_gap = max(spacing_m + road_w, 14.0)
+        step_y = bd + row_gap
         y = miny + bd * 0.5
-        row_idx = 0
         while y + bd * 0.5 <= maxy + 1e-6:
+            if achieved_units >= target_units or len(buildings_local) >= cap:
+                stopped_by_target = achieved_units >= target_units
+                break
             row_placed = False
             x = minx + bw * 0.5
             while x + bw * 0.5 <= maxx + 1e-6:
+                if achieved_units >= target_units or len(buildings_local) >= cap:
+                    stopped_by_target = achieved_units >= target_units
+                    break
                 cand = box(x - bw * 0.5, y - bd * 0.5, x + bw * 0.5, y + bd * 0.5)
-                if buildable_local.contains(cand) and not any(cand.intersects(b) for b in buildings_local):
+                if prep_buildable.contains(cand) and not _overlaps_existing(cand, allowed_touch=False):
+                    if not _can_add_building(cand.area):
+                        stopped_by_green = True
+                        break
                     buildings_local.append(cand)
+                    achieved_units += units_per_bldg
                     row_placed = True
                 x += step_x
-            if row_placed and (y + bd * 0.5 + 8.0 <= maxy):
-                rc = box(minx, y + bd * 0.5 + 2.0, maxx, y + bd * 0.5 + 8.0).intersection(site_local.buffer(-2.0))
+            if row_placed and not stopped_by_green and (y + bd * 0.5 + road_w + 2.0 <= maxy):
+                rc = box(minx, y + bd * 0.5 + 2.0, maxx, y + bd * 0.5 + 2.0 + road_w).intersection(road_clip_poly)
                 if not rc.is_empty and rc.area > 30.0:
-                    if rc.geom_type == "Polygon":
-                        roads_local.append(rc)
-                    elif rc.geom_type == "MultiPolygon":
-                        roads_local.extend(list(rc.geoms))
-                    road_length_m += rc.area / 6.0
+                    added_r = [rc] if rc.geom_type == "Polygon" else list(rc.geoms)
+                    for rg in added_r:
+                        if rg.geom_type == "Polygon" and rg.area > 30.0:
+                            roads_local.append(rg)
+                            road_area_est += float(rg.area)
+                            road_length_m += float(rg.area) / road_w
+            if stopped_by_green or stopped_by_target:
+                break
             y += step_y
-            row_idx += 1
 
     elif concept_key == "B":
-        # Row houses: strips of 4 attached 6.5x11.5 m units with 8 m gap between strips, 29 m row spacing
-        step_y = 29.0
+        # Row houses: strips of up to 4 attached units along X; gap between strips >= min_building_spacing_m
+        strip_gap = max(6.0, spacing_m)
+        row_gap = max(spacing_m + road_w, 15.0)
+        step_y = bd + row_gap
         y = miny + bd * 0.5
         while y + bd * 0.5 <= maxy + 1e-6:
+            if achieved_units >= target_units or len(buildings_local) >= cap:
+                stopped_by_target = achieved_units >= target_units
+                break
             row_placed = False
             x = minx
             while x + bw <= maxx + 1e-6:
-                # Try placing a strip of up to 4 units
+                if achieved_units >= target_units or len(buildings_local) >= cap:
+                    stopped_by_target = achieved_units >= target_units
+                    break
                 strip_units = 0
                 for u in range(4):
+                    if achieved_units >= target_units or len(buildings_local) >= cap:
+                        stopped_by_target = achieved_units >= target_units
+                        break
                     ux = x + u * bw
                     cand = box(ux, y - bd * 0.5, ux + bw, y + bd * 0.5)
-                    if buildable_local.contains(cand) and not any(cand.intersects(b.buffer(-0.05)) for b in buildings_local):
-                        buildings_local.append(cand)
-                        strip_units += 1
-                        row_placed = True
-                x += (max(1, strip_units) * bw) + 8.0
-            if row_placed and (y + bd * 0.5 + 8.0 <= maxy):
-                rc = box(minx, y + bd * 0.5 + 2.0, maxx, y + bd * 0.5 + 8.0).intersection(site_local.buffer(-2.0))
+                    # Within a strip, adjacent units share party wall; check distance only against prior strips/rows
+                    if prep_buildable.contains(cand):
+                        prior_non_strip = buildings_local[:-strip_units] if strip_units > 0 else buildings_local
+                        too_close = any(cand.distance(p) < spacing_m - 0.15 for p in prior_non_strip)
+                        hits_road = any(cand.intersects(rd) for rd in roads_local)
+                        if not too_close and not hits_road:
+                            if not _can_add_building(cand.area):
+                                stopped_by_green = True
+                                break
+                            buildings_local.append(cand)
+                            achieved_units += units_per_bldg
+                            strip_units += 1
+                            row_placed = True
+                if stopped_by_green or stopped_by_target:
+                    break
+                x += (max(1, strip_units) * bw) + strip_gap
+            if row_placed and not stopped_by_green and (y + bd * 0.5 + road_w + 2.0 <= maxy):
+                rc = box(minx, y + bd * 0.5 + 2.0, maxx, y + bd * 0.5 + 2.0 + road_w).intersection(road_clip_poly)
                 if not rc.is_empty and rc.area > 30.0:
-                    if rc.geom_type == "Polygon":
-                        roads_local.append(rc)
-                    elif rc.geom_type == "MultiPolygon":
-                        roads_local.extend(list(rc.geoms))
-                    road_length_m += rc.area / 6.0
+                    added_r = [rc] if rc.geom_type == "Polygon" else list(rc.geoms)
+                    for rg in added_r:
+                        if rg.geom_type == "Polygon" and rg.area > 30.0:
+                            roads_local.append(rg)
+                            road_area_est += float(rg.area)
+                            road_length_m += float(rg.area) / road_w
+            if stopped_by_green or stopped_by_target:
+                break
             y += step_y
 
     else:
-        # Concept C: Compact 3-4 story villa blocks (18x14 m), generous spacing >= 1.8*H (~23 m) -> step_x=34, step_y=36
-        step_x, step_y = 34.0, 36.0
+        # Concept C: Compact multi-family villa blocks with generous spacing >= max(min_spacing, 1.3 * H)
+        eff_sp_x = max(spacing_m, 1.25 * height_m)
+        eff_sp_y = max(spacing_m + road_w + 1.0, 1.65 * height_m)
+        step_x = bw + eff_sp_x
+        step_y = bd + eff_sp_y
         y = miny + bd * 0.5
         while y + bd * 0.5 <= maxy + 1e-6:
+            if achieved_units >= target_units or len(buildings_local) >= cap:
+                stopped_by_target = achieved_units >= target_units
+                break
             row_placed = False
             x = minx + bw * 0.5
             while x + bw * 0.5 <= maxx + 1e-6:
+                if achieved_units >= target_units or len(buildings_local) >= cap:
+                    stopped_by_target = achieved_units >= target_units
+                    break
                 cand = box(x - bw * 0.5, y - bd * 0.5, x + bw * 0.5, y + bd * 0.5)
-                if buildable_local.contains(cand) and not any(cand.intersects(b) for b in buildings_local):
+                if prep_buildable.contains(cand) and not _overlaps_existing(cand, allowed_touch=False):
+                    if not _can_add_building(cand.area):
+                        stopped_by_green = True
+                        break
                     buildings_local.append(cand)
+                    achieved_units += units_per_bldg
                     row_placed = True
                 x += step_x
-            if row_placed and (y + bd * 0.5 + 8.5 <= maxy):
-                rc = box(minx, y + bd * 0.5 + 2.5, maxx, y + bd * 0.5 + 8.5).intersection(site_local.buffer(-2.0))
+            if row_placed and not stopped_by_green and (y + bd * 0.5 + road_w + 2.5 <= maxy):
+                rc = box(minx, y + bd * 0.5 + 2.5, maxx, y + bd * 0.5 + 2.5 + road_w).intersection(road_clip_poly)
                 if not rc.is_empty and rc.area > 30.0:
-                    if rc.geom_type == "Polygon":
-                        roads_local.append(rc)
-                    elif rc.geom_type == "MultiPolygon":
-                        roads_local.extend(list(rc.geoms))
-                    road_length_m += rc.area / 6.0
+                    added_r = [rc] if rc.geom_type == "Polygon" else list(rc.geoms)
+                    for rg in added_r:
+                        if rg.geom_type == "Polygon" and rg.area > 30.0:
+                            roads_local.append(rg)
+                            road_area_est += float(rg.area)
+                            road_length_m += float(rg.area) / road_w
+            if stopped_by_green or stopped_by_target:
+                break
             y += step_y
 
-    # Graceful fallback for compact sites: ensure at least 1 building centered in the site
+    # Graceful fallback for compact custom parcels: place 1 centered building inside site
     if not buildings_local:
         cx, cy = origin.x, origin.y
         cand = box(cx - bw * 0.5, cy - bd * 0.5, cx + bw * 0.5, cy + bd * 0.5)
-        buildings_local.append(cand)
+        if not site_local.contains(cand):
+            cand = cand.intersection(site_local)
+            if cand.geom_type == "MultiPolygon":
+                cand = max(cand.geoms, key=lambda g: g.area)
+        if cand.geom_type == "Polygon" and cand.area >= 35.0:
+            buildings_local.append(cand)
+            achieved_units = units_per_bldg
+
+    # Ensure at least one short access road if buildings exist and none was placed between rows
+    if buildings_local and not roads_local:
+        b_ymin = min(b.bounds[1] for b in buildings_local)
+        b_xmin = min(b.bounds[0] for b in buildings_local)
+        b_xmax = max(b.bounds[2] for b in buildings_local)
+        rc = box(b_xmin, b_ymin - road_w - 1.5, b_xmax, b_ymin - 1.5).intersection(road_clip_poly)
+        if rc.is_empty or rc.area < 25.0:
+            b_ymax = max(b.bounds[3] for b in buildings_local)
+            rc = box(b_xmin, b_ymax + 1.5, b_xmax, b_ymax + 1.5 + road_w).intersection(road_clip_poly)
+        if not rc.is_empty and rc.area >= 25.0:
+            if rc.geom_type == "Polygon":
+                roads_local.append(rc)
+            elif rc.geom_type == "MultiPolygon":
+                roads_local.extend([g for g in rc.geoms if g.area >= 25.0])
+            road_length_m += sum(g.area for g in roads_local) / road_w
+
+    # Generate realistic surface parking bay polygons alongside internal access roads
+    total_parking_spaces = int(math.ceil(achieved_units * parking_per_unit))
+    parking_area_m2 = float(total_parking_spaces) * 25.0
+    target_surface_parking_m2 = parking_area_m2 * surface_park_factor
+    placed_parking_m2 = 0.0
+
+    occupied_br = unary_union(buildings_local + roads_local) if (buildings_local or roads_local) else None
+    bay_depth = 5.0
+    if target_surface_parking_m2 > 20.0 and roads_local:
+        for rd in roads_local:
+            if placed_parking_m2 >= target_surface_parking_m2:
+                break
+            rx0, ry0, rx1, ry1 = rd.bounds
+            remaining_m2 = target_surface_parking_m2 - placed_parking_m2
+            needed_len = min(max(10.0, rx1 - rx0), remaining_m2 / bay_depth)
+            for strip_box in (
+                box(rx0, ry1, rx0 + needed_len, ry1 + bay_depth),
+                box(rx0, ry0 - bay_depth, rx0 + needed_len, ry0),
+            ):
+                if placed_parking_m2 >= target_surface_parking_m2:
+                    break
+                bay = strip_box.intersection(road_clip_poly)
+                if occupied_br is not None and not bay.is_empty:
+                    bay = bay.difference(occupied_br.buffer(0.4))
+                if bay.is_empty:
+                    continue
+                b_geoms = [bay] if bay.geom_type == "Polygon" else (list(bay.geoms) if bay.geom_type == "MultiPolygon" else [])
+                for bg in b_geoms:
+                    if bg.geom_type == "Polygon" and bg.area >= 20.0:
+                        parking_local.append(bg)
+                        placed_parking_m2 += float(bg.area)
+                        occupied_br = unary_union([occupied_br, bg]) if occupied_br is not None else bg
+
+    target_met = achieved_units >= target_units
+    if target_met:
+        limiting_factor = "Cilj dosežen"
+    elif stopped_by_green:
+        limiting_factor = "Omejeno z minimalnim deležem zelenih površin (FZP)"
+    else:
+        limiting_factor = "Omejeno z obliko in odmiki območja"
 
     # Rotate back to EPSG:3794
     buildings_d96 = [shapely_rotate(b, rot_deg, origin=origin, use_radians=False) for b in buildings_local]
     roads_d96 = [shapely_rotate(r, rot_deg, origin=origin, use_radians=False) for r in roads_local if r.geom_type == "Polygon"]
-    return buildings_d96, roads_d96, round(road_length_m, 1)
+    parking_d96 = [shapely_rotate(p, rot_deg, origin=origin, use_radians=False) for p in parking_local if p.geom_type == "Polygon"]
+
+    return {
+        "spec": spec,
+        "buildings_d96": buildings_d96,
+        "roads_d96": roads_d96,
+        "parking_d96": parking_d96,
+        "road_length_m": round(road_length_m, 1),
+        "target_units": target_units,
+        "achieved_units": achieved_units,
+        "target_met": target_met,
+        "limiting_factor": limiting_factor,
+        "total_parking_spaces": total_parking_spaces,
+        "parking_area_m2": round(parking_area_m2, 1),
+        "surface_parking_area_m2": round(max(placed_parking_m2, target_surface_parking_m2 if not parking_d96 else placed_parking_m2), 1),
+        "placed_parking_area_m2": round(placed_parking_m2, 1),
+        "underground_parking_spaces": (
+            int(round(total_parking_spaces * 0.75)) if (concept_key == "C" and params.underground_parking_for_blocks) else 0
+        ),
+    }
+
+
+def _format_floors_sl(floors: int) -> str:
+    n = max(1, int(floors))
+    return "P" if n == 1 else f"P+{n - 1}"
+
+
+def build_lod2_building_geometry(building: dict[str, Any]) -> dict[str, Any]:
+    """Compute exact LoD 2 3D surface geometry (GroundSurface, WallSurface, RoofSurface) in EPSG:3794 and volumes.
+
+    Updates ``building`` in-place with ``roof_type``, ``roof_type_sl``, ``eave_height_m``,
+    ``ridge_height_m``, ``volume_lod1_m3``, ``volume_lod2_m3``, and ``lod2_surfaces``.
+    """
+    poly: Polygon = building["poly_d96"]
+    poly_ccw = shapely_orient(poly, sign=1.0)
+    raw_coords = [(float(x), float(y)) for x, y in list(poly_ccw.exterior.coords)[:-1]]
+
+    # Ensure clean 4-corner oriented bounding rectangle if clipped polygon has != 4 corners
+    if len(raw_coords) != 4:
+        mrr = shapely_orient(poly_ccw.minimum_rotated_rectangle, sign=1.0)
+        mrr_coords = [(float(x), float(y)) for x, y in list(mrr.exterior.coords)[:-1]]
+        corners = mrr_coords[:4] if len(mrr_coords) >= 4 else raw_coords
+    else:
+        corners = raw_coords
+
+    z0 = float(building.get("z_pad_m", building.get("base_elev_m", 0.0)))
+    eave_h = float(building.get("eave_height_m", building.get("height_m", 7.5)))
+    z1 = z0 + eave_h
+    fp_area = max(1.0, float(poly.area))
+    vol_lod1 = fp_area * eave_h
+
+    ckey = str(building.get("concept_key", "A"))
+    roof_type = str(building.get("roof_type") or ("gable" if ckey in ("A", "B") else "flat_parapet"))
+    if roof_type not in ROOF_TYPE_LABELS_SL:
+        roof_type = "gable"
+
+    # Default ridge rise by concept & roof type
+    if roof_type == "flat_parapet":
+        ridge_rise = 0.8
+    elif roof_type == "shed":
+        ridge_rise = 1.8 if ckey == "B" else 1.5
+    elif roof_type == "hip":
+        ridge_rise = 2.4
+    else:  # gable
+        ridge_rise = 2.4 if ckey == "A" else 2.0
+
+    ground_faces: list[list[tuple[float, float, float]]] = []
+    wall_faces: list[list[tuple[float, float, float]]] = []
+    roof_faces: list[list[tuple[float, float, float]]] = []
+
+    if len(corners) == 4:
+        p0, p1, p2, p3 = corners
+        e01 = (p1[0] - p0[0], p1[1] - p0[1])
+        e12 = (p2[0] - p1[0], p2[1] - p1[1])
+        len01 = math.hypot(*e01)
+        len12 = math.hypot(*e12)
+
+        # Align p0->p1 along row axis for Concept B, or along the longer edge for A/C
+        if ckey == "B":
+            rot_rad = math.radians(float(building.get("row_angle_deg", 0.0)))
+            rx, ry = math.cos(rot_rad), math.sin(rot_rad)
+            dot01 = abs((e01[0] * rx + e01[1] * ry) / max(1e-6, len01))
+            dot12 = abs((e12[0] * rx + e12[1] * ry) / max(1e-6, len12))
+            if dot12 > dot01:
+                p0, p1, p2, p3 = p1, p2, p3, p0
+                len01, len12 = len12, len01
+        else:
+            if len12 > len01:
+                p0, p1, p2, p3 = p1, p2, p3, p0
+                len01, len12 = len12, len01
+
+        # Ensure p0->p1 is the southern (lower-N) eave so shed slopes face South
+        mid01_y = 0.5 * (p0[1] + p1[1])
+        mid23_y = 0.5 * (p2[1] + p3[1])
+        if mid01_y > mid23_y:
+            p0, p1, p2, p3 = p2, p3, p0, p1
+
+        l_ridge = max(0.5, math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        l_span = max(0.5, math.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+
+        def _pt3(pt2: tuple[float, float], z: float) -> tuple[float, float, float]:
+            return (round(pt2[0], 3), round(pt2[1], 3), round(z, 3))
+
+        # GroundSurface (clockwise from above -> outward normal -Z)
+        ground_faces.append([_pt3(p0, z0), _pt3(p3, z0), _pt3(p2, z0), _pt3(p1, z0)])
+
+        # Base 4 walls up to eave height z1 (or parapet height for flat_parapet)
+        wall_top_z = (z1 + ridge_rise) if roof_type == "flat_parapet" else z1
+        ring4 = [p0, p1, p2, p3]
+        for k in range(4):
+            a = ring4[k]
+            b = ring4[(k + 1) % 4]
+            wall_faces.append([_pt3(a, z0), _pt3(b, z0), _pt3(b, wall_top_z), _pt3(a, wall_top_z)])
+
+        z_ridge = z1 + ridge_rise
+        if roof_type == "gable":
+            rw = (0.5 * (p0[0] + p3[0]), 0.5 * (p0[1] + p3[1]))
+            re = (0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]))
+            # 2 gable triangles as WallSurface
+            wall_faces.append([_pt3(p3, z1), _pt3(p0, z1), _pt3(rw, z_ridge)])
+            wall_faces.append([_pt3(p1, z1), _pt3(p2, z1), _pt3(re, z_ridge)])
+            # 2 pitched roof slopes
+            roof_faces.append([_pt3(p0, z1), _pt3(p1, z1), _pt3(re, z_ridge), _pt3(rw, z_ridge)])
+            roof_faces.append([_pt3(p2, z1), _pt3(p3, z1), _pt3(rw, z_ridge), _pt3(re, z_ridge)])
+            roof_vol = 0.5 * fp_area * ridge_rise
+
+        elif roof_type == "hip":
+            ux = (p1[0] - p0[0]) / l_ridge
+            uy = (p1[1] - p0[1]) / l_ridge
+            inset = min(0.28 * l_ridge, 0.45 * l_span)
+            rw0 = (0.5 * (p0[0] + p3[0]), 0.5 * (p0[1] + p3[1]))
+            re0 = (0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]))
+            rw = (rw0[0] + ux * inset, rw0[1] + uy * inset)
+            re = (re0[0] - ux * inset, re0[1] - uy * inset)
+            # 2 trapezoidal slopes + 2 triangular hips
+            roof_faces.append([_pt3(p0, z1), _pt3(p1, z1), _pt3(re, z_ridge), _pt3(rw, z_ridge)])
+            roof_faces.append([_pt3(p2, z1), _pt3(p3, z1), _pt3(rw, z_ridge), _pt3(re, z_ridge)])
+            roof_faces.append([_pt3(p1, z1), _pt3(p2, z1), _pt3(re, z_ridge)])
+            roof_faces.append([_pt3(p3, z1), _pt3(p0, z1), _pt3(rw, z_ridge)])
+            l_top = max(0.0, l_ridge - 2.0 * inset)
+            roof_vol = (l_span * ridge_rise / 6.0) * (2.0 * l_ridge + l_top)
+
+        elif roof_type == "shed":
+            # Back wall extension + 2 side triangles
+            wall_faces.append([_pt3(p2, z1), _pt3(p3, z1), _pt3(p3, z_ridge), _pt3(p2, z_ridge)])
+            wall_faces.append([_pt3(p1, z1), _pt3(p2, z1), _pt3(p2, z_ridge)])
+            wall_faces.append([_pt3(p3, z1), _pt3(p0, z1), _pt3(p3, z_ridge)])
+            roof_faces.append([_pt3(p0, z1), _pt3(p1, z1), _pt3(p2, z_ridge), _pt3(p3, z_ridge)])
+            roof_vol = 0.5 * fp_area * ridge_rise
+
+        else:  # flat_parapet
+            cx = 0.25 * (p0[0] + p1[0] + p2[0] + p3[0])
+            cy = 0.25 * (p0[1] + p1[1] + p2[1] + p3[1])
+            scale_in = max(0.75, 1.0 - 1.0 / max(4.0, min(l_ridge, l_span)))
+            inner = [(cx + (px - cx) * scale_in, cy + (py - cy) * scale_in) for px, py in ring4]
+            # Recessed roof deck at z1
+            roof_faces.append([_pt3(inner[0], z1), _pt3(inner[1], z1), _pt3(inner[2], z1), _pt3(inner[3], z1)])
+            # 4 parapet rim top caps at z_ridge
+            for k in range(4):
+                kn = (k + 1) % 4
+                roof_faces.append([_pt3(ring4[k], z_ridge), _pt3(ring4[kn], z_ridge), _pt3(inner[kn], z_ridge), _pt3(inner[k], z_ridge)])
+            rim_area = fp_area * (1.0 - scale_in * scale_in)
+            roof_vol = rim_area * ridge_rise
+    else:
+        # Generic polygon fallback
+        z_ridge = z1 + ridge_rise
+        ground_faces.append([(round(x, 3), round(y, 3), round(z0, 3)) for x, y in reversed(raw_coords)])
+        for k in range(len(raw_coords)):
+            a = raw_coords[k]
+            b = raw_coords[(k + 1) % len(raw_coords)]
+            wall_faces.append([(round(a[0], 3), round(a[1], 3), round(z0, 3)), (round(b[0], 3), round(b[1], 3), round(z0, 3)), (round(b[0], 3), round(b[1], 3), round(z1, 3)), (round(a[0], 3), round(a[1], 3), round(z1, 3))])
+        roof_faces.append([(round(x, 3), round(y, 3), round(z1, 3)) for x, y in raw_coords])
+        roof_vol = 0.0
+
+    ridge_h = round(eave_h + ridge_rise, 2)
+    vol_lod2 = vol_lod1 + roof_vol
+    surfaces = {
+        "GroundSurface": ground_faces,
+        "WallSurface": wall_faces,
+        "RoofSurface": roof_faces,
+    }
+
+    building["roof_type"] = roof_type
+    building["roof_type_sl"] = ROOF_TYPE_LABELS_SL[roof_type]
+    building["eave_height_m"] = round(eave_h, 2)
+    building["ridge_height_m"] = ridge_h
+    building["height_m"] = round(eave_h, 2)
+    building["volume_lod1_m3"] = round(vol_lod1, 1)
+    building["volume_lod2_m3"] = round(vol_lod2, 1)
+    building["volume_m3"] = round(vol_lod2, 1)
+    building["lod2_surfaces"] = surfaces
+    return surfaces
 
 
 def generate_settlement_concepts(
     site_info: dict[str, Any] | None,
     spatial_bundle: dict[str, Any],
+    params: SettlementDesignParams | dict[str, Any] | None = None,
+    *,
+    mcda_result: dict[str, Any] | None = None,
+    target_area_ha: float | None = None,
+    max_buildings: int | None = None,
+    only_concepts: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Generate Concepts A, B, and C strictly inside the candidate site polygon in EPSG:3794 + WGS84."""
+    """Generate Concepts A, B, and C (or subset) strictly inside the candidate site / drawn polygon in EPSG:3794 + WGS84."""
+    p = coerce_design_params(params)
+    if target_area_ha is not None:
+        p.max_site_area_ha = max(0.5, min(6.0, float(target_area_ha)))
+    if site_info and site_info.get("is_custom_polygon"):
+        p.is_custom_polygon = True
+
     mg = spatial_bundle["master_grid"]
     rasters = spatial_bundle.get("rasters") or {}
     elev_arr = np.asarray(rasters["elevation_m"].values, dtype=np.float32)
@@ -330,7 +1040,24 @@ def generate_settlement_concepts(
         else np.full_like(elev_arr, 180.0)
     )
 
-    site_poly = _extract_site_polygon_d96(site_info, mg)
+    full_site_poly = _extract_site_polygon_d96(site_info, mg)
+    full_site_area_ha = round(float(full_site_poly.area) / 10000.0, 2)
+    suit_arr = (
+        np.asarray(mcda_result["suitability_score"].values, dtype=np.float32)
+        if (mcda_result is not None and "suitability_score" in mcda_result)
+        else None
+    )
+
+    if p.is_custom_polygon:
+        site_poly, is_core_extracted = full_site_poly, False
+    else:
+        site_poly, is_core_extracted = extract_neighborhood_core(
+            full_site_poly,
+            suit_arr,
+            mg,
+            target_area_ha=p.max_site_area_ha,
+        )
+
     site_area_m2 = float(site_poly.area)
     c = site_poly.centroid
 
@@ -338,74 +1065,148 @@ def generate_settlement_concepts(
     site_slope = _sample_raster_at_en(slope_arr, mg, c.x, c.y, 2.0)
     site_aspect = _sample_raster_at_en(aspect_arr, mg, c.x, c.y, 180.0)
     if site_slope > 4.0:
-        # Rotate gently to follow terrain contours while staying within ±35° of South
         raw_rot = ((site_aspect - 180.0 + 180.0) % 360.0) - 180.0
         rot_deg = max(-35.0, min(35.0, raw_rot * 0.6))
     else:
         rot_deg = 0.0
 
     to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
     site_ring_wgs = _poly_to_wgs84_ring(site_poly, to_wgs)
     clon, clat = to_wgs(c.x, c.y)
 
-    # Filter nearby existing OSM buildings within ~350 m of site centroid
-    existing_ctx: list[dict[str, Any]] = []
-    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    # Filter nearby existing OSM buildings within <= 250 m of site centroid, capped at 200 nearest
+    existing_candidates: list[tuple[float, dict[str, Any]]] = []
     for b in (spatial_bundle.get("vectors") or {}).get("buildings", []):
         ring = b.get("polygon_wgs84")
         if not ring or len(ring) < 3:
             continue
         bx, by = to_d96(ring[0][0], ring[0][1])
-        if math.hypot(bx - c.x, by - c.y) <= 380.0:
-            existing_ctx.append(
-                {
-                    "polygon": [[float(pt[0]), float(pt[1])] for pt in ring],
-                    "height_m": float(b.get("height_m", 8.0)),
-                    "label": f"Obstoječa stavba ({b.get('building_type', 'OSM')})",
-                }
+        dist = math.hypot(bx - c.x, by - c.y)
+        if dist <= 250.0:
+            try:
+                ex_poly_d96 = Polygon([to_d96(pt[0], pt[1]) for pt in ring])
+                if not ex_poly_d96.is_valid:
+                    ex_poly_d96 = ex_poly_d96.buffer(0)
+            except Exception:
+                ex_poly_d96 = None
+            existing_candidates.append(
+                (
+                    dist,
+                    {
+                        "polygon": [[float(pt[0]), float(pt[1])] for pt in ring],
+                        "poly_d96": ex_poly_d96,
+                        "height_m": float(b.get("height_m", 8.0)),
+                        "label": f"Obstoječa stavba ({b.get('building_type', 'OSM')})",
+                    },
+                )
             )
+    existing_candidates.sort(key=lambda item: item[0])
+    existing_ctx = [item[1] for item in existing_candidates[:200]]
 
     concepts: dict[str, dict[str, Any]] = {}
-    for ckey in ("A", "B", "C"):
-        spec = CONCEPT_SPECS[ckey]
-        bldgs_d96, roads_d96, road_len_m = _place_concept_buildings(site_poly, ckey, rot_deg)
+    target_keys = tuple(k for k in (only_concepts or ("A", "B", "C")) if k in CONCEPT_SPECS) or ("A", "B", "C")
+    for ckey in target_keys:
+        placed = _place_concept_buildings(
+            site_poly,
+            ckey,
+            rot_deg,
+            p,
+            hard_cap_override=max_buildings,
+        )
+        spec = placed["spec"]
+        bldgs_d96 = placed["buildings_d96"]
+        roads_d96 = placed["roads_d96"]
+        parking_d96 = placed["parking_d96"]
 
         proposed_buildings: list[dict[str, Any]] = []
         for idx, bp in enumerate(bldgs_d96, start=1):
-            base_z, slp, sol, cf_m3 = _sample_building_terrain(bp, elev_arr, slope_arr, solar_arr, mg)
+            bc = bp.centroid
+            blon, blat = to_wgs(bc.x, bc.y)
+            slp = round(_sample_raster_at_en(slope_arr, mg, bc.x, bc.y, 2.5), 2)
+            sol = round(_sample_raster_at_en(solar_arr, mg, bc.x, bc.y, 75.0), 1)
+            units_b = int(spec["units_per_bldg"])
+            park_b = int(math.ceil(units_b * float(p.parking_per_unit)))
+
+            if ckey == "A":
+                roof_t = "gable" if (idx % 2 == 1) else "hip"
+            elif ckey == "B":
+                roof_t = "gable"
+            else:
+                roof_t = "flat_parapet"
+
             proposed_buildings.append(
                 {
-                    "id": f"{ckey}_{idx}",
+                    "id": f"GN-{ckey}-{idx:02d}",
+                    "concept_key": ckey,
+                    "typology_sl": str(spec.get("typology_sl", spec["name_sl"])),
+                    "row_angle_deg": round(rot_deg, 1),
+                    "roof_type": roof_t,
+                    "roof_type_sl": ROOF_TYPE_LABELS_SL[roof_t],
                     "poly_d96": bp,
                     "polygon_wgs84": _poly_to_wgs84_ring(bp, to_wgs),
+                    "centroid_d96": (round(float(bc.x), 2), round(float(bc.y), 2)),
+                    "centroid_wgs84": (round(float(blat), 6), round(float(blon), 6)),
                     "height_m": float(spec["height_m"]),
+                    "eave_height_m": float(spec["height_m"]),
+                    "ridge_height_m": float(spec["height_m"]),
                     "floors": int(spec["floors"]),
-                    "units": int(spec["units_per_bldg"]),
+                    "floors_sl": _format_floors_sl(int(spec["floors"])),
+                    "units": units_b,
+                    "parking_spaces": park_b,
                     "btp_m2": float(spec["btp_per_bldg"]),
                     "footprint_m2": round(float(bp.area), 1),
-                    "base_elev_m": base_z,
+                    "volume_lod1_m3": round(float(bp.area) * float(spec["height_m"]), 1),
+                    "volume_lod2_m3": round(float(bp.area) * float(spec["height_m"]), 1),
+                    "volume_m3": round(float(bp.area) * float(spec["height_m"]), 1),
+                    "base_elev_m": 0.0,
+                    "z_pad_m": 0.0,
                     "slope_deg": slp,
                     "solar_index": sol,
-                    "cut_fill_m3": cf_m3,
-                    "solar_unshaded_pct": 100.0,  # populated by evaluate_settlement_concepts
+                    "cut_m3": 0.0,
+                    "fill_m3": 0.0,
+                    "net_balance_m3": 0.0,
+                    "cut_fill_m3": 0.0,
+                    "solar_unshaded_pct": 100.0,
+                    "daily_sun_hours": 0.0,
+                    "lod2_surfaces": None,
                 }
             )
 
-        road_area_m2 = float(sum(r.area for r in roads_d96))
         proposed_roads = [
             {"poly_d96": r, "polygon_wgs84": _poly_to_wgs84_ring(r, to_wgs), "area_m2": round(float(r.area), 1)}
             for r in roads_d96
         ]
+        proposed_parking = [
+            {"poly_d96": pk, "polygon_wgs84": _poly_to_wgs84_ring(pk, to_wgs), "area_m2": round(float(pk.area), 1)}
+            for pk in parking_d96
+        ]
 
-        # Contiguous green space = site minus buildings and roads
-        occupied = unary_union(bldgs_d96 + roads_d96) if (bldgs_d96 or roads_d96) else None
+        # Separate cut/fill earthwork integration on 2 m interpolated DEM sub-grid
+        ew_balance = compute_cut_fill_balance(
+            proposed_buildings,
+            proposed_roads,
+            spatial_bundle,
+            pad_strategy=p.pad_strategy,
+        )
+
+        # Build exact LoD 2 3D geometry (GroundSurface, WallSurface, RoofSurface) using exact z_pad_m
+        for b_item in proposed_buildings:
+            build_lod2_building_geometry(b_item)
+
+        road_area_m2 = float(sum(r.area for r in roads_d96))
+        parking_surf_m2 = float(sum(pk.area for pk in parking_d96))
+
+        # Contiguous green space = site minus buildings, roads, and surface parking bays
+        occ_list = bldgs_d96 + roads_d96 + parking_d96
+        occupied = unary_union(occ_list) if occ_list else None
         green_geom = site_poly.difference(occupied) if occupied is not None else site_poly
         green_polys_d96: list[Polygon] = []
         if not green_geom.is_empty:
             if green_geom.geom_type == "Polygon":
                 green_polys_d96 = [green_geom]
             elif green_geom.geom_type == "MultiPolygon":
-                green_polys_d96 = [g for g in green_geom.geoms if g.area > 20.0]
+                green_polys_d96 = [g for g in green_geom.geoms if g.area > 15.0]
 
         green_area_m2 = float(sum(g.area for g in green_polys_d96))
         proposed_green = [
@@ -418,20 +1219,36 @@ def generate_settlement_concepts(
             "spec": spec,
             "proposed_buildings": proposed_buildings,
             "proposed_roads": proposed_roads,
+            "proposed_parking": proposed_parking,
             "proposed_green_spaces": proposed_green,
-            "road_length_m": road_len_m,
+            "road_length_m": placed["road_length_m"],
             "road_area_m2": round(road_area_m2, 1),
+            "parking_area_m2": placed["parking_area_m2"],
+            "surface_parking_area_m2": round(parking_surf_m2, 1),
+            "total_parking_spaces": placed["total_parking_spaces"],
+            "underground_parking_spaces": placed["underground_parking_spaces"],
             "green_area_m2": round(green_area_m2, 1),
             "site_area_m2": round(site_area_m2, 1),
             "orientation_deg": round(rot_deg, 1),
+            "target_units": placed["target_units"],
+            "achieved_units": placed["achieved_units"],
+            "target_met": placed["target_met"],
+            "limiting_factor": placed["limiting_factor"],
+            "earthwork_balance": ew_balance,
+            "site_poly_d96": site_poly,
         }
 
     return {
         "concepts": concepts,
+        "design_params": p.to_dict(),
         "site_poly_d96": site_poly,
         "site_ring_wgs84": site_ring_wgs,
         "site_area_m2": round(site_area_m2, 1),
         "site_area_ha": round(site_area_m2 / 10000.0, 2),
+        "full_site_area_ha": full_site_area_ha,
+        "is_core_extracted": is_core_extracted,
+        "is_custom_polygon": bool(p.is_custom_polygon),
+        "target_area_ha": round(float(p.max_site_area_ha), 2),
         "centroid_d96": (round(float(c.x), 1), round(float(c.y), 1)),
         "centroid_wgs84": (round(float(clat), 5), round(float(clon), 5)),
         "existing_buildings": existing_ctx,
@@ -440,20 +1257,220 @@ def generate_settlement_concepts(
 
 
 # ---------------------------------------------------------------------------
-# 2. Quantitative Concept Evaluation (Solar Self-Shading, Cut/Fill, FZ/FI/FZP)
+# 3. Hourly Astronomical Solar Insolation (Neighbor Shadows + DEM Horizon)
 # ---------------------------------------------------------------------------
-def _project_shadow_polygon(poly_d96: Polygon, height_m: float, alt_deg: float, az_deg: float) -> Polygon | None:
-    if alt_deg <= 2.0:
+def _project_shadow_polygon(
+    poly_d96: Polygon,
+    height_m: float,
+    alt_deg: float,
+    az_deg: float,
+    *,
+    max_len_m: float = 120.0,
+) -> Polygon | None:
+    if alt_deg <= 2.0 or poly_d96 is None or poly_d96.is_empty:
         return None
-    length_m = min(60.0, float(height_m) / math.tan(math.radians(alt_deg)))
-    # Shadow falls opposite to the sun azimuth
+    length_m = min(float(max_len_m), float(height_m) / math.tan(math.radians(alt_deg)))
     opp_rad = math.radians((az_deg + 180.0) % 360.0)
     dx = length_m * math.sin(opp_rad)
     dy = length_m * math.cos(opp_rad)
-    shifted = shapely_translate(poly_d96, xoff=dx, yoff=dy)
-    return unary_union([poly_d96, shifted]).convex_hull.difference(poly_d96)
+    base_pts = list(poly_d96.exterior.coords)[:-1]
+    shifted_pts = [(x + dx, y + dy) for x, y in base_pts]
+    hull = MultiPoint(base_pts + shifted_pts).convex_hull
+    return hull.difference(poly_d96)
 
 
+def _compute_terrain_horizon_factors(
+    bldg_centers_e: np.ndarray,
+    bldg_mid_z: np.ndarray,
+    alt_deg: float,
+    az_deg: float,
+    elev_arr: np.ndarray,
+    master_grid: dict[str, Any],
+) -> np.ndarray:
+    """Vectorized DEM horizon check along sun azimuth ``az_deg`` for all buildings simultaneously."""
+    n_b = bldg_centers_e.shape[0]
+    if n_b == 0:
+        return np.ones(0, dtype=np.float32)
+
+    x0, y0, x1, y1 = [float(v) for v in master_grid["bbox_3794"]]
+    res = float(master_grid["resolution_m"])
+    h_grid, w_grid = elev_arr.shape
+    dists = np.array([40.0, 80.0, 140.0, 220.0, 320.0, 450.0, 650.0, 900.0, 1200.0, 1600.0], dtype=np.float64)
+
+    az_rad = math.radians(az_deg)
+    ux = math.sin(az_rad)
+    uy = math.cos(az_rad)
+
+    # Shape: (n_b, n_dists)
+    rx = bldg_centers_e[:, 0:1] + ux * dists[None, :]
+    ry = bldg_centers_e[:, 1:2] + uy * dists[None, :]
+
+    in_bounds = (rx >= x0) & (rx <= x1) & (ry >= y0) & (ry <= y1)
+    cols = np.clip(np.round((rx - x0) / res - 0.5).astype(np.int32), 0, w_grid - 1)
+    rows = np.clip(np.round((y1 - ry) / res - 0.5).astype(np.int32), 0, h_grid - 1)
+    z_ray = elev_arr[rows, cols].astype(np.float64)
+    valid = in_bounds & np.isfinite(z_ray)
+
+    dz = np.where(valid, z_ray - bldg_mid_z[:, None], -9999.0)
+    angles_deg = np.degrees(np.arctan2(dz, dists[None, :]))
+    max_horizon = np.max(angles_deg, axis=1)
+
+    # Smooth 1.5° penumbra around terrain horizon ridge
+    factors = np.clip((float(alt_deg) - (max_horizon - 1.5)) / 1.5, 0.0, 1.0)
+    return factors.astype(np.float32)
+
+
+def compute_hourly_solar_insolation(
+    buildings: list[dict[str, Any]],
+    existing_buildings: list[dict[str, Any]] | None,
+    spatial_bundle: dict[str, Any],
+    season: str = "winter",
+) -> dict[str, Any]:
+    """Compute true hourly astronomical solar insolation (06:00–19:00) with neighbor shadows + DEM horizon checks."""
+    mg = spatial_bundle["master_grid"]
+    lat_deg = float(mg["center_lat"])
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    n_b = len(buildings)
+
+    all_polys = [b["poly_d96"] for b in buildings]
+    all_heights = [float(b["height_m"]) for b in buildings]
+    all_areas = [max(1.0, float(p.area)) for p in all_polys]
+    bldg_centers = (
+        np.array([[float(p.centroid.x), float(p.centroid.y)] for p in all_polys], dtype=np.float64)
+        if n_b > 0
+        else np.zeros((0, 2), dtype=np.float64)
+    )
+    bldg_mid_z = (
+        np.array([float(b.get("base_elev_m", 150.0)) + 0.5 * float(b["height_m"]) for b in buildings], dtype=np.float64)
+        if n_b > 0
+        else np.zeros(0, dtype=np.float64)
+    )
+
+    # Prepare nearby existing buildings as shadow casters in EPSG:3794
+    ex_casters: list[tuple[Polygon, float]] = []
+    if existing_buildings:
+        to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+        for eb in existing_buildings:
+            ep = eb.get("poly_d96")
+            if ep is None and eb.get("polygon"):
+                try:
+                    ep = Polygon([to_d96(pt[0], pt[1]) for pt in eb["polygon"]])
+                    if not ep.is_valid:
+                        ep = ep.buffer(0)
+                except Exception:
+                    ep = None
+            if ep is not None and not ep.is_empty and ep.geom_type == "Polygon":
+                ex_casters.append((ep, float(eb.get("height_m", 8.0))))
+
+    bldg_sun_hours = np.zeros(n_b, dtype=np.float64)
+    hourly_profile: list[dict[str, Any]] = []
+    poly_tree = STRtree(all_polys) if n_b > 0 else None
+
+    for hr in range(6, 20):
+        alt_d, az_d = compute_sun_position(season, float(hr), lat_deg)
+        if alt_d <= 5.0:
+            continue
+
+        if n_b == 0:
+            hourly_profile.append(
+                {
+                    "hour": hr,
+                    "hour_label": f"{hr:02d}:00",
+                    "sun_alt_deg": alt_d,
+                    "sun_az_deg": az_d,
+                    "unshaded_pct": 100.0,
+                    "terrain_unshaded_pct": 100.0,
+                }
+            )
+            continue
+
+        # 1. DEM horizon shading
+        terrain_factors = _compute_terrain_horizon_factors(
+            bldg_centers, bldg_mid_z, alt_d, az_d, elev_arr, mg
+        )
+
+        # 2. Neighbor shadow overlaps (proposed + existing buildings) using STRtree
+        shaded_frac = np.zeros(n_b, dtype=np.float64)
+        overlapping_shadows: list[list[Polygon]] = [[] for _ in range(n_b)]
+
+        # Proposed building shadows
+        for j, (p_src, h_src) in enumerate(zip(all_polys, all_heights)):
+            sh = _project_shadow_polygon(p_src, h_src, alt_d, az_d, max_len_m=120.0)
+            if sh is None or sh.is_empty:
+                continue
+            for cand_idx in poly_tree.query(sh):
+                i = int(cand_idx)
+                if i == j:
+                    continue
+                bp = all_polys[i]
+                if p_src.touches(bp):
+                    continue
+                if sh.intersects(bp):
+                    inter = sh.intersection(bp)
+                    if not inter.is_empty and inter.area > 1.0:
+                        overlapping_shadows[i].append(inter)
+
+        # Nearby existing OSM building shadows
+        for ep, eh in ex_casters:
+            sh = _project_shadow_polygon(ep, eh, alt_d, az_d, max_len_m=120.0)
+            if sh is None or sh.is_empty:
+                continue
+            for cand_idx in poly_tree.query(sh):
+                i = int(cand_idx)
+                bp = all_polys[i]
+                if sh.intersects(bp):
+                    inter = sh.intersection(bp)
+                    if not inter.is_empty and inter.area > 1.0:
+                        overlapping_shadows[i].append(inter)
+
+        for i in range(n_b):
+            if overlapping_shadows[i]:
+                ov = (
+                    overlapping_shadows[i][0]
+                    if len(overlapping_shadows[i]) == 1
+                    else unary_union(overlapping_shadows[i])
+                )
+                shaded_frac[i] = min(1.0, float(ov.area) / all_areas[i])
+
+        unshaded_h = np.clip((1.0 - shaded_frac) * terrain_factors, 0.0, 1.0)
+        bldg_sun_hours += unshaded_h
+
+        hourly_profile.append(
+            {
+                "hour": hr,
+                "hour_label": f"{hr:02d}:00",
+                "sun_alt_deg": alt_d,
+                "sun_az_deg": az_d,
+                "unshaded_pct": round(float(np.mean(unshaded_h)) * 100.0, 1),
+                "terrain_unshaded_pct": round(float(np.mean(terrain_factors)) * 100.0, 1),
+            }
+        )
+
+    max_possible_sun_hours = float(len(hourly_profile))
+    if n_b > 0 and max_possible_sun_hours > 0.0:
+        per_bldg_pct = np.clip((bldg_sun_hours / max_possible_sun_hours) * 100.0, 0.0, 100.0)
+        for i in range(n_b):
+            buildings[i]["daily_sun_hours"] = round(float(bldg_sun_hours[i]), 2)
+            buildings[i]["solar_unshaded_pct"] = round(float(per_bldg_pct[i]), 1)
+        daily_sun_hours = float(np.mean(bldg_sun_hours))
+        daily_unshaded_pct = float(np.mean(per_bldg_pct))
+    else:
+        daily_sun_hours = max_possible_sun_hours
+        daily_unshaded_pct = 100.0
+
+    return {
+        "season": season,
+        "daily_sun_hours": round(daily_sun_hours, 2),
+        "max_possible_sun_hours": round(max_possible_sun_hours, 1),
+        "daily_unshaded_pct": round(daily_unshaded_pct, 1),
+        "hourly_profile": hourly_profile,
+        "per_building_sun_hours": [round(float(v), 2) for v in bldg_sun_hours],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Quantitative Concept Evaluation (Hourly Solar, Cut/Fill Balance, FZ/FI/FZP)
+# ---------------------------------------------------------------------------
 def evaluate_settlement_concepts(
     gen_bundle: dict[str, Any],
     spatial_bundle: dict[str, Any],
@@ -461,26 +1478,29 @@ def evaluate_settlement_concepts(
     season: str = "winter",
     hour: float = 12.0,
 ) -> dict[str, Any]:
-    """Evaluate Concepts A, B, and C across solar self-shading, terrain earthworks, and land-use efficiency."""
+    """Evaluate Concepts A, B, and C across hourly solar insolation, separate cut/fill balance, parking, and land use."""
     lat_deg = float(spatial_bundle["master_grid"]["center_lat"])
     to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
     site_area_m2 = max(1.0, float(gen_bundle["site_area_m2"]))
     site_area_ha = site_area_m2 / 10000.0
-    daylight_h = float(SEASON_SPECS.get(season, SEASON_SPECS["winter"])["daylight_h"])
-
-    # Sun positions for morning (09:00), noon (12:00), afternoon (15:00) + selected display hour
-    sample_hours = (9.0, 12.0, 15.0)
-    sun_samples = [compute_sun_position(season, hr, lat_deg) for hr in sample_hours]
+    existing_ctx = gen_bundle.get("existing_buildings") or []
     disp_alt, disp_az = compute_sun_position(season, hour, lat_deg)
 
     evaluations: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
 
-    for ckey in ("A", "B", "C"):
+    for ckey in [k for k in ("A", "B", "C") if k in gen_bundle["concepts"]]:
         concept = gen_bundle["concepts"][ckey]
         bldgs = concept["proposed_buildings"]
         n_b = len(bldgs)
         n_units = sum(int(b["units"]) for b in bldgs)
+        target_units = int(concept.get("target_units", n_units))
+        target_met = bool(concept.get("target_met", n_units >= target_units))
+        limiting_factor = str(concept.get("limiting_factor", "Cilj dosežen"))
+        total_parking_spaces = int(concept.get("total_parking_spaces", math.ceil(n_units * 1.5)))
+        parking_area_m2 = float(concept.get("parking_area_m2", total_parking_spaces * 25.0))
+        surface_parking_area_m2 = float(concept.get("surface_parking_area_m2", 0.0))
+
         total_fp = sum(float(b["footprint_m2"]) for b in bldgs)
         total_btp = sum(float(b["btp_m2"]) for b in bldgs)
         fz = total_fp / site_area_m2
@@ -492,56 +1512,37 @@ def evaluate_settlement_concepts(
         slopes = [float(b["slope_deg"]) for b in bldgs]
         mean_slope = float(np.mean(slopes)) if slopes else 0.0
         max_slope = float(np.max(slopes)) if slopes else 0.0
-        total_cf = float(sum(float(b["cut_fill_m3"]) for b in bldgs))
-        cf_per_unit = total_cf / max(1, n_units)
+
+        ew = concept.get("earthwork_balance") or {}
+        cut_m3 = float(ew.get("cut_m3", sum(float(b.get("cut_m3", 0.0)) for b in bldgs)))
+        fill_m3 = float(ew.get("fill_m3", sum(float(b.get("fill_m3", 0.0)) for b in bldgs)))
+        net_balance_m3 = cut_m3 - fill_m3
+        total_earthwork_m3 = cut_m3 + fill_m3
+        izkop_per_unit = cut_m3 / max(1, n_units)
+        nasip_per_unit = fill_m3 / max(1, n_units)
+        cf_per_unit = total_earthwork_m3 / max(1, n_units)
         mean_terrain_solar = float(np.mean([float(b["solar_index"]) for b in bldgs])) if bldgs else 70.0
 
-        # Solar self-shading evaluation across 09:00, 12:00, 15:00
-        per_bldg_unshaded: list[float] = []
-        all_polys = [b["poly_d96"] for b in bldgs]
-        all_heights = [float(b["height_m"]) for b in bldgs]
+        # Hourly astronomical solar insolation (neighbor shadows + DEM horizon)
+        solar_res = compute_hourly_solar_insolation(bldgs, existing_ctx, spatial_bundle, season=season)
+        daily_sun_h = float(solar_res["daily_sun_hours"])
+        max_poss_sun_h = float(solar_res["max_possible_sun_hours"])
+        daily_unsh_pct = float(solar_res["daily_unshaded_pct"])
+        hourly_profile = solar_res["hourly_profile"]
 
-        shadow_sets = []
-        for alt_d, az_d in sun_samples:
-            sh_list = [_project_shadow_polygon(p, h, alt_d, az_d) for p, h in zip(all_polys, all_heights)]
-            shadow_sets.append(sh_list)
-
-        for i, bp in enumerate(all_polys):
-            unshaded_hits = 0.0
-            for sh_list in shadow_sets:
-                shaded = False
-                for j, sh in enumerate(sh_list):
-                    if j == i or sh is None or sh.is_empty:
-                        continue
-                    # Attached row-house units share blank E/W party walls; only non-touching buildings shade S facades
-                    if all_polys[j].touches(bp):
-                        continue
-                    if sh.intersects(bp) and sh.intersection(bp).area > 1.5:
-                        shaded = True
-                        break
-                if not shaded:
-                    unshaded_hits += 1.0
-            pct_unsh = (unshaded_hits / len(shadow_sets)) * 100.0
-            bldgs[i]["solar_unshaded_pct"] = round(pct_unsh, 1)
-            per_bldg_unshaded.append(pct_unsh)
-
-        unshaded_pct = float(np.mean(per_bldg_unshaded)) if per_bldg_unshaded else 100.0
-        direct_sun_h = round(daylight_h * (unshaded_pct / 100.0) * (0.7 + 0.3 * (mean_terrain_solar / 100.0)), 1)
-
-        # Display shadow polygons at requested (season, hour)
+        # Display shadow polygons at requested (season, hour) for PyDeck 3D map
         disp_shadows_wgs: list[dict[str, Any]] = []
-        for p, h in zip(all_polys, all_heights):
-            sh = _project_shadow_polygon(p, h, disp_alt, disp_az)
+        for b in bldgs:
+            sh = _project_shadow_polygon(b["poly_d96"], float(b["height_m"]), disp_alt, disp_az, max_len_m=90.0)
             if sh is not None and not sh.is_empty and sh.geom_type == "Polygon":
                 disp_shadows_wgs.append({"polygon": _poly_to_wgs84_ring(sh, to_wgs)})
 
         # Normalized sub-scores (0–100) for composite comparison
-        solar_score = float(np.clip(0.65 * unshaded_pct + 0.35 * mean_terrain_solar, 0.0, 100.0))
-        # Lower cut/fill per unit and lower slope -> higher relief adaptation score
-        relief_score = float(np.clip(100.0 - mean_slope * 3.5 - min(40.0, cf_per_unit * 0.45), 15.0, 100.0))
-        # Land-use efficiency balances FZP green space, housing density, and compact roads
+        solar_score = float(np.clip(0.70 * daily_unsh_pct + 0.30 * mean_terrain_solar, 0.0, 100.0))
+        relief_score = float(np.clip(100.0 - mean_slope * 3.5 - min(40.0, cf_per_unit * 0.35), 15.0, 100.0))
         green_score = float(np.clip((fzp_pct / 75.0) * 100.0, 20.0, 100.0))
-        density_score = float(np.clip(35.0 + min(65.0, density_u_ha * 1.4), 35.0, 100.0))
+        target_ratio = min(1.0, float(n_units) / max(1.0, float(target_units)))
+        density_score = float(np.clip(30.0 + 40.0 * target_ratio + min(30.0, density_u_ha * 0.9), 30.0, 100.0))
         landuse_score = float(np.clip(0.55 * green_score + 0.45 * density_score - road_area_pct * 0.3, 15.0, 100.0))
 
         composite_score = round(0.35 * solar_score + 0.30 * relief_score + 0.35 * landuse_score, 1)
@@ -552,6 +1553,14 @@ def evaluate_settlement_concepts(
             "short_sl": concept["spec"]["short_sl"],
             "n_buildings": n_b,
             "n_units": n_units,
+            "target_units": target_units,
+            "achieved_units": n_units,
+            "target_met": target_met,
+            "limiting_factor": limiting_factor,
+            "total_parking_spaces": total_parking_spaces,
+            "parking_area_m2": round(parking_area_m2, 1),
+            "surface_parking_area_m2": round(surface_parking_area_m2, 1),
+            "underground_parking_spaces": int(concept.get("underground_parking_spaces", 0)),
             "total_btp_m2": round(total_btp, 0),
             "density_units_per_ha": round(density_u_ha, 1),
             "fz": round(fz, 3),
@@ -561,10 +1570,21 @@ def evaluate_settlement_concepts(
             "road_area_pct": round(road_area_pct, 1),
             "mean_building_slope_deg": round(mean_slope, 1),
             "max_building_slope_deg": round(max_slope, 1),
-            "total_cut_fill_m3": round(total_cf, 0),
+            "cut_m3": round(cut_m3, 1),
+            "fill_m3": round(fill_m3, 1),
+            "net_balance_m3": round(net_balance_m3, 1),
+            "total_earthwork_m3": round(total_earthwork_m3, 1),
+            "izkop_na_stanovanje_m3": round(izkop_per_unit, 1),
+            "nasip_na_stanovanje_m3": round(nasip_per_unit, 1),
+            # Backward-compatible keys
+            "total_cut_fill_m3": round(total_earthwork_m3, 0),
             "cut_fill_per_unit_m3": round(cf_per_unit, 1),
-            "unshaded_pct": round(unshaded_pct, 1),
-            "direct_sun_hours": direct_sun_h,
+            "unshaded_pct": round(daily_unsh_pct, 1),
+            "direct_sun_hours": round(daily_sun_h, 2),
+            "daily_sun_hours": round(daily_sun_h, 2),
+            "max_possible_sun_hours": round(max_poss_sun_h, 1),
+            "daily_unshaded_pct": round(daily_unsh_pct, 1),
+            "hourly_profile": hourly_profile,
             "mean_terrain_solar": round(mean_terrain_solar, 1),
             "solar_score": round(solar_score, 1),
             "relief_score": round(relief_score, 1),
@@ -579,17 +1599,18 @@ def evaluate_settlement_concepts(
         rows.append(
             {
                 "Zasnova": concept["spec"]["short_sl"],
+                "Stanovanja (doseženo / cilj)": f"{n_units} / {target_units}",
                 "Stavbe": n_b,
-                "Stanovanja": n_units,
+                "Parkirišča [PM]": total_parking_spaces,
                 "BTP [m²]": int(round(total_btp)),
-                "Gostota [stan./ha]": ev["density_units_per_ha"],
                 "FZ": ev["fz"],
                 "FI": ev["fi"],
                 "FZP [%]": ev["fzp_pct"],
-                "Ceste [m]": ev["road_length_m"],
-                "Povp. naklon [°]": ev["mean_building_slope_deg"],
-                "Izkop/Nasip [m³]": int(round(total_cf)),
-                "Osončenost [%]": ev["unshaded_pct"],
+                "Dnevno sonce": f"{daily_sun_h:.1f} h ({daily_unsh_pct:.0f} %)",
+                "Izkop [m³]": int(round(cut_m3)),
+                "Nasip [m³]": int(round(fill_m3)),
+                "Bilanca [m³]": f"{net_balance_m3:+.0f}",
+                "Status cilja": limiting_factor,
                 "Skupna ocena": composite_score,
             }
         )
@@ -597,8 +1618,8 @@ def evaluate_settlement_concepts(
     best_key = max(evaluations.keys(), key=lambda k: evaluations[k]["composite_score"])
     best_ev = evaluations[best_key]
     reason_sl = (
-        f"Na podlagi uravnotežene ocene osončenosti ({best_ev['unshaded_pct']:.0f} % nezasenčenih fasad), "
-        f"prilagojenosti reliefu ({best_ev['cut_fill_per_unit_m3']:.1f} m³ zemeljskih del/stanovanje) "
+        f"Na podlagi urne analize osončenosti ({best_ev['daily_sun_hours']:.1f} h/dan oz. {best_ev['daily_unshaded_pct']:.0f} % "
+        f"nezasenčenih fasad), bilance zemeljskih del (izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³) "
         f"in deleža zelenih površin ({best_ev['fzp_pct']:.1f} % FZP) dosega najvišjo skupno oceno "
         f"**{best_ev['name_sl']}** ({best_ev['composite_score']:.1f} / 100)."
     )
@@ -616,20 +1637,564 @@ def evaluate_settlement_concepts(
 
 
 # ---------------------------------------------------------------------------
-# 3. Renderer 1: Key-Free PyDeck 3D Urban Map (Satellite / Light + Shadows)
+# 4b. Semantic Building Records & 5-Rule Topological Validation Engine
 # ---------------------------------------------------------------------------
+def _building_topology_status_sl(bldg_id: str, topology_report: dict[str, Any] | None) -> tuple[bool, str]:
+    if not topology_report:
+        return True, "Ni preverjeno"
+    issues = (topology_report.get("issues_by_building") or {}).get(bldg_id) or []
+    if not issues:
+        return True, "✅ Skladno"
+    return False, "❌ Napake: " + "; ".join(issues)
+
+
+def get_building_semantic_record(
+    building: dict[str, Any],
+    topology_report: dict[str, Any] | None = None,
+    *,
+    lod_level: str = "LoD 2",
+) -> dict[str, Any]:
+    """Build a complete structured semantic attribute record for a single proposed building."""
+    bid = str(building["id"])
+    ckey = str(building.get("concept_key", "A"))
+    typology_sl = str(building.get("typology_sl") or CONCEPT_SPECS.get(ckey, {}).get("typology_sl", "Stanovanjski objekt"))
+    roof_sl = str(building.get("roof_type_sl") or ROOF_TYPE_LABELS_SL.get(str(building.get("roof_type", "gable")), "Dvokapnica"))
+    c_d96 = building.get("centroid_d96")
+    if not c_d96 and building.get("poly_d96") is not None:
+        pt = building["poly_d96"].centroid
+        c_d96 = (round(float(pt.x), 2), round(float(pt.y), 2))
+    c_wgs = building.get("centroid_wgs84")
+    if not c_wgs and c_d96:
+        to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+        lon, lat = to_wgs(c_d96[0], c_d96[1])
+        c_wgs = (round(float(lat), 6), round(float(lon), 6))
+
+    eave_h = float(building.get("eave_height_m", building.get("height_m", 7.5)))
+    ridge_h = float(building.get("ridge_height_m", eave_h))
+    vol_lod1 = float(building.get("volume_lod1_m3", float(building.get("footprint_m2", 0.0)) * eave_h))
+    vol_lod2 = float(building.get("volume_lod2_m3", vol_lod1))
+    if lod_level == "LoD 0":
+        active_vol = 0.0
+    elif lod_level == "LoD 1":
+        active_vol = vol_lod1
+    else:
+        active_vol = vol_lod2
+
+    cut_m3 = float(building.get("cut_m3", 0.0))
+    fill_m3 = float(building.get("fill_m3", 0.0))
+    net_m3 = float(building.get("net_balance_m3", cut_m3 - fill_m3))
+    topo_ok, topo_status = _building_topology_status_sl(bid, topology_report)
+    floors_n = int(building.get("floors", 2))
+    floors_sl = str(building.get("floors_sl") or _format_floors_sl(floors_n))
+
+    return {
+        "id": bid,
+        "typology_and_roof": f"{typology_sl} · {roof_sl} ({lod_level})",
+        "typology_sl": typology_sl,
+        "roof_type": str(building.get("roof_type", "gable")),
+        "roof_type_sl": roof_sl,
+        "lod_level": lod_level,
+        "d96_e": round(float(c_d96[0]), 2) if c_d96 else 0.0,
+        "d96_n": round(float(c_d96[1]), 2) if c_d96 else 0.0,
+        "d96_str": f"E {c_d96[0]:.2f} m, N {c_d96[1]:.2f} m" if c_d96 else "—",
+        "wgs84_lat": round(float(c_wgs[0]), 6) if c_wgs else 0.0,
+        "wgs84_lon": round(float(c_wgs[1]), 6) if c_wgs else 0.0,
+        "wgs84_str": f"{c_wgs[0]:.6f}° N, {c_wgs[1]:.6f}° E" if c_wgs else "—",
+        "z_pad_m": round(float(building.get("z_pad_m", building.get("base_elev_m", 0.0))), 2),
+        "eave_height_m": round(eave_h, 2),
+        "ridge_height_m": round(ridge_h, 2),
+        "floors": floors_n,
+        "floors_sl": floors_sl,
+        "footprint_m2": round(float(building.get("footprint_m2", 0.0)), 1),
+        "btp_m2": round(float(building.get("btp_m2", 0.0)), 1),
+        "volume_lod1_m3": round(vol_lod1, 1),
+        "volume_lod2_m3": round(vol_lod2, 1),
+        "volume_m3": round(active_vol, 1),
+        "units": int(building.get("units", 1)),
+        "parking_spaces": int(building.get("parking_spaces", math.ceil(int(building.get("units", 1)) * 1.5))),
+        "daily_sun_hours": round(float(building.get("daily_sun_hours", 0.0)), 2),
+        "daily_unshaded_pct": round(float(building.get("solar_unshaded_pct", 100.0)), 1),
+        "slope_deg": round(float(building.get("slope_deg", 0.0)), 1),
+        "cut_m3": round(cut_m3, 1),
+        "fill_m3": round(fill_m3, 1),
+        "net_balance_m3": round(net_m3, 1),
+        "topology_valid": topo_ok,
+        "topology_status": topo_status,
+    }
+
+
+def build_buildings_semantic_dataframe(
+    concept: dict[str, Any],
+    topology_report: dict[str, Any] | None = None,
+    *,
+    lod_level: str = "LoD 2",
+) -> pd.DataFrame:
+    """Export all proposed buildings' semantic attributes as a clean Slovenian DataFrame for display & CSV download."""
+    rows: list[dict[str, Any]] = []
+    for b in concept.get("proposed_buildings") or []:
+        rec = get_building_semantic_record(b, topology_report=topology_report, lod_level=lod_level)
+        rows.append(
+            {
+                "ID objekta": rec["id"],
+                "Tipologija in streha": rec["typology_and_roof"],
+                "D96/TM E [m]": rec["d96_e"],
+                "D96/TM N [m]": rec["d96_n"],
+                "WGS84 φ [°]": rec["wgs84_lat"],
+                "WGS84 λ [°]": rec["wgs84_lon"],
+                "Kota platoja [m n.m.]": rec["z_pad_m"],
+                "Etažnost": rec["floors_sl"],
+                "Višina kapi [m]": rec["eave_height_m"],
+                "Višina slemena [m]": rec["ridge_height_m"],
+                "Tloris [m²]": rec["footprint_m2"],
+                "BTP [m²]": rec["btp_m2"],
+                f"Prostornina ({lod_level}) [m³]": rec["volume_m3"],
+                "Stanovanja": rec["units"],
+                "Parkirišča [PM]": rec["parking_spaces"],
+                "Dnevno sonce [h/dan]": rec["daily_sun_hours"],
+                "Nezasenčenost [%]": rec["daily_unshaded_pct"],
+                "Izkop [m³]": rec["cut_m3"],
+                "Nasip [m³]": rec["fill_m3"],
+                "Bilanca [m³]": rec["net_balance_m3"],
+                "Topološka kontrola": rec["topology_status"],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def run_topological_validation(
+    concept: dict[str, Any],
+    site_info: dict[str, Any] | None,
+    spatial_bundle: dict[str, Any],
+    params: SettlementDesignParams | dict[str, Any] | None = None,
+    *,
+    max_road_access_m: float = 45.0,
+    max_terrain_delta_m: float = 3.5,
+    existing_buildings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run 5 deterministic Geoinformatics II topological rules on every proposed building in ``concept``.
+
+    Rules checked:
+    1. ``overlap``: intersection area > 0.05 m² with other proposed or existing OSM buildings.
+    2. ``spacing_setback``: distance < ``min_building_spacing_m - 0.1`` (exempting touching Concept B party walls)
+       or distance to site exterior < ``min_boundary_setback_m - 0.1``.
+    3. ``road_access``: Euclidean distance to proposed roads or nearby OSM roads <= ``max_road_access_m``.
+    4. ``terrain_fit``: finite DEM under footprint, ``max(|z_dem - z_pad_m|) <= max_terrain_delta_m``, and ``slope <= 20°``.
+    5. ``within_boundary``: building strictly inside ``site_poly.buffer(0.15)``.
+    """
+    p = coerce_design_params(params)
+    mg = spatial_bundle["master_grid"]
+    rasters = spatial_bundle.get("rasters") or {}
+    elev_arr = np.asarray(rasters["elevation_m"].values, dtype=np.float32)
+    slope_arr = np.asarray(rasters["slope_deg"].values, dtype=np.float32)
+    dist_roads_da = rasters.get("dist_roads_m")
+    dist_roads_arr = np.asarray(dist_roads_da.values, dtype=np.float32) if dist_roads_da is not None else None
+    interp_dem, fallback_z = _build_dem_interpolator(elev_arr, mg)
+
+    site_poly: Polygon | None = concept.get("site_poly_d96")
+    if site_poly is None:
+        site_poly = _extract_site_polygon_d96(site_info, mg)
+    site_allowed = site_poly.buffer(0.15)
+    site_boundary = site_poly.exterior
+
+    ckey = str(concept.get("key", "A"))
+    bldgs = concept.get("proposed_buildings") or []
+    roads_d96 = [r["poly_d96"] for r in (concept.get("proposed_roads") or []) if r.get("poly_d96") is not None]
+    road_union = unary_union(roads_d96) if roads_d96 else None
+
+    # Gather existing OSM building polygons in EPSG:3794
+    ex_polys: list[Polygon] = []
+    if existing_buildings is not None:
+        ex_source = existing_buildings
+    else:
+        ex_source = (spatial_bundle.get("vectors") or {}).get("buildings", [])
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    site_buf = site_poly.buffer(30.0)
+    for eb in ex_source:
+        ep = eb.get("poly_d96")
+        if ep is None and (eb.get("polygon") or eb.get("polygon_wgs84")):
+            ring = eb.get("polygon") or eb.get("polygon_wgs84")
+            try:
+                ep = Polygon([to_d96(pt[0], pt[1]) for pt in ring])
+                if not ep.is_valid:
+                    ep = ep.buffer(0)
+            except Exception:
+                ep = None
+        if ep is not None and not ep.is_empty and ep.geom_type == "Polygon" and ep.intersects(site_buf):
+            ex_polys.append(ep)
+
+    rule_fail_ids: dict[str, set[str]] = {rk: set() for rk in TOPOLOGY_RULE_META}
+    issues_by_building: dict[str, list[str]] = {str(b["id"]): [] for b in bldgs}
+    issues_table: list[dict[str, Any]] = []
+    invalid_building_ids: set[str] = set()
+
+    def _record_issue(bid: str, rule_key: str, measured: str, req: str, desc: str) -> None:
+        rule_fail_ids[rule_key].add(bid)
+        invalid_building_ids.add(bid)
+        lbl = TOPOLOGY_RULE_META[rule_key]["label_sl"]
+        if lbl not in issues_by_building[bid]:
+            issues_by_building[bid].append(lbl)
+        issues_table.append(
+            {
+                "ID stavbe": bid,
+                "Pravilo": lbl,
+                "Izmerjena vrednost": measured,
+                "Zahteva": req,
+                "Opis napake": desc,
+            }
+        )
+
+    all_polys = [b["poly_d96"] for b in bldgs]
+    n_b = len(bldgs)
+
+    # For Concept B (attached row houses), group touching non-overlapping units into connected strips
+    strip_ids = list(range(n_b))
+    if ckey == "B" and n_b > 1:
+        parent = list(range(n_b))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a in range(n_b):
+            for b_idx in range(a + 1, n_b):
+                if all_polys[a].touches(all_polys[b_idx]) and float(all_polys[a].intersection(all_polys[b_idx]).area) <= 0.05:
+                    ra, rb = _find(a), _find(b_idx)
+                    if ra != rb:
+                        parent[rb] = ra
+        strip_ids = [_find(x) for x in range(n_b)]
+
+    for i, b in enumerate(bldgs):
+        bid = str(b["id"])
+        pi: Polygon = all_polys[i]
+
+        # Rule 1: Overlap with other proposed buildings & existing OSM buildings
+        overlap_hit = False
+        for j in range(n_b):
+            if i == j:
+                continue
+            pj = all_polys[j]
+            if pi.intersects(pj):
+                inter_a = float(pi.intersection(pj).area)
+                if inter_a > 0.05:
+                    _record_issue(
+                        bid,
+                        "overlap",
+                        f"{inter_a:.2f} m² (z {bldgs[j]['id']})",
+                        "≤ 0,05 m²",
+                        f"Tloris stavbe se prekriva s sosednjo predlagano stavbo {bldgs[j]['id']}.",
+                    )
+                    overlap_hit = True
+                    break
+        if not overlap_hit:
+            for ep in ex_polys:
+                if pi.intersects(ep):
+                    inter_a = float(pi.intersection(ep).area)
+                    if inter_a > 0.05:
+                        _record_issue(
+                            bid,
+                            "overlap",
+                            f"{inter_a:.2f} m² (obstoječa stavba)",
+                            "≤ 0,05 m²",
+                            "Tloris stavbe se prekriva z obstoječo stavbo iz OSM.",
+                        )
+                        break
+
+        # Rule 2: Minimum spacing between buildings & setback from site boundary
+        min_b_dist = float("inf")
+        nearest_bid = ""
+        for j in range(n_b):
+            if i == j:
+                continue
+            # Row-house units in the same attached strip form one contiguous row-house block
+            if ckey == "B" and strip_ids[i] == strip_ids[j]:
+                continue
+            pj = all_polys[j]
+            d_ij = float(pi.distance(pj))
+            if d_ij < min_b_dist:
+                min_b_dist = d_ij
+                nearest_bid = str(bldgs[j]["id"])
+
+        if min_b_dist < float(p.min_building_spacing_m) - 0.1:
+            _record_issue(
+                bid,
+                "spacing_setback",
+                f"{min_b_dist:.2f} m (do {nearest_bid})",
+                f"≥ {p.min_building_spacing_m:.1f} m",
+                f"Medsebojni odmik do stavbe {nearest_bid} je manjši od predpisanega minimalnega odmika.",
+            )
+
+        setback_d = float(pi.distance(site_boundary)) if site_allowed.contains(pi) else 0.0
+        if setback_d < float(p.min_boundary_setback_m) - 0.1:
+            _record_issue(
+                bid,
+                "spacing_setback",
+                f"{setback_d:.2f} m (od meje)",
+                f"≥ {p.min_boundary_setback_m:.1f} m",
+                "Odmik stavbe od meje gradbenega območja je premajhen.",
+            )
+
+        # Rule 3: Road access (proposed internal roads OR existing OSM roads)
+        d_prop_road = float(pi.distance(road_union)) if road_union is not None else float("inf")
+        d_osm_road = float("inf")
+        if dist_roads_arr is not None:
+            bc = pi.centroid
+            val_r = _sample_raster_at_en(dist_roads_arr, mg, bc.x, bc.y, fallback=float("inf"))
+            if math.isfinite(val_r):
+                d_osm_road = float(val_r)
+        best_road_d = min(d_prop_road, d_osm_road)
+        if best_road_d > float(max_road_access_m):
+            meas_txt = f"{best_road_d:.1f} m" if math.isfinite(best_road_d) else "ni ceste"
+            _record_issue(
+                bid,
+                "road_access",
+                meas_txt,
+                f"≤ {max_road_access_m:.0f} m",
+                "Stavba nima zagotovljenega prometnega dostopa znotraj največje dovoljene razdalje.",
+            )
+
+        # Rule 4: Terrain fit (finite DEM, max(|z_dem - z_pad_m|) <= max_terrain_delta_m, slope <= 20°)
+        coords_c = list(pi.exterior.coords)[:-1]
+        bc = pi.centroid
+        sx = np.array([bc.x] + [pt[0] for pt in coords_c], dtype=np.float64)
+        sy = np.array([bc.y] + [pt[1] for pt in coords_c], dtype=np.float64)
+
+        # Check raw DEM finiteness at centroid
+        x0, y0, x1, y1 = [float(v) for v in mg["bbox_3794"]]
+        res = float(mg["resolution_m"])
+        h_g, w_g = elev_arr.shape
+        cc = int(round((bc.x - x0) / res - 0.5))
+        rr = int(round((y1 - bc.y) / res - 0.5))
+        in_grid = 0 <= rr < h_g and 0 <= cc < w_g
+        raw_z = float(elev_arr[rr, cc]) if in_grid else float("nan")
+        if not math.isfinite(raw_z):
+            _record_issue(
+                bid,
+                "terrain_fit",
+                "DMR = NaN",
+                "Veljaven DMR",
+                "Pod stavbo manjka podatek o nadmorski višini (DMR).",
+            )
+        else:
+            z_samples = _sample_dem_points(interp_dem, sx, sy, fallback_z)
+            z_pad = float(b.get("z_pad_m", b.get("base_elev_m", float(np.mean(z_samples)))))
+            max_dz = float(np.max(np.abs(z_samples - z_pad)))
+            slp_val = float(b.get("slope_deg", _sample_raster_at_en(slope_arr, mg, bc.x, bc.y, 0.0)))
+            if max_dz > float(max_terrain_delta_m):
+                _record_issue(
+                    bid,
+                    "terrain_fit",
+                    f"Δz = {max_dz:.2f} m",
+                    f"≤ {max_terrain_delta_m:.1f} m",
+                    "Preveliko višinsko odstopanje med niveliranim platojem in izvornim terenom (zahteva oporne zidove).",
+                )
+            elif slp_val > 20.0:
+                _record_issue(
+                    bid,
+                    "terrain_fit",
+                    f"naklon {slp_val:.1f}°",
+                    "≤ 20,0°",
+                    "Povprečni naklon terena pod stavbo presega 20°.",
+                )
+
+        # Rule 5: Strictly within site boundary
+        if not site_allowed.contains(pi):
+            outside_area = float(pi.difference(site_allowed).area)
+            _record_issue(
+                bid,
+                "within_boundary",
+                f"{outside_area:.1f} m² izven meje",
+                "0,0 m² izven meje",
+                "Stavba posega izven meje gradbenega območja / izbrane parcele.",
+            )
+
+    invalid_count = len(invalid_building_ids)
+    valid_count = max(0, n_b - invalid_count)
+    pass_rate_pct = round((valid_count / n_b) * 100.0, 1) if n_b > 0 else 100.0
+
+    rule_summary: dict[str, dict[str, Any]] = {}
+    for rk, meta in TOPOLOGY_RULE_META.items():
+        n_fail = len(rule_fail_ids[rk])
+        rule_summary[rk] = {
+            "label_sl": meta["label_sl"],
+            "short_sl": meta["short_sl"],
+            "passed": n_fail == 0,
+            "fail_count": n_fail,
+            "pass_count": max(0, n_b - n_fail),
+        }
+
+    return {
+        "total_buildings": n_b,
+        "valid_count": valid_count,
+        "invalid_count": invalid_count,
+        "pass_rate_pct": pass_rate_pct,
+        "invalid_building_ids": invalid_building_ids,
+        "issues_by_building": issues_by_building,
+        "rule_summary": rule_summary,
+        "issues_table": issues_table,
+    }
+
+
+def build_building_selector_map_figure(
+    concept: dict[str, Any],
+    gen_bundle: dict[str, Any],
+    *,
+    selected_building_id: str | None = None,
+    topology_report: dict[str, Any] | None = None,
+) -> go.Figure:
+    """Build a compact clickable 2D footprint map in local D96/TM meters so clicking any building selects its ID."""
+    ce, cn = gen_bundle["centroid_d96"]
+    invalid_ids = (topology_report or {}).get("invalid_building_ids") or set()
+    base_hex = concept["spec"]["hex"]
+
+    fig = go.Figure()
+
+    # Site boundary
+    s_coords = list(gen_bundle["site_poly_d96"].exterior.coords)
+    fig.add_trace(
+        go.Scatter(
+            x=[float(p[0]) - ce for p in s_coords],
+            y=[float(p[1]) - cn for p in s_coords],
+            mode="lines",
+            fill="toself",
+            fillcolor="rgba(15, 118, 110, 0.06)",
+            line=dict(color="#0F766E", width=2, dash="dash"),
+            name="Meja območja",
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+
+    # Roads
+    for r in concept.get("proposed_roads") or []:
+        rc = list(r["poly_d96"].exterior.coords)
+        fig.add_trace(
+            go.Scatter(
+                x=[float(p[0]) - ce for p in rc],
+                y=[float(p[1]) - cn for p in rc],
+                mode="lines",
+                fill="toself",
+                fillcolor="rgba(100, 116, 139, 0.35)",
+                line=dict(color="rgba(100, 116, 139, 0.55)", width=1),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+
+    # Building footprints + clickable centroid scatter
+    cx_list: list[float] = []
+    cy_list: list[float] = []
+    id_list: list[str] = []
+    col_list: list[str] = []
+    hover_list: list[str] = []
+
+    for b in concept.get("proposed_buildings") or []:
+        bid = str(b["id"])
+        is_inv = bid in invalid_ids
+        is_sel = selected_building_id is not None and bid == selected_building_id
+        if is_inv:
+            fill_c, line_c, lw = "rgba(220, 38, 38, 0.72)", "#991B1B", 2.2
+            pt_col = "#DC2626"
+        elif is_sel:
+            fill_c, line_c, lw = "rgba(245, 158, 11, 0.80)", "#B45309", 2.8
+            pt_col = "#F59E0B"
+        else:
+            fill_c, line_c, lw = base_hex, "#FFFFFF", 1.2
+            pt_col = base_hex
+
+        bc_coords = list(b["poly_d96"].exterior.coords)
+        fig.add_trace(
+            go.Scatter(
+                x=[float(p[0]) - ce for p in bc_coords],
+                y=[float(p[1]) - cn for p in bc_coords],
+                mode="lines",
+                fill="toself",
+                fillcolor=fill_c,
+                opacity=0.88 if (is_inv or is_sel) else 0.58,
+                line=dict(color=line_c, width=lw),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+        cpt = b["poly_d96"].centroid
+        cx_list.append(float(cpt.x) - ce)
+        cy_list.append(float(cpt.y) - cn)
+        id_list.append(bid)
+        col_list.append(pt_col)
+        _, t_stat = _building_topology_status_sl(bid, topology_report)
+        hover_list.append(
+            f"<b>{bid}</b> ({b.get('roof_type_sl', '')})<br>"
+            f"Etaže: {b.get('floors_sl', b['floors'])} · Sleme: {b.get('ridge_height_m', b['height_m'])} m<br>"
+            f"Stanovanja: {b['units']} · BTP: {b['btp_m2']:.0f} m²<br>"
+            f"Topologija: {t_stat}"
+        )
+
+    if cx_list:
+        fig.add_trace(
+            go.Scatter(
+                x=cx_list,
+                y=cy_list,
+                mode="markers+text",
+                text=[bid.split("-")[-1] for bid in id_list],
+                textposition="middle center",
+                textfont=dict(size=9, color="#FFFFFF"),
+                customdata=id_list,
+                marker=dict(size=18, color=col_list, line=dict(color="#FFFFFF", width=1.4)),
+                hovertext=hover_list,
+                hovertemplate="%{hovertext}<extra></extra>",
+                name="Stavbe (kliknite za izbor)",
+                showlegend=False,
+            )
+        )
+
+    fig.update_layout(
+        height=310,
+        margin=dict(l=8, r=8, t=28, b=8),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+        title=dict(text="Kliknite na stavbo za semantični vpogled", font=dict(size=12, color="#0F172A")),
+        clickmode="event+select",
+        xaxis=dict(title="ΔE [m]", scaleanchor="y", scaleratio=1.0, gridcolor="#E2E8F0"),
+        yaxis=dict(title="ΔN [m]", gridcolor="#E2E8F0"),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 5. Renderer 1: Key-Free PyDeck 3D Urban Map (LoD 0 / LoD 1 / LoD 2 + Shadows)
+# ---------------------------------------------------------------------------
+def _inset_poly_wgs84(poly_d96: Polygon, factor: float, to_wgs: Any) -> list[list[float]] | None:
+    """Scale a polygon around its centroid by ``factor`` (0 < factor <= 1) and project to WGS84 ring."""
+    c = poly_d96.centroid
+    coords = list(poly_d96.exterior.coords)[:-1]
+    if len(coords) < 3:
+        return None
+    scaled = [(c.x + (x - c.x) * factor, c.y + (y - c.y) * factor) for x, y in coords]
+    scaled.append(scaled[0])
+    try:
+        return _poly_to_wgs84_ring(Polygon(scaled), to_wgs)
+    except Exception:
+        return None
+
+
 def build_pydeck_3d_scene(
     gen_bundle: dict[str, Any],
     eval_bundle: dict[str, Any],
     concept_key: str = "A",
     *,
     basemap_mode: str = "satellite",
+    lod_level: str = "LoD 2",
+    selected_building_id: str | None = None,
+    topology_report: dict[str, Any] | None = None,
 ) -> pdk.Deck:
-    """Build a key-free PyDeck 3D urban scene with extruded buildings, live sun shadows, roads, parks, and OSM context."""
+    """Build a key-free PyDeck 3D urban scene supporting LoD 0/1/2, error red highlighting, and selection highlight."""
     concept = gen_bundle["concepts"][concept_key]
     ev = eval_bundle["evaluations"][concept_key]
     clat, clon = gen_bundle["centroid_wgs84"]
-    color_rgb = concept["spec"]["rgb"]
+    base_rgb = concept["spec"]["rgb"]
+    invalid_ids = (topology_report or {}).get("invalid_building_ids") or set()
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
 
     layers: list[pdk.Layer] = []
 
@@ -648,7 +2213,7 @@ def build_pydeck_3d_scene(
     layers.append(
         pdk.Layer(
             "PolygonLayer",
-            data=[{"polygon": gen_bundle["site_ring_wgs84"], "tooltip": f"Območje zasnove ({gen_bundle['site_area_ha']:.2f} ha)"}],
+            data=[{"polygon": gen_bundle["site_ring_wgs84"]}],
             get_polygon="polygon",
             get_fill_color=[15, 118, 110, 22],
             get_line_color=[15, 118, 110, 220],
@@ -660,13 +2225,13 @@ def build_pydeck_3d_scene(
     )
 
     # 2. Green parks
-    if concept["proposed_green_spaces"]:
+    if concept.get("proposed_green_spaces"):
         layers.append(
             pdk.Layer(
                 "PolygonLayer",
                 data=[{"polygon": g["polygon_wgs84"]} for g in concept["proposed_green_spaces"]],
                 get_polygon="polygon",
-                get_fill_color=[34, 197, 94, 70],
+                get_fill_color=[34, 197, 94, 72],
                 stroked=False,
                 filled=True,
                 pickable=False,
@@ -674,21 +2239,37 @@ def build_pydeck_3d_scene(
         )
 
     # 3. Proposed internal roads
-    if concept["proposed_roads"]:
+    if concept.get("proposed_roads"):
         layers.append(
             pdk.Layer(
                 "PolygonLayer",
                 data=[{"polygon": r["polygon_wgs84"]} for r in concept["proposed_roads"]],
                 get_polygon="polygon",
-                get_fill_color=[71, 85, 105, 195],
+                get_fill_color=[71, 85, 105, 200],
                 stroked=False,
                 filled=True,
                 pickable=False,
             )
         )
 
-    # 4. Live sun shadow footprints
-    if ev.get("shadows_wgs84"):
+    # 3b. Proposed surface parking bays
+    if concept.get("proposed_parking"):
+        layers.append(
+            pdk.Layer(
+                "PolygonLayer",
+                data=[{"polygon": pk["polygon_wgs84"]} for pk in concept["proposed_parking"]],
+                get_polygon="polygon",
+                get_fill_color=[100, 116, 139, 185],
+                get_line_color=[226, 232, 240, 200],
+                line_width_min_pixels=1,
+                stroked=True,
+                filled=True,
+                pickable=False,
+            )
+        )
+
+    # 4. Live sun shadow footprints (only for LoD 1 & LoD 2)
+    if lod_level != "LoD 0" and ev.get("shadows_wgs84"):
         layers.append(
             pdk.Layer(
                 "PolygonLayer",
@@ -703,54 +2284,143 @@ def build_pydeck_3d_scene(
 
     # 5. Surrounding existing OSM buildings (context)
     if gen_bundle.get("existing_buildings"):
-        layers.append(
-            pdk.Layer(
-                "PolygonLayer",
-                data=gen_bundle["existing_buildings"],
-                get_polygon="polygon",
-                get_elevation="height_m",
-                extruded=True,
-                wireframe=False,
-                get_fill_color=[203, 213, 225, 200],
-                get_line_color=[100, 116, 139, 180],
-                pickable=False,
+        ex_clean = [
+            {"polygon": eb["polygon"], "height_m": eb["height_m"]}
+            for eb in gen_bundle["existing_buildings"]
+            if eb.get("polygon")
+        ]
+        if ex_clean:
+            layers.append(
+                pdk.Layer(
+                    "PolygonLayer",
+                    data=ex_clean,
+                    get_polygon="polygon",
+                    get_elevation="height_m",
+                    extruded=(lod_level != "LoD 0"),
+                    wireframe=False,
+                    get_fill_color=[203, 213, 225, 195],
+                    get_line_color=[100, 116, 139, 180],
+                    pickable=False,
+                )
             )
+
+    # 6. Proposed buildings (LoD 0 / LoD 1 / LoD 2 with per-building color for errors & selection)
+    bldg_records: list[dict[str, Any]] = []
+    roof_tier_records: list[dict[str, Any]] = []
+
+    for b in concept["proposed_buildings"]:
+        bid = str(b["id"])
+        is_inv = bid in invalid_ids
+        is_sel = selected_building_id is not None and bid == selected_building_id
+        _, topo_status = _building_topology_status_sl(bid, topology_report)
+        eave_h = float(b.get("eave_height_m", b["height_m"]))
+        ridge_h = float(b.get("ridge_height_m", eave_h))
+        vol_disp = (
+            0.0 if lod_level == "LoD 0" else (float(b.get("volume_lod1_m3", 0.0)) if lod_level == "LoD 1" else float(b.get("volume_lod2_m3", 0.0)))
         )
 
-    # 6. Proposed 3D buildings (extruded, interactive hover tooltip)
-    bldg_records = [
-        {
-            "polygon": b["polygon_wgs84"],
-            "height_m": b["height_m"],
-            "id": b["id"],
-            "floors": b["floors"],
-            "units": b["units"],
-            "slope_deg": b["slope_deg"],
-            "solar_unshaded_pct": b["solar_unshaded_pct"],
-            "cut_fill_m3": b["cut_fill_m3"],
-        }
-        for b in concept["proposed_buildings"]
-    ]
+        if is_inv:
+            fill_rgba = [220, 38, 38, 240]
+            line_rgba = [127, 29, 29, 255]
+        elif is_sel:
+            fill_rgba = [245, 158, 11, 245]
+            line_rgba = [180, 83, 9, 255]
+        elif lod_level == "LoD 2":
+            # Architectural stone/light facade walls under colored roof tiers
+            fill_rgba = [241, 245, 249, 238]
+            line_rgba = [100, 116, 139, 220]
+        else:
+            fill_rgba = list(base_rgb)
+            line_rgba = [255, 255, 255, 220]
+
+        bldg_records.append(
+            {
+                "polygon": b["polygon_wgs84"],
+                "eave_height_m": eave_h,
+                "ridge_height_m": ridge_h,
+                "fill_color": fill_rgba,
+                "line_color": line_rgba,
+                "id": bid,
+                "typology": f"{b.get('typology_sl', '')} ({b.get('roof_type_sl', '')})",
+                "floors_sl": b.get("floors_sl", _format_floors_sl(b["floors"])),
+                "btp_m2": int(round(float(b["btp_m2"]))),
+                "volume_m3": int(round(vol_disp)),
+                "units": b["units"],
+                "daily_sun_hours": b.get("daily_sun_hours", 0.0),
+                "solar_unshaded_pct": b["solar_unshaded_pct"],
+                "topology_status": topo_status,
+            }
+        )
+
+        # For LoD 2, add stepped roof ridge / parapet tiers in terracotta or slate color
+        if lod_level == "LoD 2" and ridge_h > eave_h + 0.05:
+            rtype = str(b.get("roof_type", "gable"))
+            if is_inv:
+                roof_rgba = [185, 28, 28, 245]
+            elif is_sel:
+                roof_rgba = [217, 119, 6, 245]
+            elif rtype in ("gable", "hip") and concept_key == "A":
+                roof_rgba = [194, 65, 12, 238]  # Terracotta
+            else:
+                roof_rgba = [51, 65, 85, 235]  # Architectural slate
+
+            if rtype == "flat_parapet":
+                ring_top = _inset_poly_wgs84(b["poly_d96"], 0.94, to_wgs)
+                if ring_top:
+                    roof_tier_records.append(
+                        {"polygon": ring_top, "elevation_m": ridge_h, "fill_color": roof_rgba}
+                    )
+            else:
+                for step_frac, scale_f in ((0.35, 0.82), (0.70, 0.54), (1.0, 0.26)):
+                    ring_t = _inset_poly_wgs84(b["poly_d96"], scale_f, to_wgs)
+                    if ring_t:
+                        roof_tier_records.append(
+                            {
+                                "polygon": ring_t,
+                                "elevation_m": round(eave_h + (ridge_h - eave_h) * step_frac, 2),
+                                "fill_color": roof_rgba,
+                            }
+                        )
+
     layers.append(
         pdk.Layer(
             "PolygonLayer",
             data=bldg_records,
             get_polygon="polygon",
-            get_elevation="height_m",
-            extruded=True,
-            wireframe=True,
-            get_fill_color=color_rgb,
-            get_line_color=[255, 255, 255, 200],
+            get_elevation="eave_height_m",
+            extruded=(lod_level != "LoD 0"),
+            wireframe=(lod_level != "LoD 0"),
+            stroked=True,
+            filled=True,
+            line_width_min_pixels=2 if lod_level == "LoD 0" else 1,
+            get_fill_color="fill_color",
+            get_line_color="line_color",
             pickable=True,
             auto_highlight=True,
         )
     )
 
+    if lod_level == "LoD 2" and roof_tier_records:
+        layers.append(
+            pdk.Layer(
+                "PolygonLayer",
+                data=roof_tier_records,
+                get_polygon="polygon",
+                get_elevation="elevation_m",
+                extruded=True,
+                wireframe=False,
+                stroked=False,
+                filled=True,
+                get_fill_color="fill_color",
+                pickable=False,
+            )
+        )
+
     view_state = pdk.ViewState(
         latitude=float(clat),
         longitude=float(clon),
         zoom=16.2,
-        pitch=52,
+        pitch=15 if lod_level == "LoD 0" else 52,
         bearing=-25,
     )
 
@@ -761,10 +2431,11 @@ def build_pydeck_3d_scene(
         map_style="light",
         tooltip={
             "html": (
-                "<b>Objekt {id}</b><br/>"
-                "Etažnost: {floors} et. · Višina: {height_m} m<br/>"
-                "Stanovanja: {units} · Naklon: {slope_deg}°<br/>"
-                "Nezasenčenost: {solar_unshaded_pct} % · Izkop/nasip: {cut_fill_m3} m³"
+                "<b>{id}</b> · {typology}<br/>"
+                "Etažnost: {floors_sl} · Kap / Sleme: {eave_height_m} m / {ridge_height_m} m<br/>"
+                "BTP: {btp_m2} m² · Prostornina: {volume_m3} m³ · Stanovanja: {units}<br/>"
+                "Osončenost: {daily_sun_hours} h/dan ({solar_unshaded_pct} %)<br/>"
+                "Topologija: {topology_status}"
             ),
             "style": {"backgroundColor": "#0F172A", "color": "#FFFFFF", "fontSize": "12px", "borderRadius": "6px"},
         },
@@ -772,16 +2443,19 @@ def build_pydeck_3d_scene(
 
 
 # ---------------------------------------------------------------------------
-# 4. Renderer 2: Plotly True 3D Relief Surface + 3D Extruded Buildings (Mesh3d)
+# 6. Renderer 2: Plotly True 3D Relief Surface + LoD 0 / LoD 1 / LoD 2 Meshes
 # ---------------------------------------------------------------------------
-def _build_extruded_boxes_mesh(
-    buildings: list[dict[str, Any]],
+def _faces_to_mesh3d(
+    faces: list[list[tuple[float, float, float]]],
     ce: float,
     cn: float,
     color_hex: str,
     name: str,
+    *,
+    opacity: float = 0.96,
+    showlegend: bool = True,
 ) -> go.Mesh3d | None:
-    """Batch all extruded rectangular/polygonal buildings into a single fast Plotly Mesh3d trace."""
+    """Triangulate convex 3D polygon faces (EPSG:3794) into a single batched Plotly ``go.Mesh3d`` trace."""
     xs: list[float] = []
     ys: list[float] = []
     zs: list[float] = []
@@ -789,38 +2463,19 @@ def _build_extruded_boxes_mesh(
     jj: list[int] = []
     kk: list[int] = []
 
-    for b in buildings:
-        coords = list(b["poly_d96"].exterior.coords)[:-1]
-        if len(coords) < 3:
+    for face in faces:
+        n = len(face)
+        if n < 3:
             continue
-        z0 = float(b["base_elev_m"]) - 1.0  # slight foundation embed into sloped DEM
-        z1 = float(b["base_elev_m"]) + float(b["height_m"])
-        n = len(coords)
         base_idx = len(xs)
-
-        for x, y in coords:
-            xs.append(float(x) - ce)
-            ys.append(float(y) - cn)
-            zs.append(z0)
-        for x, y in coords:
-            xs.append(float(x) - ce)
-            ys.append(float(y) - cn)
-            zs.append(z1)
-
-        # Side walls
-        for m in range(n):
-            nxt = (m + 1) % n
-            b0, b1 = base_idx + m, base_idx + nxt
-            t0, t1 = base_idx + n + m, base_idx + n + nxt
-            ii.extend([b0, b0])
-            jj.extend([b1, t1])
-            kk.extend([t1, t0])
-
-        # Roof cap (fan triangulation for convex footprints)
+        for px, py, pz in face:
+            xs.append(float(px) - ce)
+            ys.append(float(py) - cn)
+            zs.append(float(pz))
         for m in range(1, n - 1):
-            ii.append(base_idx + n)
-            jj.append(base_idx + n + m)
-            kk.append(base_idx + n + m + 1)
+            ii.append(base_idx)
+            jj.append(base_idx + m)
+            kk.append(base_idx + m + 1)
 
     if not xs:
         return None
@@ -833,11 +2488,37 @@ def _build_extruded_boxes_mesh(
         j=jj,
         k=kk,
         color=color_hex,
-        opacity=0.95,
+        opacity=opacity,
         flatshading=True,
         name=name,
-        lighting=dict(ambient=0.55, diffuse=0.8, specular=0.2, roughness=0.7),
+        showlegend=showlegend,
+        hoverinfo="skip",
+        lighting=dict(ambient=0.58, diffuse=0.82, specular=0.18, roughness=0.68),
     )
+
+
+def _build_extruded_boxes_mesh(
+    buildings: list[dict[str, Any]],
+    ce: float,
+    cn: float,
+    color_hex: str,
+    name: str,
+) -> go.Mesh3d | None:
+    """Batch LoD 1 flat-roofed extruded rectangular/polygonal buildings into a single fast Plotly Mesh3d trace."""
+    faces: list[list[tuple[float, float, float]]] = []
+    for b in buildings:
+        coords = list(b["poly_d96"].exterior.coords)[:-1]
+        if len(coords) < 3:
+            continue
+        z0 = float(b.get("z_pad_m", b["base_elev_m"])) - 1.0
+        z1 = float(b.get("z_pad_m", b["base_elev_m"])) + float(b.get("eave_height_m", b["height_m"]))
+        n = len(coords)
+        for m in range(n):
+            a = coords[m]
+            c2 = coords[(m + 1) % n]
+            faces.append([(a[0], a[1], z0), (c2[0], c2[1], z0), (c2[0], c2[1], z1), (a[0], a[1], z1)])
+        faces.append([(x, y, z1) for x, y in coords])
+    return _faces_to_mesh3d(faces, ce, cn, color_hex, name)
 
 
 def build_plotly_3d_terrain_scene(
@@ -848,15 +2529,19 @@ def build_plotly_3d_terrain_scene(
     mcda_result: dict[str, Any] | None = None,
     color_by: str = "elevation",
     z_exag: float = 1.5,
+    lod_level: str = "LoD 2",
+    selected_building_id: str | None = None,
+    topology_report: dict[str, Any] | None = None,
 ) -> go.Figure:
-    """Build a true 3D Plotly DEM terrain surface (~500 m × 500 m) with 3D extruded buildings directly on real elevations."""
+    """Build a true 3D Plotly DEM terrain surface with LoD 0 / LoD 1 / LoD 2 buildings, error red & selection gold highlights."""
     mg = spatial_bundle["master_grid"]
     ce, cn = gen_bundle["centroid_d96"]
     x_coords = np.asarray(mg["x_coords"], dtype=np.float64)
     y_coords = np.asarray(mg["y_coords"], dtype=np.float64)
     elev_full = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
 
-    half_span = 260.0
+    s_minx, s_miny, s_maxx, s_maxy = gen_bundle["site_poly_d96"].bounds
+    half_span = max(240.0, 0.75 * max(s_maxx - s_minx, s_maxy - s_miny))
     col_idx = np.where((x_coords >= ce - half_span) & (x_coords <= ce + half_span))[0]
     row_idx = np.where((y_coords >= cn - half_span) & (y_coords <= cn + half_span))[0]
     if col_idx.size < 4:
@@ -864,7 +2549,6 @@ def build_plotly_3d_terrain_scene(
     if row_idx.size < 4:
         row_idx = np.arange(elev_full.shape[0])
 
-    # Downsample cleanly to <= 75x75 for silky 60 fps orbiting
     step_r = max(1, int(math.ceil(row_idx.size / 75.0)))
     step_c = max(1, int(math.ceil(col_idx.size / 75.0)))
     r_sub = row_idx[::step_r]
@@ -902,17 +2586,118 @@ def build_plotly_3d_terrain_scene(
     )
 
     concept = gen_bundle["concepts"][concept_key]
-    mesh = _build_extruded_boxes_mesh(
-        concept["proposed_buildings"],
-        ce,
-        cn,
-        concept["spec"]["hex"],
-        concept["spec"]["short_sl"],
-    )
-    if mesh is not None:
-        fig.add_trace(mesh)
+    bldgs = concept["proposed_buildings"]
+    invalid_ids = (topology_report or {}).get("invalid_building_ids") or set()
+    base_hex = concept["spec"]["hex"]
 
-    # Drape site boundary outline onto DEM
+    normal_bldgs = [b for b in bldgs if b["id"] not in invalid_ids and b["id"] != selected_building_id]
+    selected_bldgs = [b for b in bldgs if b["id"] == selected_building_id and b["id"] not in invalid_ids]
+    invalid_bldgs = [b for b in bldgs if b["id"] in invalid_ids]
+
+    if lod_level == "LoD 0":
+        # Flat 2D footprints draped +0.3 m above DEM surface
+        for grp, col_hex, grp_name in (
+            (normal_bldgs, base_hex, f"{concept['spec']['short_sl']} (LoD 0)"),
+            (selected_bldgs, "#F59E0B", "Izbrana stavba"),
+            (invalid_bldgs, "#DC2626", "Topološka napaka"),
+        ):
+            if not grp:
+                continue
+            fp_faces: list[list[tuple[float, float, float]]] = []
+            for b in grp:
+                coords = list(b["poly_d96"].exterior.coords)[:-1]
+                z_fp = float(b.get("z_pad_m", b["base_elev_m"])) + 0.3
+                fp_faces.append([(x, y, z_fp) for x, y in coords])
+            tr = _faces_to_mesh3d(fp_faces, ce, cn, col_hex, grp_name, opacity=0.92)
+            if tr is not None:
+                fig.add_trace(tr)
+
+    elif lod_level == "LoD 1":
+        for grp, col_hex, grp_name in (
+            (normal_bldgs, base_hex, f"{concept['spec']['short_sl']} (LoD 1)"),
+            (selected_bldgs, "#F59E0B", "Izbrana stavba"),
+            (invalid_bldgs, "#DC2626", "Topološka napaka"),
+        ):
+            if not grp:
+                continue
+            tr = _build_extruded_boxes_mesh(grp, ce, cn, col_hex, grp_name)
+            if tr is not None:
+                fig.add_trace(tr)
+
+    else:
+        # LoD 2: Distinct architectural stone walls + terracotta/slate pitched roofs
+        wall_faces_norm: list[list[tuple[float, float, float]]] = []
+        roof_faces_terra: list[list[tuple[float, float, float]]] = []
+        roof_faces_slate: list[list[tuple[float, float, float]]] = []
+        sel_faces: list[list[tuple[float, float, float]]] = []
+        inv_faces: list[list[tuple[float, float, float]]] = []
+
+        for b in bldgs:
+            surf = b.get("lod2_surfaces") or build_lod2_building_geometry(b)
+            w_f = surf.get("WallSurface") or []
+            r_f = surf.get("RoofSurface") or []
+            bid = b["id"]
+            if bid in invalid_ids:
+                inv_faces.extend(w_f)
+                inv_faces.extend(r_f)
+            elif selected_building_id is not None and bid == selected_building_id:
+                sel_faces.extend(w_f)
+                sel_faces.extend(r_f)
+            else:
+                wall_faces_norm.extend(w_f)
+                if b.get("roof_type") in ("gable", "hip") and concept_key == "A":
+                    roof_faces_terra.extend(r_f)
+                else:
+                    roof_faces_slate.extend(r_f)
+
+        for faces_grp, col_hex, g_name in (
+            (wall_faces_norm, "#F1F5F9", "Fasade (LoD 2)"),
+            (roof_faces_terra, "#C2410C", "Strehe — opečne (LoD 2)"),
+            (roof_faces_slate, "#334155", "Strehe — temne / atika (LoD 2)"),
+            (sel_faces, "#F59E0B", "Izbrana stavba"),
+            (inv_faces, "#DC2626", "Topološka napaka"),
+        ):
+            if faces_grp:
+                tr = _faces_to_mesh3d(faces_grp, ce, cn, col_hex, g_name, opacity=0.97)
+                if tr is not None:
+                    fig.add_trace(tr)
+
+    # Interactive semantic hover markers at building roof tops
+    if bldgs:
+        hx, hy, hz, htxt, hcol = [], [], [], [], []
+        for b in bldgs:
+            cpt = b["poly_d96"].centroid
+            hx.append(float(cpt.x) - ce)
+            hy.append(float(cpt.y) - cn)
+            z_top = (
+                float(b.get("z_pad_m", b["base_elev_m"])) + 0.6
+                if lod_level == "LoD 0"
+                else float(b.get("z_pad_m", b["base_elev_m"])) + float(b.get("ridge_height_m", b["height_m"])) + 0.8
+            )
+            hz.append(z_top)
+            rec = get_building_semantic_record(b, topology_report=topology_report, lod_level=lod_level)
+            htxt.append(
+                f"<b>{rec['id']}</b> · {rec['typology_and_roof']}<br>"
+                f"Etaže: {rec['floors_sl']} · Kap / Sleme: {rec['eave_height_m']} / {rec['ridge_height_m']} m<br>"
+                f"BTP: {rec['btp_m2']:.0f} m² · Prostornina: {rec['volume_m3']:.0f} m³ · Stanovanja: {rec['units']}<br>"
+                f"Osončenost: {rec['daily_sun_hours']:.1f} h/dan ({rec['daily_unshaded_pct']:.0f} %)<br>"
+                f"Topologija: {rec['topology_status']}"
+            )
+            hcol.append("#DC2626" if b["id"] in invalid_ids else ("#F59E0B" if b["id"] == selected_building_id else "#0F766E"))
+        fig.add_trace(
+            go.Scatter3d(
+                x=hx,
+                y=hy,
+                z=hz,
+                mode="markers",
+                marker=dict(size=4, color=hcol, opacity=0.85),
+                hovertext=htxt,
+                hovertemplate="%{hovertext}<extra></extra>",
+                name="Semantični vpogled (hover)",
+                showlegend=False,
+            )
+        )
+
     site_coords = list(gen_bundle["site_poly_d96"].exterior.coords)
     bx = [float(p[0]) - ce for p in site_coords]
     by = [float(p[1]) - cn for p in site_coords]
@@ -924,7 +2709,7 @@ def build_plotly_3d_terrain_scene(
             z=bz,
             mode="lines",
             line=dict(color="#0F766E", width=4),
-            name="Meja kandidatnega območja",
+            name="Meja območja zasnove",
         )
     )
 
@@ -950,10 +2735,282 @@ def build_plotly_3d_terrain_scene(
 
 
 # ---------------------------------------------------------------------------
-# 5. GeoJSON Export & Full Parts 1–4 Technical Report Synthesis
+# 7. Thesis-Ready 2D Geodetic Terrain Cross-Section & Hourly Solar Curve
+# ---------------------------------------------------------------------------
+def build_terrain_cross_section_figure(
+    concept: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    axis: str = "steepest",
+) -> go.Figure:
+    """Build a 2D geodetic terrain cross-section showing original DEM, leveled building pads, Cut (red), Fill (blue), and buildings."""
+    mg = spatial_bundle["master_grid"]
+    rasters = spatial_bundle.get("rasters") or {}
+    elev_arr = np.asarray(rasters["elevation_m"].values, dtype=np.float32)
+    interp, fallback_z = _build_dem_interpolator(elev_arr, mg)
+
+    bldgs = concept.get("proposed_buildings") or []
+    site_poly: Polygon | None = concept.get("site_poly_d96")
+    if site_poly is not None:
+        cx, cy = float(site_poly.centroid.x), float(site_poly.centroid.y)
+        minx, miny, maxx, maxy = site_poly.bounds
+        span = max(80.0, math.hypot(maxx - minx, maxy - miny) * 0.65)
+    elif bldgs:
+        u_b = unary_union([b["poly_d96"] for b in bldgs])
+        cx, cy = float(u_b.centroid.x), float(u_b.centroid.y)
+        minx, miny, maxx, maxy = u_b.bounds
+        span = max(80.0, math.hypot(maxx - minx, maxy - miny) * 0.75)
+    else:
+        cx, cy = float(mg["center_e"]), float(mg["center_n"])
+        span = 100.0
+
+    # Determine transect unit vector (dx, dy)
+    if axis == "ew":
+        ux, uy = 1.0, 0.0
+        axis_label = "Prečni prerez (Z–V)"
+    else:
+        # Compute local DEM gradient around site centroid to find steepest slope direction (padnica)
+        h_d = max(15.0, float(mg["resolution_m"]))
+        z_e = float(_sample_dem_points(interp, np.array([cx + h_d]), np.array([cy]), fallback_z)[0])
+        z_w = float(_sample_dem_points(interp, np.array([cx - h_d]), np.array([cy]), fallback_z)[0])
+        z_n = float(_sample_dem_points(interp, np.array([cx]), np.array([cy + h_d]), fallback_z)[0])
+        z_s = float(_sample_dem_points(interp, np.array([cx]), np.array([cy - h_d]), fallback_z)[0])
+        gx = (z_e - z_w) / (2.0 * h_d)
+        gy = (z_n - z_s) / (2.0 * h_d)
+        gmag = math.hypot(gx, gy)
+        if gmag > 1e-4:
+            # Slice uphill -> downhill (high to low) or low to high cleanly
+            ux, uy = gx / gmag, gy / gmag
+        else:
+            ux, uy = 0.0, 1.0
+        axis_label = "Glavna padnica (smer največjega naklona)"
+
+    # Optimize lateral offset slightly so the transect passes through the maximum number of buildings
+    nx, ny = -uy, ux
+    best_offset = 0.0
+    best_hits = -1
+    if bldgs:
+        for off in np.linspace(-min(35.0, span * 0.35), min(35.0, span * 0.35), 15):
+            ocx, ocy = cx + nx * float(off), cy + ny * float(off)
+            cand_line = LineString([(ocx - ux * span, ocy - uy * span), (ocx + ux * span, ocy + uy * span)])
+            hits = sum(1 for b in bldgs if cand_line.intersects(b["poly_d96"]))
+            if hits > best_hits:
+                best_hits = hits
+                best_offset = float(off)
+
+    tcx = cx + nx * best_offset
+    tcy = cy + ny * best_offset
+    p0 = (tcx - ux * span, tcy - uy * span)
+    p1 = (tcx + ux * span, tcy + uy * span)
+    transect_len = 2.0 * span
+    transect_line = LineString([p0, p1])
+
+    # Sample 180 points along transect
+    n_pts = 180
+    s_vals = np.linspace(0.0, transect_len, n_pts, dtype=np.float64)
+    xs = p0[0] + ux * s_vals
+    ys = p0[1] + uy * s_vals
+    z_terr = _sample_dem_points(interp, xs, ys, fallback_z)
+
+    fig = go.Figure()
+
+    # Original DEM terrain line
+    fig.add_trace(
+        go.Scatter(
+            x=s_vals,
+            y=z_terr,
+            mode="lines",
+            line=dict(color="#1E293B", width=2.2, dash="dash"),
+            name="Izvorni teren (DMR)",
+            hovertemplate="Razdalja: %{x:.1f} m<br>Teren: %{y:.2f} m n.m.<extra></extra>",
+        )
+    )
+
+    # Intersect buildings along transect and draw Cut (red), Fill (blue), Pad, and Building silhouettes
+    cut_legend_shown = False
+    fill_legend_shown = False
+    bldg_legend_shown = False
+    pad_legend_shown = False
+    bldg_hex = concept["spec"]["hex"]
+
+    for b in bldgs:
+        bp: Polygon = b["poly_d96"]
+        inter = transect_line.intersection(bp.buffer(0.6))
+        if inter.is_empty:
+            continue
+        segs = [inter] if inter.geom_type == "LineString" else (
+            [g for g in inter.geoms if g.geom_type == "LineString"] if hasattr(inter, "geoms") else []
+        )
+        for seg in segs:
+            if seg.length < 1.5:
+                continue
+            c0, c1 = seg.coords[0], seg.coords[-1]
+            s0 = (c0[0] - p0[0]) * ux + (c0[1] - p0[1]) * uy
+            s1 = (c1[0] - p0[0]) * ux + (c1[1] - p0[1]) * uy
+            if s1 < s0:
+                s0, s1 = s1, s0
+
+            s_seg = np.linspace(s0, s1, 24, dtype=np.float64)
+            x_seg = p0[0] + ux * s_seg
+            y_seg = p0[1] + uy * s_seg
+            z_seg = _sample_dem_points(interp, x_seg, y_seg, fallback_z)
+            z_pad = float(b.get("z_pad_m", b["base_elev_m"]))
+            z_roof = z_pad + float(b["height_m"])
+
+            # Cut fill polygon (where terrain > z_pad -> Red)
+            z_cut_top = np.maximum(z_seg, z_pad)
+            if float(np.max(z_cut_top - z_pad)) > 0.03:
+                poly_x = np.concatenate([s_seg, s_seg[::-1]])
+                poly_y = np.concatenate([z_cut_top, np.full_like(s_seg, z_pad)])
+                fig.add_trace(
+                    go.Scatter(
+                        x=poly_x,
+                        y=poly_y,
+                        fill="toself",
+                        fillcolor="rgba(239, 68, 68, 0.45)",
+                        line=dict(color="rgba(239, 68, 68, 0.85)", width=0.8),
+                        mode="lines",
+                        name="Izkop (Cut)",
+                        legendgroup="cut",
+                        showlegend=not cut_legend_shown,
+                        hoverinfo="skip",
+                    )
+                )
+                cut_legend_shown = True
+
+            # Fill polygon (where terrain < z_pad -> Blue)
+            z_fill_bot = np.minimum(z_seg, z_pad)
+            if float(np.max(z_pad - z_fill_bot)) > 0.03:
+                poly_x = np.concatenate([s_seg, s_seg[::-1]])
+                poly_y = np.concatenate([np.full_like(s_seg, z_pad), z_fill_bot[::-1]])
+                fig.add_trace(
+                    go.Scatter(
+                        x=poly_x,
+                        y=poly_y,
+                        fill="toself",
+                        fillcolor="rgba(59, 130, 246, 0.45)",
+                        line=dict(color="rgba(59, 130, 246, 0.85)", width=0.8),
+                        mode="lines",
+                        name="Nasip (Fill)",
+                        legendgroup="fill",
+                        showlegend=not fill_legend_shown,
+                        hoverinfo="skip",
+                    )
+                )
+                fill_legend_shown = True
+
+            # Building architectural silhouette (z_pad -> z_roof)
+            fig.add_trace(
+                go.Scatter(
+                    x=[s0, s1, s1, s0, s0],
+                    y=[z_pad, z_pad, z_roof, z_roof, z_pad],
+                    fill="toself",
+                    fillcolor=bldg_hex,
+                    opacity=0.28,
+                    line=dict(color=bldg_hex, width=1.8),
+                    mode="lines",
+                    name="Predlagane stavbe",
+                    legendgroup="bldgs",
+                    showlegend=not bldg_legend_shown,
+                    hovertemplate=(
+                        f"<b>Objekt {b['id']}</b><br>"
+                        f"Kota platoja: {z_pad:.2f} m n.m.<br>"
+                        f"Višina: {b['height_m']:.1f} m ({b['floors']} et.)<br>"
+                        f"Izkop: {b.get('cut_m3', 0):.0f} m³ · Nasip: {b.get('fill_m3', 0):.0f} m³"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+            bldg_legend_shown = True
+
+            # Solid teal leveled pad line
+            fig.add_trace(
+                go.Scatter(
+                    x=[s0, s1],
+                    y=[z_pad, z_pad],
+                    mode="lines",
+                    line=dict(color="#0F766E", width=3.0),
+                    name="Niveliran plato",
+                    legendgroup="pad",
+                    showlegend=not pad_legend_shown,
+                    hoverinfo="skip",
+                )
+            )
+            pad_legend_shown = True
+
+    ew = concept.get("earthwork_balance") or {}
+    cut_tot = float(ew.get("cut_m3", 0.0))
+    fill_tot = float(ew.get("fill_m3", 0.0))
+    net_tot = cut_tot - fill_tot
+    summary_txt = f"Izkop: {cut_tot:,.0f} m³ · Nasip: {fill_tot:,.0f} m³ · Bilanca: {net_tot:+,.0f} m³"
+
+    fig.update_layout(
+        title=dict(
+            text=f"2D Geodetski prerez terena — {axis_label}<br><sup>{summary_txt}</sup>",
+            font=dict(size=13, color="#0F172A"),
+        ),
+        height=340,
+        margin=dict(l=15, r=15, t=58, b=35),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+        xaxis=dict(title="Razdalja vzdolž prereza [m]", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Nadmorska višina [m n.m.]", gridcolor="#E2E8F0"),
+        legend=dict(orientation="h", y=-0.22, x=0.0, font=dict(size=11)),
+    )
+    return fig
+
+
+def build_hourly_solar_curve_figure(eval_bundle: dict[str, Any]) -> go.Figure:
+    """Build a crisp Plotly curve showing hourly unshaded sunlight (%) across daylight hours (06:00–19:00) for A, B, C."""
+    season_lbl = SEASON_SPECS.get(eval_bundle.get("season", "winter"), {}).get("label_sl", "Zima")
+    fig = go.Figure()
+    for ck in ("A", "B", "C"):
+        ev = eval_bundle["evaluations"][ck]
+        prof = ev.get("hourly_profile") or []
+        if not prof:
+            continue
+        spec = CONCEPT_SPECS[ck]
+        hrs = [p["hour_label"] for p in prof]
+        vals = [p["unshaded_pct"] for p in prof]
+        alts = [p["sun_alt_deg"] for p in prof]
+        fig.add_trace(
+            go.Scatter(
+                x=hrs,
+                y=vals,
+                mode="lines+markers",
+                name=f"{spec['short_sl']} ({ev['daily_sun_hours']:.1f} h)",
+                line=dict(color=spec["hex"], width=2.6),
+                marker=dict(size=6),
+                customdata=alts,
+                hovertemplate=(
+                    f"<b>{spec['short_sl']}</b><br>"
+                    "Ura: %{x}<br>"
+                    "Nezasenčenost: %{y:.1f} %<br>"
+                    "Višina sonca: %{customdata:.1f}°<extra></extra>"
+                ),
+            )
+        )
+
+    fig.update_layout(
+        title=dict(
+            text=f"Urni potek osončenosti skozi dan — {season_lbl}<br><sup>Sence sosednjih objektov + horizont reliefa (DMR)</sup>",
+            font=dict(size=13, color="#0F172A"),
+        ),
+        height=340,
+        margin=dict(l=15, r=15, t=58, b=35),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+        xaxis=dict(title="Sončna ura dneva", gridcolor="#E2E8F0"),
+        yaxis=dict(title="Nezasenčenost [%]", range=[0, 106], gridcolor="#E2E8F0"),
+        legend=dict(orientation="h", y=-0.22, x=0.0, font=dict(size=11)),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 8. GeoJSON Export & Full Parts 1–4 Technical Report Synthesis
 # ---------------------------------------------------------------------------
 def export_concept_geojson(gen_bundle: dict[str, Any], concept_key: str = "A") -> bytes:
-    """Export proposed buildings, roads, green spaces, and site boundary as WGS84 GeoJSON bytes."""
+    """Export proposed buildings, roads, parking bays, green spaces, and site boundary as WGS84 GeoJSON bytes."""
     concept = gen_bundle["concepts"][concept_key]
     features: list[dict[str, Any]] = [
         {
@@ -975,14 +3032,17 @@ def export_concept_geojson(gen_bundle: dict[str, Any], concept_key: str = "A") -
                     "floors": b["floors"],
                     "units": b["units"],
                     "btp_m2": b["btp_m2"],
-                    "base_elev_m": b["base_elev_m"],
+                    "z_pad_m": b.get("z_pad_m", b["base_elev_m"]),
                     "slope_deg": b["slope_deg"],
-                    "cut_fill_m3": b["cut_fill_m3"],
+                    "cut_m3": b.get("cut_m3", 0.0),
+                    "fill_m3": b.get("fill_m3", 0.0),
+                    "net_balance_m3": b.get("net_balance_m3", 0.0),
+                    "daily_sun_hours": b.get("daily_sun_hours", 0.0),
                     "solar_unshaded_pct": b["solar_unshaded_pct"],
                 },
             }
         )
-    for r in concept["proposed_roads"]:
+    for r in concept.get("proposed_roads", []):
         features.append(
             {
                 "type": "Feature",
@@ -990,7 +3050,15 @@ def export_concept_geojson(gen_bundle: dict[str, Any], concept_key: str = "A") -
                 "properties": {"layer": "proposed_road", "area_m2": r["area_m2"]},
             }
         )
-    for g in concept["proposed_green_spaces"]:
+    for pk in concept.get("proposed_parking", []):
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [pk["polygon_wgs84"]]},
+                "properties": {"layer": "proposed_parking", "area_m2": pk["area_m2"]},
+            }
+        )
+    for g in concept.get("proposed_green_spaces", []):
         features.append(
             {
                 "type": "Feature",
@@ -1007,54 +3075,91 @@ def build_full_technical_report_md(
     opn_result: dict[str, Any] | None = None,
     model_3d_gen: dict[str, Any] | None = None,
     model_3d_eval: dict[str, Any] | None = None,
+    *,
+    sensitivity_result: dict[str, Any] | None = None,
+    topology_report: dict[str, Any] | None = None,
+    benchmark_result: dict[str, Any] | None = None,
+    cityjson_validation: dict[str, Any] | None = None,
+    lod_level: str = "LoD 2",
 ) -> str:
-    """Synthesize Parts 1–4 into a clean, report-ready Slovenian Markdown document."""
+    """Synthesize all Geoinformatics II modules into a complete, report-ready Slovenian Markdown document."""
     mg = spatial_bundle["master_grid"]
     st = spatial_bundle.get("stats") or {}
+    prov = spatial_bundle.get("data_provenance") or {}
     lines = [
         f"# GeoNaselje 3D — Celovito tehnično poročilo ({mg['municipality_label']})",
         f"*Datum izdelave: {date.today().isoformat()} · Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {mg['resolution_m']:.0f} m*",
         "",
-        "## 1. Območje analize in prostorski podatki",
+        "## 1. Območje analize in izvor prostorskih podatkov",
         f"- **Občina / lokacija:** {mg['municipality_label']} ({mg['mode_label_sl']})",
         f"- **Površina območja:** {st.get('area_ha', 0):.1f} ha",
         f"- **Model reliefa (DMR):** {spatial_bundle.get('dem_source')}",
         f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
         f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
-        "",
     ]
+    if prov:
+        lines.append("")
+        lines.append("### Pregled zanesljivosti slojev (Uradni vs. Približek)")
+        for pk, pv in prov.items():
+            if isinstance(pv, dict):
+                badge = "🟢 Uradni podatek" if pv.get("status") == "official" else "🟡 Približek (odprti vir)"
+                lines.append(f"- **{pk.upper()}:** {badge} — {pv.get('source_label', '')}")
+    lines.append("")
 
     if mcda_result:
         s = mcda_result["summary"]
+        wpct = mcda_result.get("weights_pct") or {}
+        w_str = ", ".join(f"{k}: {v:.0f} %" for k, v in wpct.items())
         lines.extend(
             [
-                "## 2. Večkriterijska analiza primernosti (MCDA)",
+                "## 2. Večkriterijska analiza primernosti (MCDA) in občutljivost",
                 f"- **Najprimernejše (Razred 5, ≥80):** {s['class5_ha']:.1f} ha ({s['class5_pct']:.1f} %)",
                 f"- **Zelo primerno (Razred 4, 65–80):** {s['class4_ha']:.1f} ha ({s['class4_pct']:.1f} %)",
                 f"- **Izključeno (trde omejitve):** {s['excluded_ha']:.1f} ha ({s['excluded_pct']:.1f} %)",
                 f"- **Povprečna ocena primernosti:** {s['mean_score']:.1f} / 100",
+                *([f"- **Uteži kriterijev:** {w_str}"] if w_str else []),
                 "",
             ]
         )
         if mcda_result.get("candidate_sites"):
-            lines.append("### Top kandidatna območja")
+            lines.append("### Top 5 kandidatnih območij")
             for c in mcda_result["candidate_sites"][:5]:
+                loc_h = c.get("location_hint") or ""
                 lines.append(
-                    f"- **{c['label']}:** {c['area_ha']:.2f} ha, ocena {c['mean_score']:.1f}/100, "
+                    f"- **{c['label']}** ({loc_h}): {c['area_ha']:.2f} ha, ocena {c['mean_score']:.1f}/100, "
                     f"naklon {c.get('mean_slope_deg')}°, osončenost {c.get('mean_solar_index')}/100"
                 )
             lines.append("")
+        if isinstance(sensitivity_result, dict) and sensitivity_result.get("n_scenarios"):
+            c5_rng = sensitivity_result.get("class5_area_range_ha") or (0.0, 0.0)
+            c5_min = float(c5_rng[0]) if len(c5_rng) >= 1 else 0.0
+            c5_max = float(c5_rng[1]) if len(c5_rng) >= 2 else c5_min
+            top_c = sensitivity_result.get("most_influential_criterion") or "—"
+            if isinstance(top_c, dict):
+                top_c = top_c.get("label_sl") or top_c.get("criterion") or "—"
+            lines.extend(
+                [
+                    "### Analiza občutljivosti MCDA (OAT ±20 % + scenariji)",
+                    f"- **Število testiranih scenarijev:** {sensitivity_result.get('n_scenarios', 18)}",
+                    f"- **Stabilnost zmagovalca (#1):** {float(sensitivity_result.get('top1_stability_pct', 0.0)):.1f} %",
+                    f"- **Najbolj vpliven kriterij:** {top_c}",
+                    f"- **Razpon površine Razreda 5:** {c5_min:.1f} – {c5_max:.1f} ha",
+                    "",
+                ]
+            )
 
     if opn_result:
         m = opn_result["metrics"]
+        causes = [c for c in (opn_result.get("conflict_causes") or []) if c.get("area_ha", 0) > 0]
+        causes_str = ", ".join(f"{c['vzrok']} ({c['area_ha']:.1f} ha)" for c in causes[:4]) or "ni izrazitih konfliktov"
         lines.extend(
             [
                 "## 3. Primerjava z občinskim prostorskim načrtom (OPN)",
                 f"- **Vir OPN:** {opn_result['opn_source_label']}",
                 f"- **Skladno (OPN + Model):** {m['concordant_ha']:.1f} ha (potrjenost OPN: {m['opn_validated_pct']:.1f} %)",
                 f"- **Neizkoriščen potencial:** {m['potential_ha']:.1f} ha",
-                f"- **Konflikt / odstopanje:** {m['conflict_ha']:.1f} ha",
-                f"- **Indeks prekrivanja (IoU):** {m['jaccard_iou_pct']:.1f} %",
+                f"- **Konflikt / odstopanje:** {m['conflict_ha']:.1f} ha (vzroki: {causes_str})",
+                f"- **Indeks prekrivanja (IoU / Jaccard):** {m['jaccard_iou_pct']:.1f} %",
                 "",
             ]
         )
@@ -1062,20 +3167,719 @@ def build_full_technical_report_md(
     if model_3d_gen and model_3d_eval:
         lines.extend(
             [
-                f"## 4. 3D zasnova stanovanjskega naselja ({model_3d_gen['site_label']}, {model_3d_gen['site_area_ha']:.2f} ha)",
+                f"## 4. 3D zasnova stanovanjskega naselja ({model_3d_gen['site_label']}, {model_3d_gen['site_area_ha']:.2f} ha, {lod_level})",
                 f"- **Sezona senčenja:** {SEASON_SPECS.get(model_3d_eval['season'], {}).get('label_sl', model_3d_eval['season'])}",
                 "",
-                "| Zasnova | Stanovanja | BTP [m²] | FZ | FI | FZP [%] | Izkop/Nasip [m³] | Osončenost [%] | Skupna ocena |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| Zasnova | Stanovanja (cilj) | Parkirišča [PM] | FZ | FI | FZP [%] | Izkop [m³] | Nasip [m³] | Bilanca [m³] | Sonce [h/dan] | Ocena |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for ck in ("A", "B", "C"):
+            if ck not in model_3d_eval.get("evaluations", {}):
+                continue
             ev = model_3d_eval["evaluations"][ck]
             lines.append(
-                f"| {ev['name_sl']} | {ev['n_units']} | {ev['total_btp_m2']:.0f} | {ev['fz']:.3f} | "
-                f"{ev['fi']:.2f} | {ev['fzp_pct']:.1f} | {ev['total_cut_fill_m3']:.0f} | "
-                f"{ev['unshaded_pct']:.1f} | **{ev['composite_score']:.1f}** |"
+                f"| {ev['name_sl']} | {ev['n_units']} ({ev['target_units']}) | {ev['total_parking_spaces']} | "
+                f"{ev['fz']:.3f} | {ev['fi']:.2f} | {ev['fzp_pct']:.1f} | {ev['cut_m3']:.0f} | "
+                f"{ev['fill_m3']:.0f} | {ev['net_balance_m3']:+.0f} | {ev['daily_sun_hours']:.1f} h | **{ev['composite_score']:.1f}** |"
             )
         lines.extend(["", f"**Priporočilo:** {model_3d_eval['recommended_reason_sl']}", ""])
 
+        if topology_report:
+            lines.extend(
+                [
+                    "### Topološka kontrola 3D zasnove (5 pravil)",
+                    f"- **Skupna skladnost:** {topology_report['valid_count']} / {topology_report['total_buildings']} stavb ({topology_report['pass_rate_pct']:.1f} %)",
+                ]
+            )
+            for rk, rinfo in (topology_report.get("rule_summary") or {}).items():
+                st_txt = "✅ Skladno" if rinfo["passed"] else f"❌ {rinfo['fail_count']} napak"
+                lines.append(f"- **{rinfo['label_sl']}:** {st_txt}")
+            lines.append("")
+
+    if benchmark_result and benchmark_result.get("records"):
+        lines.extend(
+            [
+                "## 5. Dokaz dodane vrednosti 3D-modeliranja (2D MCDA vs. 3D rang Top 5)",
+                benchmark_result.get("benchmark_summary_sl", ""),
+                "",
+                "| Lokacija | 2D rang | 3D rang | Premik | 2D ocena | 3D ocena | Stanovanja | Sonce [h/dan] | Izkop [m³] | Nasip [m³] |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for rec in benchmark_result["records"]:
+            sh = rec["rank_shift"]
+            sh_s = f"+{sh}" if sh > 0 else str(sh)
+            lines.append(
+                f"| #{rec['rank_2d']} ({rec['location_hint']}) | {rec['rank_2d']} | {rec['rank_3d']} | {sh_s} | "
+                f"{rec['mcda_score_2d']:.1f} | {rec['score_3d']:.1f} | {rec['achieved_units']}/{rec['target_units']} | "
+                f"{rec['daily_sun_hours']:.1f} | {rec['cut_m3']:.0f} | {rec['fill_m3']:.0f} |"
+            )
+        lines.append("")
+
+    if cityjson_validation:
+        st_cj = "✅ Veljaven" if cityjson_validation.get("is_valid") else "⚠️ Opozorila"
+        lines.extend(
+            [
+                "## 6. Standard interoperabilnosti — CityJSON v2.0",
+                f"- **Status validacije:** {st_cj}",
+                f"- **Koordinatni sistem:** `EPSG:3794 (D96/TM)` (`transform.scale = [0.001, 0.001, 0.001]`)",
+                f"- **Raven podrobnosti (LoD):** {cityjson_validation.get('lod', lod_level)}",
+                f"- **Objekti:** {cityjson_validation.get('n_city_objects', 0)} ({cityjson_validation.get('n_buildings', 0)} stavb)",
+                f"- **Kvantizirana oglišča:** {cityjson_validation.get('n_vertices', 0)}",
+                f"- **Semantične ploskve (`GroundSurface`, `WallSurface`, `RoofSurface`):** {cityjson_validation.get('n_semantic_surfaces', 0)}",
+                "- **Interoperabilnost:** neposredna podpora v [ninja.cityjson.org](https://ninja.cityjson.org/) in QGIS (CityJSON Loader).",
+                "",
+            ]
+        )
+
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 9. 3D Multi-Site Benchmark Across Top-5 MCDA Locations (2D MCDA vs. 3D Reality)
+# ---------------------------------------------------------------------------
+def benchmark_top5_sites_in_3d(
+    candidates: list[dict[str, Any]],
+    spatial_bundle: dict[str, Any],
+    concept_key: str = "A",
+    params: SettlementDesignParams | dict[str, Any] | None = None,
+    *,
+    season: str = "winter",
+    mcda_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the EXACT same concept & SettlementDesignParams across up to Top-5 MCDA sites and compare 2D vs. 3D ranks."""
+    p_base = coerce_design_params(params)
+    p_base.is_custom_polygon = False
+    ckey = concept_key if concept_key in CONCEPT_SPECS else "A"
+    sites = list(candidates or [])[:5]
+
+    raw_records: list[dict[str, Any]] = []
+    for idx, site in enumerate(sites, start=1):
+        rank_2d = int(site.get("rank", idx))
+        gen_s = generate_settlement_concepts(
+            site,
+            spatial_bundle,
+            params=p_base,
+            mcda_result=mcda_result,
+            only_concepts=(ckey,),
+        )
+        eval_s = evaluate_settlement_concepts(gen_s, spatial_bundle, season=season, hour=12.0)
+        concept_s = gen_s["concepts"][ckey]
+        ev_s = eval_s["evaluations"][ckey]
+        topo_s = run_topological_validation(
+            concept_s,
+            site,
+            spatial_bundle,
+            p_base,
+            existing_buildings=gen_s.get("existing_buildings"),
+        )
+
+        achieved_u = int(ev_s["achieved_units"])
+        target_u = int(ev_s["target_units"])
+        fulfill_pct = min(100.0, (achieved_u / max(1, target_u)) * 100.0)
+        unsh_pct = float(ev_s["daily_unshaded_pct"])
+        sun_h = float(ev_s["daily_sun_hours"])
+        cut_m3 = float(ev_s["cut_m3"])
+        fill_m3 = float(ev_s["fill_m3"])
+        net_m3 = float(ev_s["net_balance_m3"])
+        ew_per_unit = (cut_m3 + fill_m3) / max(1, achieved_u)
+        fzp_pct = float(ev_s["fzp_pct"])
+        topo_pct = float(topo_s["pass_rate_pct"])
+
+        # Transparent 3D composite score (0–100):
+        # 25% Target Unit Fulfillment + 25% Hourly Solar + 25% Low Earthwork/unit + 15% FZP + 10% Topology
+        earthwork_score = float(np.clip(100.0 - ew_per_unit * 0.45, 0.0, 100.0))
+        fzp_score = float(np.clip((fzp_pct / 75.0) * 100.0, 0.0, 100.0))
+        score_3d = round(
+            0.25 * fulfill_pct
+            + 0.25 * unsh_pct
+            + 0.25 * earthwork_score
+            + 0.15 * fzp_score
+            + 0.10 * topo_pct,
+            1,
+        )
+
+        raw_records.append(
+            {
+                "site_info": site,
+                "label": str(site.get("label") or f"Kandidatno območje #{rank_2d}"),
+                "location_hint": str(site.get("location_hint") or "—"),
+                "rank_2d": rank_2d,
+                "mcda_score_2d": round(float(site.get("mean_score", 0.0)), 1),
+                "site_slope_2d_deg": round(float(site.get("mean_slope_deg", ev_s["mean_building_slope_deg"])), 1),
+                "site_area_ha": round(float(gen_s["site_area_ha"]), 2),
+                "achieved_units": achieved_u,
+                "target_units": target_u,
+                "target_fulfillment_pct": round(fulfill_pct, 1),
+                "limiting_factor": str(ev_s.get("limiting_factor", "")),
+                "daily_sun_hours": round(sun_h, 2),
+                "daily_unshaded_pct": round(unsh_pct, 1),
+                "cut_m3": round(cut_m3, 1),
+                "fill_m3": round(fill_m3, 1),
+                "net_balance_m3": round(net_m3, 1),
+                "earthwork_per_unit_m3": round(ew_per_unit, 1),
+                "fzp_pct": round(fzp_pct, 1),
+                "total_parking_spaces": int(ev_s["total_parking_spaces"]),
+                "topo_pass_rate_pct": round(topo_pct, 1),
+                "score_3d": score_3d,
+            }
+        )
+
+    # Sort by score_3d descending to assign rank_3d (1..N)
+    sorted_by_3d = sorted(raw_records, key=lambda r: (r["score_3d"], r["mcda_score_2d"]), reverse=True)
+    for r3, rec in enumerate(sorted_by_3d, start=1):
+        rec["rank_3d"] = r3
+        rec["rank_shift"] = int(rec["rank_2d"] - r3)
+
+    # Keep table ordered by 3D rank for clarity
+    table_rows: list[dict[str, Any]] = []
+    for rec in sorted_by_3d:
+        sh = rec["rank_shift"]
+        shift_str = f"▲ +{sh}" if sh > 0 else (f"▼ {sh}" if sh < 0 else "＝ 0")
+        table_rows.append(
+            {
+                "Lokacija": f"#{rec['rank_2d']}",
+                "Lega": rec["location_hint"],
+                "2D MCDA rang": rec["rank_2d"],
+                "3D rang": rec["rank_3d"],
+                "Premik": shift_str,
+                "2D ocena": rec["mcda_score_2d"],
+                "3D ocena": rec["score_3d"],
+                "Stanovanja (dos./cilj)": f"{rec['achieved_units']} / {rec['target_units']}",
+                "Sonce [h/dan]": f"{rec['daily_sun_hours']:.1f} h ({rec['daily_unshaded_pct']:.0f} %)",
+                "Izkop [m³]": int(round(rec["cut_m3"])),
+                "Nasip [m³]": int(round(rec["fill_m3"])),
+                "FZP [%]": rec["fzp_pct"],
+                "Topologija [%]": rec["topo_pass_rate_pct"],
+            }
+        )
+
+    # Build automatic Slovenian analytical verdict
+    winner_3d = sorted_by_3d[0] if sorted_by_3d else None
+    site_2d_1 = next((r for r in raw_records if r["rank_2d"] == 1), raw_records[0] if raw_records else None)
+    rank_changed = bool(winner_3d and site_2d_1 and winner_3d["rank_2d"] != site_2d_1["rank_2d"])
+
+    if winner_3d is None or site_2d_1 is None:
+        summary_sl = "Ni najdenih kandidatnih območij za 3D primerjavo."
+    elif not rank_changed:
+        summary_sl = (
+            f"**2D zmagovalec (#1, {site_2d_1['location_hint']}) je potrdil 1. mesto tudi po 3D postavitvi naselja** "
+            f"(2D ocena **{site_2d_1['mcda_score_2d']:.1f}** → 3D ocena **{site_2d_1['score_3d']:.1f}/100**): "
+            f"dosega **{site_2d_1['achieved_units']}/{site_2d_1['target_units']}** stanovanj, "
+            f"**{site_2d_1['daily_sun_hours']:.1f} h/dan** sonca (**{site_2d_1['daily_unshaded_pct']:.0f} %** nezasenčenosti), "
+            f"**{site_2d_1['earthwork_per_unit_m3']:.1f} m³/stan.** zemeljskih del in **{site_2d_1['fzp_pct']:.1f} %** zelenih površin (FZP)."
+        )
+    else:
+        reasons: list[str] = []
+        if site_2d_1["earthwork_per_unit_m3"] > winner_3d["earthwork_per_unit_m3"] + 5.0:
+            reasons.append(
+                f"večjih zemeljskih del ({site_2d_1['earthwork_per_unit_m3']:.1f} vs. {winner_3d['earthwork_per_unit_m3']:.1f} m³/stan.)"
+            )
+        if site_2d_1["daily_unshaded_pct"] < winner_3d["daily_unshaded_pct"] - 3.0:
+            reasons.append(
+                f"močnejšega medsebojnega/reliefnega senčenja ({site_2d_1['daily_unshaded_pct']:.0f} % vs. {winner_3d['daily_unshaded_pct']:.0f} % nezasenčenosti)"
+            )
+        if site_2d_1["achieved_units"] < winner_3d["achieved_units"]:
+            reasons.append(
+                f"manjše dosežene kapacitete ({site_2d_1['achieved_units']}/{site_2d_1['target_units']} vs. {winner_3d['achieved_units']}/{winner_3d['target_units']} stanovanj)"
+            )
+        if site_2d_1["topo_pass_rate_pct"] < winner_3d["topo_pass_rate_pct"] - 1.0:
+            reasons.append(
+                f"nižje topološke skladnosti ({site_2d_1['topo_pass_rate_pct']:.0f} % vs. {winner_3d['topo_pass_rate_pct']:.0f} %)"
+            )
+        reason_join = ", ".join(reasons) if reasons else "boljšega skupnega ravnovesja med osončenostjo, reliefom in zelenimi površinami"
+        summary_sl = (
+            f"**Preobrat po 3D postavitvi!** Lokacija **#1** po 2D MCDA ({site_2d_1['location_hint']}, 2D ocena {site_2d_1['mcda_score_2d']:.1f}) "
+            f"je v 3D realnosti zdrsnila na **#{site_2d_1['rank_3d']} mesto** (3D ocena **{site_2d_1['score_3d']:.1f}**), "
+            f"prehitela pa jo je lokacija **#{winner_3d['rank_2d']}** ({winner_3d['location_hint']}, 3D ocena **{winner_3d['score_3d']:.1f}/100**, "
+            f"premik **+{winner_3d['rank_shift']}**) zaradi {reason_join}."
+        )
+
+    return {
+        "concept_key": ckey,
+        "season": season,
+        "records": sorted_by_3d,
+        "comparison_df": pd.DataFrame(table_rows),
+        "winner_3d": winner_3d,
+        "winner_2d": site_2d_1,
+        "rank_changed": rank_changed,
+        "benchmark_summary_sl": summary_sl,
+    }
+
+
+def build_benchmark_rank_chart(bench_res: dict[str, Any]) -> go.Figure:
+    """Grouped bar chart comparing 2D MCDA score vs. 3D post-placement score across Top-5 candidate sites."""
+    recs = sorted(bench_res.get("records") or [], key=lambda r: r["rank_2d"])
+    labels = [f"#{r['rank_2d']} (3D: #{r['rank_3d']})" for r in recs]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="2D MCDA ocena (0–100)",
+            x=labels,
+            y=[r["mcda_score_2d"] for r in recs],
+            marker_color="#94A3B8",
+            text=[f"{r['mcda_score_2d']:.1f}" for r in recs],
+            textposition="auto",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            name="3D ocena po postavitvi (0–100)",
+            x=labels,
+            y=[r["score_3d"] for r in recs],
+            marker_color="#0F766E",
+            text=[f"{r['score_3d']:.1f}" for r in recs],
+            textposition="auto",
+        )
+    )
+    fig.update_layout(
+        barmode="group",
+        title=dict(text="2D MCDA ocena vs. 3D ocena zasnove (Top 5 lokacij)", font=dict(size=13, color="#0F172A")),
+        height=310,
+        margin=dict(l=12, r=12, t=42, b=28),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+        yaxis=dict(range=[0, 108], title="Ocena (0–100)", gridcolor="#E2E8F0"),
+        legend=dict(orientation="h", y=1.10, x=0.0),
+    )
+    return fig
+
+
+def build_benchmark_earthwork_solar_chart(bench_res: dict[str, Any]) -> go.Figure:
+    """Dual-axis chart showing Cut & Fill volumes [m³] and Hourly Solar Unshaded [%] across Top-5 sites."""
+    recs = sorted(bench_res.get("records") or [], key=lambda r: r["rank_2d"])
+    labels = [f"#{r['rank_2d']}" for r in recs]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="Izkop [m³]",
+            x=labels,
+            y=[r["cut_m3"] for r in recs],
+            marker_color="#EF4444",
+            yaxis="y",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            name="Nasip [m³]",
+            x=labels,
+            y=[r["fill_m3"] for r in recs],
+            marker_color="#3B82F6",
+            yaxis="y",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            name="Nezasenčenost [%]",
+            x=labels,
+            y=[r["daily_unshaded_pct"] for r in recs],
+            mode="lines+markers",
+            line=dict(color="#D97706", width=2.5),
+            marker=dict(size=8),
+            yaxis="y2",
+        )
+    )
+    fig.update_layout(
+        barmode="group",
+        title=dict(text="Zemeljska dela (Izkop / Nasip) in osončenost po lokacijah", font=dict(size=13, color="#0F172A")),
+        height=310,
+        margin=dict(l=12, r=28, t=42, b=28),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+        yaxis=dict(title="Volumen [m³]", gridcolor="#E2E8F0"),
+        yaxis2=dict(title="Nezasenčenost [%]", overlaying="y", side="right", range=[0, 108], showgrid=False),
+        legend=dict(orientation="h", y=1.10, x=0.0),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 10. Validated CityJSON v2.0 Exporter (EPSG:3794 D96/TM) & Structural Validator
+# ---------------------------------------------------------------------------
+def validate_cityjson_dict(cj_dict: dict[str, Any]) -> dict[str, Any]:
+    """Structurally validate a CityJSON v2.0 dictionary and return counts + exact error list."""
+    errors: list[str] = []
+    if cj_dict.get("type") != "CityJSON":
+        errors.append("Manjkajoč ali napačen 'type' (mora biti 'CityJSON').")
+    if cj_dict.get("version") != "2.0":
+        errors.append(f"Nepodprta verzija CityJSON: {cj_dict.get('version')!r} (zahtevano '2.0').")
+
+    tr = cj_dict.get("transform")
+    if not isinstance(tr, dict) or len(tr.get("scale", [])) != 3 or len(tr.get("translate", [])) != 3:
+        errors.append("Neveljaven 'transform' (zahtevana sta 3-elementna 'scale' in 'translate').")
+
+    meta = cj_dict.get("metadata") or {}
+    ref_sys = str(meta.get("referenceSystem", ""))
+    if "3794" not in ref_sys:
+        errors.append(f"Manjkajoč EPSG:3794 v metadata.referenceSystem ({ref_sys!r}).")
+    ext = meta.get("geographicalExtent")
+    if not isinstance(ext, list) or len(ext) != 6:
+        errors.append("metadata.geographicalExtent mora vsebovati natanko 6 števil [minx, miny, minz, maxx, maxy, maxz].")
+
+    verts = cj_dict.get("vertices")
+    if not isinstance(verts, list) or len(verts) == 0:
+        errors.append("Seznam 'vertices' je prazen.")
+        n_verts = 0
+    else:
+        n_verts = len(verts)
+        for vi, v in enumerate(verts[:50]):
+            if not (isinstance(v, list) and len(v) == 3 and all(isinstance(c, int) for c in v)):
+                errors.append(f"Oglišče #{vi} ni 3-elementni celoštevilski vektor [ix, iy, iz].")
+                break
+
+    city_objs = cj_dict.get("CityObjects")
+    if not isinstance(city_objs, dict) or len(city_objs) == 0:
+        errors.append("'CityObjects' je prazen.")
+        city_objs = {}
+
+    n_buildings = 0
+    n_sem_surfaces = 0
+    lods_seen: set[str] = set()
+
+    def _check_ring(ring: Any, ctx: str) -> None:
+        if not isinstance(ring, list) or len(ring) < 3:
+            errors.append(f"{ctx}: obroč ima manj kot 3 oglišča.")
+            return
+        for idx in ring:
+            if not isinstance(idx, int) or idx < 0 or idx >= n_verts:
+                errors.append(f"{ctx}: indeks oglišča {idx} je izven meja [0, {n_verts - 1}].")
+                return
+
+    for oid, obj in city_objs.items():
+        if obj.get("type") == "Building":
+            n_buildings += 1
+        for gi, geom in enumerate(obj.get("geometry") or []):
+            gtype = geom.get("type")
+            lods_seen.add(str(geom.get("lod", "")))
+            bounds = geom.get("boundaries") or []
+            sem = geom.get("semantics") or {}
+            sem_vals = sem.get("values")
+
+            if gtype == "MultiSurface":
+                for fi, face in enumerate(bounds):
+                    if not isinstance(face, list) or not face:
+                        errors.append(f"{oid}.geometry[{gi}].face[{fi}] je prazen.")
+                    else:
+                        _check_ring(face[0], f"{oid}.MultiSurface[{fi}]")
+                if sem_vals is not None:
+                    if not isinstance(sem_vals, list) or len(sem_vals) != len(bounds):
+                        errors.append(f"{oid}: semantics.values dolžina ({len(sem_vals) if isinstance(sem_vals, list) else -1}) != število ploskev ({len(bounds)}).")
+                    else:
+                        n_sem_surfaces += len(sem_vals)
+
+            elif gtype == "Solid":
+                if not isinstance(bounds, list) or not bounds:
+                    errors.append(f"{oid}.geometry[{gi}] Solid ima prazne lupine.")
+                for si, shell in enumerate(bounds):
+                    for fi, face in enumerate(shell):
+                        if not isinstance(face, list) or not face:
+                            errors.append(f"{oid}.Solid[{si}].face[{fi}] je prazen.")
+                        else:
+                            _check_ring(face[0], f"{oid}.Solid[{si}][{fi}]")
+                    if sem_vals is not None:
+                        if not isinstance(sem_vals, list) or si >= len(sem_vals) or len(sem_vals[si]) != len(shell):
+                            errors.append(f"{oid}: Solid semantics.values[{si}] se ne ujema s številom ploskev ({len(shell)}).")
+                        else:
+                            n_sem_surfaces += len(sem_vals[si])
+            else:
+                errors.append(f"{oid}: nepodprt tip geometrije {gtype!r}.")
+
+    return {
+        "n_buildings": n_buildings,
+        "n_city_objects": len(city_objs),
+        "n_vertices": n_verts,
+        "n_semantic_surfaces": n_sem_surfaces,
+        "lod": ", ".join(sorted(lods_seen)) if lods_seen else "—",
+        "is_valid": len(errors) == 0,
+        "errors": errors,
+    }
+
+
+def export_settlement_to_cityjson(
+    concept: dict[str, Any],
+    site_info: dict[str, Any] | None,
+    spatial_bundle: dict[str, Any],
+    *,
+    lod_level: str = "LoD 2",
+    include_roads: bool = True,
+    include_green: bool = True,
+    topology_report: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bytes, dict[str, Any]]:
+    """Export a settlement concept to a strictly valid CityJSON v2.0 file in EPSG:3794 (D96/TM).
+
+    Returns ``(cityjson_dict, json_bytes, validation_report)``.
+    """
+    mg = spatial_bundle["master_grid"]
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    interp_dem, fallback_z = _build_dem_interpolator(elev_arr, mg)
+    bldgs = concept.get("proposed_buildings") or []
+
+    # 1. Collect all 3D float faces first so we can compute exact bounding box & millimeter quantization origin
+    raw_objects: list[dict[str, Any]] = []
+    all_pts: list[tuple[float, float, float]] = []
+
+    def _register_faces(faces: list[list[tuple[float, float, float]]]) -> None:
+        for f in faces:
+            for pt in f:
+                all_pts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+
+    lod_digit = "0" if lod_level == "LoD 0" else ("1" if lod_level == "LoD 1" else "2")
+
+    for b in bldgs:
+        rec = get_building_semantic_record(b, topology_report=topology_report, lod_level=lod_level)
+        z0 = float(b.get("z_pad_m", b.get("base_elev_m", 0.0)))
+        eave_h = float(b.get("eave_height_m", b["height_m"]))
+        poly_ccw = shapely_orient(b["poly_d96"], sign=1.0)
+        coords_2d = [(float(x), float(y)) for x, y in list(poly_ccw.exterior.coords)[:-1]]
+
+        attrs = {
+            "concept": str(concept.get("key", "A")),
+            "typology": rec["typology_sl"],
+            "roofType": rec["roof_type"],
+            "roofTypeLabel": rec["roof_type_sl"],
+            "floors": int(rec["floors"]),
+            "eaveHeight_m": float(rec["eave_height_m"]),
+            "ridgeHeight_m": float(rec["ridge_height_m"]),
+            "baseElevation_m": float(rec["z_pad_m"]),
+            "footprintArea_m2": float(rec["footprint_m2"]),
+            "btp_m2": float(rec["btp_m2"]),
+            "volume_m3": float(rec["volume_m3"]),
+            "housingUnits": int(rec["units"]),
+            "parkingSpaces": int(rec["parking_spaces"]),
+            "dailySunHours": float(rec["daily_sun_hours"]),
+            "dailyUnshaded_pct": float(rec["daily_unshaded_pct"]),
+            "cutVolume_m3": float(rec["cut_m3"]),
+            "fillVolume_m3": float(rec["fill_m3"]),
+            "earthworkBalance_m3": float(rec["net_balance_m3"]),
+            "topologyValid": bool(rec["topology_valid"]),
+        }
+
+        if lod_digit == "0":
+            g_face = [(x, y, z0) for x, y in coords_2d]
+            _register_faces([g_face])
+            raw_objects.append(
+                {
+                    "id": rec["id"],
+                    "type": "Building",
+                    "attributes": attrs,
+                    "geom_type": "MultiSurface",
+                    "lod": "0",
+                    "faces": [g_face],
+                    "sem_surfaces": [{"type": "GroundSurface"}],
+                    "sem_values": [0],
+                }
+            )
+        elif lod_digit == "1":
+            z1 = z0 + eave_h
+            faces_l1: list[list[tuple[float, float, float]]] = []
+            sem_vals_l1: list[int] = []
+            # GroundSurface (CW from above -> outward -Z)
+            faces_l1.append([(x, y, z0) for x, y in reversed(coords_2d)])
+            sem_vals_l1.append(0)
+            # WallSurface (CCW outward)
+            n = len(coords_2d)
+            for k in range(n):
+                a = coords_2d[k]
+                c2 = coords_2d[(k + 1) % n]
+                faces_l1.append([(a[0], a[1], z0), (c2[0], c2[1], z0), (c2[0], c2[1], z1), (a[0], a[1], z1)])
+                sem_vals_l1.append(1)
+            # RoofSurface (CCW from above -> outward +Z)
+            faces_l1.append([(x, y, z1) for x, y in coords_2d])
+            sem_vals_l1.append(2)
+            _register_faces(faces_l1)
+            raw_objects.append(
+                {
+                    "id": rec["id"],
+                    "type": "Building",
+                    "attributes": attrs,
+                    "geom_type": "Solid",
+                    "lod": "1",
+                    "faces": faces_l1,
+                    "sem_surfaces": [
+                        {"type": "GroundSurface"},
+                        {"type": "WallSurface"},
+                        {"type": "RoofSurface"},
+                    ],
+                    "sem_values": sem_vals_l1,
+                }
+            )
+        else:
+            surf = b.get("lod2_surfaces") or build_lod2_building_geometry(b)
+            g_fs = surf.get("GroundSurface") or []
+            w_fs = surf.get("WallSurface") or []
+            r_fs = surf.get("RoofSurface") or []
+            faces_l2 = list(g_fs) + list(w_fs) + list(r_fs)
+            sem_vals_l2 = [0] * len(g_fs) + [1] * len(w_fs) + [2] * len(r_fs)
+            _register_faces(faces_l2)
+            raw_objects.append(
+                {
+                    "id": rec["id"],
+                    "type": "Building",
+                    "attributes": attrs,
+                    "geom_type": "Solid",
+                    "lod": "2",
+                    "faces": faces_l2,
+                    "sem_surfaces": [
+                        {"type": "GroundSurface"},
+                        {"type": "WallSurface"},
+                        {"type": "RoofSurface"},
+                    ],
+                    "sem_values": sem_vals_l2,
+                }
+            )
+
+    def _poly_surface_at_dem(poly_d96: Polygon, z_offset: float = 0.05) -> list[tuple[float, float, float]]:
+        p_ccw = shapely_orient(poly_d96, sign=1.0)
+        pts2 = [(float(x), float(y)) for x, y in list(p_ccw.exterior.coords)[:-1]]
+        xs_a = np.array([p[0] for p in pts2], dtype=np.float64)
+        ys_a = np.array([p[1] for p in pts2], dtype=np.float64)
+        zs_a = _sample_dem_points(interp_dem, xs_a, ys_a, fallback_z) + z_offset
+        return [(pts2[k][0], pts2[k][1], float(zs_a[k])) for k in range(len(pts2))]
+
+    if include_roads:
+        for r_idx, r in enumerate(concept.get("proposed_roads") or [], start=1):
+            rp = r.get("poly_d96")
+            if rp is None or rp.is_empty:
+                continue
+            r_face = _poly_surface_at_dem(rp, z_offset=0.05)
+            if len(r_face) >= 3:
+                _register_faces([r_face])
+                raw_objects.append(
+                    {
+                        "id": f"GN-{concept.get('key', 'A')}-ROAD-{r_idx:02d}",
+                        "type": "Road",
+                        "attributes": {"function": "internal_access_road", "area_m2": float(r.get("area_m2", rp.area))},
+                        "geom_type": "MultiSurface",
+                        "lod": "0",
+                        "faces": [r_face],
+                        "sem_surfaces": [{"type": "TrafficArea"}],
+                        "sem_values": [0],
+                    }
+                )
+
+    if include_green:
+        for g_idx, g in enumerate(concept.get("proposed_green_spaces") or [], start=1):
+            gp = g.get("poly_d96")
+            if gp is None or gp.is_empty:
+                continue
+            g_face = _poly_surface_at_dem(gp, z_offset=0.02)
+            if len(g_face) >= 3:
+                _register_faces([g_face])
+                raw_objects.append(
+                    {
+                        "id": f"GN-{concept.get('key', 'A')}-GREEN-{g_idx:02d}",
+                        "type": "PlantCover",
+                        "attributes": {"function": "public_green_space", "area_m2": float(g.get("area_m2", gp.area))},
+                        "geom_type": "MultiSurface",
+                        "lod": "0",
+                        "faces": [g_face],
+                        "sem_surfaces": [],
+                        "sem_values": None,
+                    }
+                )
+
+    # 2. Compute geographicalExtent & deduplicated millimeter-quantized integer vertices
+    if all_pts:
+        arr_pts = np.asarray(all_pts, dtype=np.float64)
+        min_x, min_y, min_z = [round(float(v), 3) for v in np.min(arr_pts, axis=0)]
+        max_x, max_y, max_z = [round(float(v), 3) for v in np.max(arr_pts, axis=0)]
+    else:
+        min_x, min_y, min_z = float(mg["center_e"]), float(mg["center_n"]), 0.0
+        max_x, max_y, max_z = min_x + 1.0, min_y + 1.0, 1.0
+
+    scale = [0.001, 0.001, 0.001]
+    translate = [min_x, min_y, min_z]
+
+    vert_map: dict[tuple[int, int, int], int] = {}
+    vertices: list[list[int]] = []
+
+    def _quantize_idx(pt: tuple[float, float, float]) -> int:
+        key = (
+            int(round((float(pt[0]) - min_x) / 0.001)),
+            int(round((float(pt[1]) - min_y) / 0.001)),
+            int(round((float(pt[2]) - min_z) / 0.001)),
+        )
+        idx = vert_map.get(key)
+        if idx is None:
+            idx = len(vertices)
+            vert_map[key] = idx
+            vertices.append([key[0], key[1], key[2]])
+        return idx
+
+    city_objects: dict[str, Any] = {}
+    for item in raw_objects:
+        ring_faces: list[list[list[int]]] = []
+        for face in item["faces"]:
+            ring = [_quantize_idx(pt) for pt in face]
+            # Remove consecutive duplicate indices if quantization collapsed tiny edges
+            dedup: list[int] = []
+            for r_i in ring:
+                if not dedup or dedup[-1] != r_i:
+                    dedup.append(r_i)
+            if len(dedup) > 1 and dedup[0] == dedup[-1]:
+                dedup.pop()
+            if len(dedup) >= 3:
+                ring_faces.append([dedup])
+
+        if not ring_faces:
+            continue
+
+        if item["geom_type"] == "Solid":
+            geom_obj: dict[str, Any] = {
+                "type": "Solid",
+                "lod": item["lod"],
+                "boundaries": [ring_faces],
+            }
+            if item["sem_surfaces"] and item["sem_values"] is not None:
+                sem_vals_trim = item["sem_values"][: len(ring_faces)]
+                geom_obj["semantics"] = {
+                    "surfaces": item["sem_surfaces"],
+                    "values": [sem_vals_trim],
+                }
+        else:
+            geom_obj = {
+                "type": "MultiSurface",
+                "lod": item["lod"],
+                "boundaries": ring_faces,
+            }
+            if item["sem_surfaces"] and item["sem_values"] is not None:
+                sem_vals_trim = item["sem_values"][: len(ring_faces)]
+                geom_obj["semantics"] = {
+                    "surfaces": item["sem_surfaces"],
+                    "values": sem_vals_trim,
+                }
+
+        city_objects[item["id"]] = {
+            "type": item["type"],
+            "attributes": item["attributes"],
+            "geometry": [geom_obj],
+        }
+
+    muni_lbl = str(mg.get("municipality_label") or "Slovenija")
+    muni_slug = str(mg.get("municipality_key") or "slovenija")
+    concept_name = str(concept["spec"]["name_sl"])
+    iso_today = date.today().isoformat()
+
+    cj_dict: dict[str, Any] = {
+        "type": "CityJSON",
+        "version": "2.0",
+        "transform": {
+            "scale": scale,
+            "translate": translate,
+        },
+        "metadata": {
+            "title": f"GeoNaselje 3D — {muni_lbl} ({concept_name}, {lod_level})",
+            "identifier": f"geonaselje3d-{muni_slug}-{concept.get('key', 'A')}-lod{lod_digit}-{iso_today}",
+            "referenceDate": iso_today,
+            "referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/3794",
+            "geographicalExtent": [min_x, min_y, min_z, max_x, max_y, max_z],
+        },
+        "CityObjects": city_objects,
+        "vertices": vertices,
+    }
+
+    validation_report = validate_cityjson_dict(cj_dict)
+    json_bytes = json.dumps(cj_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return cj_dict, json_bytes, validation_report
+

@@ -97,7 +97,8 @@ CONCORDANCE_CLASSES: dict[int, dict[str, Any]] = {
 }
 
 CONCORDANCE_RGBA_MAP: dict[int, tuple[int, int, int, int]] = {
-    k: v["rgba"] for k, v in CONCORDANCE_CLASSES.items()
+    0: (0, 0, 0, 0),
+    **{k: v["rgba"] for k, v in CONCORDANCE_CLASSES.items()},
 }
 
 
@@ -338,7 +339,9 @@ def run_opn_comparison(
     h, w = int(mg["height"]), int(mg["width"])
     res_m = float(mg["resolution_m"])
     cell_area_ha = (res_m * res_m) / 10000.0
-    total_aoi_ha = h * w * cell_area_ha
+    aoi_mask_raw = spatial_bundle.get("aoi_mask")
+    aoi_mask = np.asarray(aoi_mask_raw, dtype=bool) if aoi_mask_raw is not None else np.ones((h, w), dtype=bool)
+    total_aoi_ha = max(1e-6, float(np.sum(aoi_mask)) * cell_area_ha)
 
     # Resolve OPN source (explicit arg -> spatial_bundle vectors -> informative proxy)
     eff_gdf = opn_gdf
@@ -350,18 +353,18 @@ def run_opn_comparison(
     else:
         opn_layer = build_opn_proxy_layer(spatial_bundle)
 
-    opn_res = np.asarray(opn_layer["opn_residential_mask"], dtype=bool)
+    opn_res = np.asarray(opn_layer["opn_residential_mask"], dtype=bool) & aoi_mask
     excl_mask = np.asarray(mcda_result["exclusion_mask"], dtype=bool)
     score_arr = np.asarray(mcda_result["suitability_score"].values, dtype=np.float32)
 
     thresh = float(suitability_threshold)
-    model_suitable = (~excl_mask) & np.isfinite(score_arr) & (score_arr >= thresh)
+    model_suitable = aoi_mask & (~excl_mask) & np.isfinite(score_arr) & (score_arr >= thresh)
 
-    # 4-Class Concordance Grid (uint8 1..4)
-    conc = np.full((h, w), 4, dtype=np.uint8)
-    conc[opn_res & model_suitable] = 1        # Skladno
-    conc[(~opn_res) & model_suitable] = 2     # Neizkoriščen potencial
-    conc[opn_res & (~model_suitable)] = 3     # Konflikt / Odstopanje
+    # 4-Class Concordance Grid (uint8 1..4 inside aoi_mask, 0 = transparent outside)
+    conc = np.where(aoi_mask, 4, 0).astype(np.uint8)
+    conc[aoi_mask & opn_res & model_suitable] = 1        # Skladno
+    conc[aoi_mask & (~opn_res) & model_suitable] = 2     # Neizkoriščen potencial
+    conc[aoi_mask & opn_res & (~model_suitable)] = 3     # Konflikt / Odstopanje
 
     c1_px = int(np.sum(conc == 1))
     c2_px = int(np.sum(conc == 2))

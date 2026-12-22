@@ -55,7 +55,21 @@ SLIPPY_BASEMAP_SPECS: dict[str, dict[str, Any]] = {
         "attr": None,
         "max_zoom": 19,
     },
+    "gurs_dof": {
+        "name_sl": "🇸🇮 GURS Ortofoto (DOF 0,25 m)",
+        "name_en": "🇸🇮 GURS Orthophoto (DOF 0.25 m)",
+        "is_wms": True,
+        "wms_url": "https://prostor4.gov.si/ows2-m-pub/wms",
+        "wms_layers": "SI.GURS.ZPD:DOF025",
+        "fmt": "image/jpeg",
+        "version": "1.3.0",
+        "attr": "© GURS — DOF 0,25 m",
+        "max_zoom": 20,
+    },
 }
+
+GURS_WMS_ENDPOINT: str = "https://prostor4.gov.si/ows2-m-pub/wms"
+GURS_KN_LAYERS: str = "SI.GURS.KN:OSNOVNI_SLOJ"
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -286,6 +300,7 @@ def raster_to_map_overlay_png(
     max_width: int = 1800,
     discrete_rgba_map: dict[int, tuple[int, int, int, int]] | None = None,
     transparent_below: float | None = None,
+    **_extra_kwargs: Any,
 ) -> tuple[str, list[list[float]]]:
     """Reproject a visualization copy of a geodetic raster to EPSG:4326 and encode as RGBA PNG.
 
@@ -647,20 +662,48 @@ def build_satellite_slippy_map(
     )
 
     # Add persistent basemap as active base layer plus alternatives inside LayerControl
-    ordered_bm_keys = [active_bm] + [k for k in ("satellite", "topo", "osm") if k != active_bm]
+    ordered_bm_keys = [active_bm] + [k for k in ("satellite", "gurs_dof", "topo", "osm") if k != active_bm]
     for bm_key in ordered_bm_keys:
         spec = SLIPPY_BASEMAP_SPECS[bm_key]
-        tile_kw: dict[str, Any] = {
-            "tiles": spec["tiles"],
-            "name": spec[name_key],
-            "overlay": False,
-            "control": True,
-            "show": (bm_key == active_bm),
-            "max_zoom": int(spec["max_zoom"]),
-        }
-        if spec["attr"]:
-            tile_kw["attr"] = spec["attr"]
-        folium.TileLayer(**tile_kw).add_to(fmap)
+        if spec.get("is_wms"):
+            folium.WmsTileLayer(
+                url=str(spec["wms_url"]),
+                layers=str(spec["wms_layers"]),
+                name=spec[name_key],
+                fmt=str(spec.get("fmt", "image/jpeg")),
+                transparent=False,
+                version=str(spec.get("version", "1.3.0")),
+                attr=str(spec.get("attr", "© GURS")),
+                overlay=False,
+                control=True,
+                show=(bm_key == active_bm),
+            ).add_to(fmap)
+        else:
+            tile_kw: dict[str, Any] = {
+                "tiles": spec["tiles"],
+                "name": spec[name_key],
+                "overlay": False,
+                "control": True,
+                "show": (bm_key == active_bm),
+                "max_zoom": int(spec["max_zoom"]),
+            }
+            if spec["attr"]:
+                tile_kw["attr"] = spec["attr"]
+            folium.TileLayer(**tile_kw).add_to(fmap)
+
+    # Toggleable official Slovenian GURS Cadastral Parcels (KN) WMS overlay (zero server RAM)
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers=GURS_KN_LAYERS,
+        name="📐 GURS Kataster nepremičnin (parcele)" if lang == "sl" else "📐 GURS Cadastral Parcels (KN)",
+        fmt="image/png",
+        transparent=True,
+        version="1.3.0",
+        attr="© GURS — Kataster nepremičnin",
+        overlay=True,
+        control=True,
+        show=False,
+    ).add_to(fmap)
 
     # Add satellite / spectral index / SAR ImageOverlay layers
     for idx, layer in enumerate(overlay_layers):
@@ -769,6 +812,11 @@ def build_satellite_slippy_map(
         title_cancel="Izhod iz celozaslonskega načina" if lang == "sl" else "Exit Fullscreen",
         force_separate_button=True,
     ).add_to(fmap)
+
+    # Auto-fit tightly to AOI bounds so the analyzed area fills ~80% of the viewport
+    if aoi_bbox_4326 is not None and len(aoi_bbox_4326) == 4:
+        min_lon, min_lat, max_lon, max_lat = (float(v) for v in aoi_bbox_4326)
+        fmap.fit_bounds([[min_lat, min_lon], [max_lat, max_lon]], padding=(18, 18))
 
     # QGIS-style always-visible layer control
     folium.LayerControl(collapsed=False).add_to(fmap)
