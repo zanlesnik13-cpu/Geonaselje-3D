@@ -804,6 +804,46 @@ def detect_local_official_files(
     return found
 
 
+LEGAL_REGIME_FILE_RULES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "vvo": ("Vodovarstvena območja (VVO)", ("vvo", "vodovarst")),
+    "natura2000": ("Natura 2000", ("natura", "n2000", "spa", "sac")),
+    "nature_protected": ("Naravne vrednote in zavarovana območja", ("naravn", "zavarovan", "epo", "park")),
+    "cultural_heritage": ("Kulturna dediščina (RKD)", ("kulturn", "rkd", "dediscin", "heritage")),
+    "utility_corridors": ("Koridorji daljnovodov in plinovodov", ("daljnovod", "plinovod", "elektro", "koridor", "gji")),
+    "dpn": ("Območja državnih prostorskih načrtov (DPN)", ("dpn", "drzavn")),
+    "other_regimes": ("Drugi evidentirani pravni režimi", ("rezim", "omejit", "varoval")),
+}
+
+
+def detect_local_legal_regime_files(municipality_key: str | None) -> dict[str, Path | None]:
+    """Scan ``data/<municipality_slug>/`` for optional official Slovenian legal regime layers."""
+    out: dict[str, Path | None] = {k: None for k in LEGAL_REGIME_FILE_RULES}
+    if not municipality_key:
+        return out
+    if municipality_key in MUNICIPALITY_PROFILES:
+        folder = REPO_ROOT / MUNICIPALITY_PROFILES[municipality_key]["folder"]
+    else:
+        slug = slugify_municipality_name(municipality_key)
+        if not slug:
+            return out
+        folder = REPO_ROOT / "data" / slug
+    if not folder.exists() or not folder.is_dir():
+        return out
+
+    vec_exts = {".geojson", ".gpkg", ".zip", ".shp"}
+    files = sorted(
+        [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in vec_exts and not p.name.startswith(".")],
+        key=lambda p: p.name.lower(),
+    )
+    for rkey, (_lbl, kws) in LEGAL_REGIME_FILE_RULES.items():
+        for p in files:
+            stem = _norm_ascii(p.stem)
+            if any(kw in stem for kw in kws):
+                out[rkey] = p
+                break
+    return out
+
+
 def scan_local_municipality_data_registry(data_root: Path | str | None = None) -> list[dict[str, Any]]:
     """Scan all subdirectories under ``data/`` and return a structured registry of available official layers.
 
@@ -1685,6 +1725,8 @@ def fetch_osm_infrastructure(
     to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
 
     roads_d96: list[Any] = []
+    transport_corridor_d96: list[Any] = []
+    railways_d96: list[Any] = []
     buildings_d96: list[Any] = []
     buildings_records: list[dict[str, Any]] = []
     services_d96: list[Any] = []
@@ -1792,6 +1834,29 @@ def fetch_osm_infrastructure(
                 try:
                     line_d96 = shapely_transform(to_d96, LineString(coords_wgs))
                     roads_d96.append(line_d96)
+                    hwy = str(tags.get("highway") or "")
+                    # Category-dependent statutory protection corridor widths (ZCes-2 orientational by road class)
+                    if hwy in {"motorway", "motorway_link"}:
+                        corr_w = 40.0
+                    elif hwy in {"trunk", "trunk_link"}:
+                        corr_w = 35.0
+                    elif hwy in {"primary", "primary_link"}:
+                        corr_w = 25.0
+                    elif hwy in {"secondary", "secondary_link"}:
+                        corr_w = 15.0
+                    elif hwy in {"tertiary", "tertiary_link"}:
+                        corr_w = 10.0
+                    else:
+                        corr_w = 5.0
+                    transport_corridor_d96.append(line_d96.buffer(corr_w))
+                except Exception:
+                    pass
+            elif tags.get("railway") in {"rail", "light_rail", "narrow_gauge"}:
+                try:
+                    rline_d96 = shapely_transform(to_d96, LineString(coords_wgs))
+                    railways_d96.append(rline_d96)
+                    # Railway protection corridor (ZZelP: progovni / varovalni pas)
+                    transport_corridor_d96.append(rline_d96.buffer(15.0))
                 except Exception:
                     pass
             elif tags.get("waterway") in {"river", "stream", "canal", "drain"} or tags.get("natural") == "water":
@@ -1806,6 +1871,9 @@ def fetch_osm_infrastructure(
                     pass
 
     roads_mask = _rasterize_geoms(roads_d96, master_grid, all_touched=True)
+    rail_mask = _rasterize_geoms(railways_d96, master_grid, all_touched=True)
+    carriageway_mask = (roads_mask > 0) | (rail_mask > 0)
+    transport_corridor_mask = _rasterize_geoms(transport_corridor_d96, master_grid, all_touched=True) > 0
     buildings_mask = _rasterize_geoms(buildings_d96, master_grid, all_touched=True)
     services_mask = _rasterize_geoms(services_d96, master_grid, all_touched=True)
     water_mask_osm = _rasterize_geoms(waterways_d96, master_grid, all_touched=True)
@@ -1846,10 +1914,17 @@ def fetch_osm_infrastructure(
         "existing_buildings_mask": make_master_dataarray(
             buildings_mask.astype(np.float32), master_grid, name="existing_buildings_mask", units="bool"
         ),
+        "roads_carriageway_mask": make_master_dataarray(
+            carriageway_mask.astype(np.float32), master_grid, name="roads_carriageway_mask", units="bool"
+        ),
+        "transport_corridor_mask": make_master_dataarray(
+            transport_corridor_mask.astype(np.float32), master_grid, name="transport_corridor_mask", units="bool"
+        ),
         "buildings_records": buildings_records,
         "services_records": services_records,
         "counts": {
             "roads": len(roads_d96),
+            "railways": len(railways_d96),
             "buildings": len(buildings_records),
             "services": len(services_records),
             "waterways": len(waterways_d96),
@@ -2114,6 +2189,39 @@ def load_hazards_and_opn(
                     f"avtomatsko obrezano na aktivno občino · Datum prenosa: {dl_dt}, {len(opn_gdf)} poligonov)"
                 )
 
+    # --- D. Optional Official Legal Regimes (VVO, Natura 2000, Natural Values, Cultural Heritage, Utilities, DPN) ---
+    legal_regimes: dict[str, dict[str, Any]] = {}
+    local_regimes = detect_local_legal_regime_files(master_grid.get("municipality_key"))
+    for rkey, (rlabel, _kws) in LEGAL_REGIME_FILE_RULES.items():
+        up_src = uploaded.get(rkey)
+        loc_p = local_regimes.get(rkey)
+        rgdf = None
+        rsource = ""
+        if up_src:
+            fname, raw_b = up_src
+            rgdf = _load_vector_from_source(raw_b, fname)
+            rsource = f"Ročno naložen sloj ({fname})"
+        elif loc_p is not None:
+            rgdf = _load_vector_from_source(loc_p)
+            rsource = f"Lokalni uradni sloj ({loc_p.name})"
+        if rgdf is not None and not rgdf.empty:
+            rmask = _rasterize_geoms(list(rgdf.geometry), master_grid, all_touched=True) > 0
+            legal_regimes[rkey] = {
+                "available": True,
+                "label_sl": rlabel,
+                "source": rsource,
+                "mask": rmask,
+                "feature_count": int(len(rgdf)),
+            }
+        else:
+            legal_regimes[rkey] = {
+                "available": False,
+                "label_sl": rlabel,
+                "source": "Manjkajoči podatki (sloj ni naložen)",
+                "mask": None,
+                "feature_count": 0,
+            }
+
     return {
         "flood_hazard_score": make_master_dataarray(
             flood_arr,
@@ -2138,6 +2246,7 @@ def load_hazards_and_opn(
         "opn_is_official": opn_is_official,
         "opn_github_meta": opn_github_meta,
         "opn_load_error": opn_load_error,
+        "legal_regimes": legal_regimes,
     }
 
 
@@ -2287,6 +2396,8 @@ def load_all_spatial_factors(
         "dist_water_m": osm["dist_water_m"],
         "dist_builtup_m": osm["dist_builtup_m"],
         "existing_buildings_mask": osm["existing_buildings_mask"],
+        "roads_carriageway_mask": osm["roads_carriageway_mask"],
+        "transport_corridor_mask": osm["transport_corridor_mask"],
         "flood_hazard_score": hazards["flood_hazard_score"],
         "landslide_hazard_score": hazards["landslide_hazard_score"],
     }
@@ -2295,7 +2406,15 @@ def load_all_spatial_factors(
     aoi_mask = master_grid.get("aoi_mask")
     rgb_ds = sat["rgb_ds"]
     if aoi_mask is not None:
-        bool_keys = {"forest_mask", "builtup_mask", "water_mask", "farmland_mask", "existing_buildings_mask"}
+        bool_keys = {
+            "forest_mask",
+            "builtup_mask",
+            "water_mask",
+            "farmland_mask",
+            "existing_buildings_mask",
+            "roads_carriageway_mask",
+            "transport_corridor_mask",
+        }
         for rkey, rda in list(rasters.items()):
             arr = np.asarray(rda.values, dtype=np.float32).copy()
             if rkey in bool_keys:
@@ -2423,9 +2542,12 @@ def load_all_spatial_factors(
         "osm_ok": osm["osm_ok"],
         "osm_status_msg": osm.get("osm_status_msg", ""),
         "flood_provenance": hazards["flood_provenance"],
+        "flood_is_official": hazards["flood_is_official"],
         "landslide_provenance": hazards["landslide_provenance"],
+        "landslide_is_official": hazards["landslide_is_official"],
         "opn_provenance": hazards["opn_provenance"],
         "opn_is_official": hazards["opn_is_official"],
         "opn_github_meta": hazards.get("opn_github_meta"),
         "opn_load_error": hazards.get("opn_load_error"),
+        "legal_regimes": hazards.get("legal_regimes", {}),
     }

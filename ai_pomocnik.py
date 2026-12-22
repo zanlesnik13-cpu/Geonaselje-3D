@@ -1010,6 +1010,8 @@ def execute_geonaselje_plan(
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
     default_resolution_m: float | None = None,
+    app_mode: str = "compliant",
+    building_typology: str = "A",
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a routed GeoNaselje 3D action reusing cached spatial, MCDA, OPN, and 3D data whenever possible."""
@@ -1151,6 +1153,9 @@ def execute_geonaselje_plan(
                 min_score=70.0,
                 top_n=5,
                 preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
+                mode=app_mode,
+                building_typology=building_typology,
+                opn_gdf=opn_gdf,
             )
             ran_mcda = True
 
@@ -1184,65 +1189,59 @@ def execute_geonaselje_plan(
             opn_gdf=opn_gdf,
             suitability_threshold=float(route.get("suitability_threshold", 65.0)),
             include_mixed_cu=bool(route.get("include_mixed_cu", True)),
+            mode=app_mode,
         )
         ran_opn = True
 
     elif action in {"model_3d", "topological_check", "export_cityjson"} and bundle is not None and mcda_result is not None:
         d_params = _build_design_params()
-        need_gen = (action == "model_3d") or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
-        if need_gen:
-            if progress_cb is not None:
-                try:
-                    progress_cb(0.92, "Generiram 3D zasnove naselja (LoD 0–2, urna osončenost, izkopi/nasipi)...")
-                except Exception:
-                    pass
-            cands = mcda_result.get("candidate_sites") or []
-            req_rank = max(1, int(route.get("candidate_rank", 1)))
-            site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
-            season = str(route.get("season") or "winter")
-            gen_b = generate_settlement_concepts(site_info, bundle, params=d_params, mcda_result=mcda_result)
-            eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
-            pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
-            topology_result = run_topological_validation(
-                gen_b["concepts"][pref_c],
-                site_info,
-                bundle,
-                d_params,
-                existing_buildings=gen_b.get("existing_buildings"),
+        cands_chk = mcda_result.get("candidate_sites") or []
+        if app_mode == "compliant" and not cands_chk:
+            module_note = mcda_result.get("no_candidate_message") or (
+                "Na izbranem območju glede na preverjene prostorske pogoje in zahteve "
+                "ni bilo mogoče določiti ustrezne lokacije za načrtovano stanovanjsko naselje."
             )
-            model_3d_result = {
-                "gen": gen_b,
-                "eval": eval_b,
-                "active_concept": pref_c,
-                "site_info": site_info,
-                "lod_level": eff_lod,
-                "topology_report": topology_result,
-                "design_params": d_params.to_dict(),
-            }
-            ran_model_3d = True
-            ran_topology = True
         else:
-            gen_b = model_3d_result["gen"]
-            eval_b = model_3d_result["eval"]
-            pref_c = route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
-            site_info = model_3d_result.get("site_info")
-            eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
+            need_gen = (action == "model_3d") or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
+            if need_gen:
+                if progress_cb is not None:
+                    try:
+                        progress_cb(0.92, "Generiram 3D zasnove naselja (LoD 0–2, urna osončenost, izkopi/nasipi)...")
+                    except Exception:
+                        pass
+                cands = cands_chk
+                req_rank = max(1, int(route.get("candidate_rank", 1)))
+                site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
+                season = str(route.get("season") or "winter")
+                gen_b = generate_settlement_concepts(site_info, bundle, params=d_params, mcda_result=mcda_result)
+                eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
+                pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
+                topology_result = run_topological_validation(
+                    gen_b["concepts"][pref_c],
+                    site_info,
+                    bundle,
+                    d_params,
+                    existing_buildings=gen_b.get("existing_buildings"),
+                )
+                model_3d_result = {
+                    "gen": gen_b,
+                    "eval": eval_b,
+                    "active_concept": pref_c,
+                    "site_info": site_info,
+                    "lod_level": eff_lod,
+                    "topology_report": topology_result,
+                    "design_params": d_params.to_dict(),
+                }
+                ran_model_3d = True
+                ran_topology = True
+            else:
+                gen_b = model_3d_result["gen"]
+                eval_b = model_3d_result["eval"]
+                pref_c = route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
+                site_info = model_3d_result.get("site_info")
+                eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
 
-        if action == "topological_check":
-            topology_result = run_topological_validation(
-                gen_b["concepts"][pref_c],
-                site_info,
-                bundle,
-                d_params,
-                existing_buildings=gen_b.get("existing_buildings"),
-            )
-            model_3d_result = dict(model_3d_result)
-            model_3d_result["topology_report"] = topology_result
-            model_3d_result["active_concept"] = pref_c
-            ran_topology = True
-
-        elif action == "export_cityjson":
-            if topology_result is None:
+            if action == "topological_check":
                 topology_result = run_topological_validation(
                     gen_b["concepts"][pref_c],
                     site_info,
@@ -1252,25 +1251,39 @@ def execute_geonaselje_plan(
                 )
                 model_3d_result = dict(model_3d_result)
                 model_3d_result["topology_report"] = topology_result
+                model_3d_result["active_concept"] = pref_c
                 ran_topology = True
-            _cj_d, cj_bytes, cj_val = export_settlement_to_cityjson(
-                gen_b["concepts"][pref_c],
-                site_info,
-                bundle,
-                lod_level=eff_lod,
-                include_roads=True,
-                include_green=True,
-                topology_report=topology_result,
-            )
-            slug = bundle["master_grid"].get("municipality_key") or "slovenija"
-            lod_slug = eff_lod.lower().replace(" ", "")
-            cityjson_export = {
-                "cityjson_bytes": cj_bytes,
-                "validation": cj_val,
-                "filename": f"geonaselje_{slug}_{pref_c}_{lod_slug}.city.json",
-                "concept_key": pref_c,
-                "lod_level": eff_lod,
-            }
+
+            elif action == "export_cityjson":
+                if topology_result is None:
+                    topology_result = run_topological_validation(
+                        gen_b["concepts"][pref_c],
+                        site_info,
+                        bundle,
+                        d_params,
+                        existing_buildings=gen_b.get("existing_buildings"),
+                    )
+                    model_3d_result = dict(model_3d_result)
+                    model_3d_result["topology_report"] = topology_result
+                    ran_topology = True
+                _cj_d, cj_bytes, cj_val = export_settlement_to_cityjson(
+                    gen_b["concepts"][pref_c],
+                    site_info,
+                    bundle,
+                    lod_level=eff_lod,
+                    include_roads=True,
+                    include_green=True,
+                    topology_report=topology_result,
+                )
+                slug = bundle["master_grid"].get("municipality_key") or "slovenija"
+                lod_slug = eff_lod.lower().replace(" ", "")
+                cityjson_export = {
+                    "cityjson_bytes": cj_bytes,
+                    "validation": cj_val,
+                    "filename": f"geonaselje_{slug}_{pref_c}_{lod_slug}.city.json",
+                    "concept_key": pref_c,
+                    "lod_level": eff_lod,
+                }
 
     elif action == "benchmark_top5_3d" and bundle is not None and mcda_result is not None:
         if progress_cb is not None:
@@ -1300,11 +1313,16 @@ def execute_geonaselje_plan(
             except Exception:
                 pass
         if mcda_result is None:
-            mcda_result = run_mcda_analysis(bundle)
+            mcda_result = run_mcda_analysis(
+                bundle,
+                mode=app_mode,
+                building_typology=building_typology,
+                opn_gdf=opn_gdf,
+            )
             ran_mcda = True
         req_map_type = str(route.get("map_type") or "mcda")
         if req_map_type == "opn" and opn_result is None:
-            opn_result = run_opn_comparison(bundle, mcda_result, opn_gdf=opn_gdf)
+            opn_result = run_opn_comparison(bundle, mcda_result, opn_gdf=opn_gdf, mode=app_mode)
             ran_opn = True
         eff_map_type = "opn" if (req_map_type == "opn" and opn_result is not None) else "mcda"
         png_bytes = render_geonaselje_print_map(
@@ -1332,6 +1350,7 @@ def execute_geonaselje_plan(
     return {
         "bundle": bundle,
         "mcda_result": mcda_result,
+        "permissibility_result": mcda_result.get("permissibility_result") if isinstance(mcda_result, dict) else None,
         "opn_result": opn_result,
         "model_3d_result": model_3d_result,
         "sensitivity_result": sensitivity_result,

@@ -49,6 +49,8 @@ from mcda_primernost import (
     DEFAULT_WEIGHTS,
     EXCLUSION_RGBA_MAP,
     MCDA_PRESETS,
+    MODE1_LOCKED_CONSTRAINTS,
+    NO_CANDIDATE_MESSAGE_SL,
     SUITABILITY_CLASS_RGBA_MAP,
     SUITABILITY_CLASSES,
     normalize_weights,
@@ -83,11 +85,19 @@ from model_3d import (
     run_topological_validation,
 )
 from opn_primerjava import (
+    APP_MODE_SPECS,
+    BUILDING_TYPOLOGY_SPECS,
     CONCORDANCE_CLASSES,
     CONCORDANCE_RGBA_MAP,
+    DOPUSTNOST_CLASSES,
+    DOPUSTNOST_RGBA_MAP,
+    LEGAL_STATUS_SPECS,
+    build_permissibility_map,
+    evaluate_permissibility_map,
     export_clipped_opn_gpkg_bytes,
     fetch_github_release_opn_path,
     load_opn_for_aoi,
+    load_pip_rules,
     render_geonaselje_print_map,
     run_opn_comparison,
 )
@@ -428,6 +438,12 @@ def _init_session_state() -> None:
         "aoi_boundary_mode": "municipality",
         "aoi_municipality_boundary": None,
         "_muni_poly_cache": {},
+        # Global Two Operating Modes (DEFAULT: Mode 1 — Načrtovanje v skladu s prostorskimi akti)
+        "app_mode": "compliant",
+        "building_typology": "A",
+        "permissibility_result": None,
+        "active_topology_report": None,
+        "mcda_sensitivity_result": None,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -437,6 +453,53 @@ def _init_session_state() -> None:
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _clear_mode_dependent_caches() -> None:
+    """Immediately invalidate all analysis/3D caches whenever the operating mode switches."""
+    st.session_state["mcda_result"] = None
+    st.session_state["mcda_run_id"] = None
+    st.session_state["opn_result"] = None
+    st.session_state["opn_run_id"] = None
+    st.session_state["permissibility_result"] = None
+    st.session_state["model_3d_result"] = None
+    st.session_state["model_3d_run_id"] = None
+    st.session_state["_model_3d_cache"] = {}
+    st.session_state["_benchmark_top5_cache"] = {}
+    st.session_state["ws5_topology_reports"] = {}
+    st.session_state["active_topology_report"] = None
+    st.session_state["mcda_sensitivity_result"] = None
+    st.session_state["selected_candidate_site"] = None
+    st.session_state["overlay_cache"] = {}
+
+
+def _switch_app_mode(new_mode: str) -> None:
+    """Switch global operating mode, clear all stale results from previous mode, and sync selectors."""
+    eff = "evaluate_opn" if new_mode == "evaluate_opn" else "compliant"
+    if eff != st.session_state.get("app_mode"):
+        st.session_state["app_mode"] = eff
+        st.session_state["_sync_app_mode_widgets"] = eff
+        _clear_mode_dependent_caches()
+        st.rerun()
+
+
+def _render_active_mode_badge(inline_note: str = "") -> None:
+    """Render a crisp visual pill showing the active operating mode on maps, headers, and results."""
+    m_key = st.session_state.get("app_mode", "compliant")
+    ms = APP_MODE_SPECS.get(m_key, APP_MODE_SPECS["compliant"])
+    typo_str = ""
+    if m_key == "compliant":
+        t_k = st.session_state.get("building_typology", "A")
+        typo_str = f" · {BUILDING_TYPOLOGY_SPECS.get(t_k, BUILDING_TYPOLOGY_SPECS['A'])['short_sl']}"
+    note_html = f"<span style='color:#475569;font-weight:500;margin-left:8px;'>{inline_note}</span>" if inline_note else ""
+    st.markdown(
+        f"<div style='margin:0.15rem 0 0.45rem 0;display:flex;align-items:center;flex-wrap:wrap;gap:6px;'>"
+        f"<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 11px;border-radius:999px;"
+        f"background:{ms['badge_bg']};color:{ms['badge_fg']};border:1px solid {ms['badge_border']};"
+        f"font-size:12px;font-weight:700;'>{ms['label_sl']}{typo_str}</span>"
+        f"{note_html}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _apply_mcda_preset(preset_key: str) -> None:
@@ -467,6 +530,16 @@ def _sync_mcda_state_from_result(mcda_res: dict[str, Any]) -> None:
 
 
 _init_session_state()
+
+if "_sync_app_mode_widgets" in st.session_state:
+    _synced_mode = st.session_state.pop("_sync_app_mode_widgets")
+    st.session_state["app_mode"] = _synced_mode
+    st.session_state["top_app_mode_pills"] = _synced_mode
+    st.session_state["sidebar_app_mode_pills"] = _synced_mode
+else:
+    _cur_app_mode = st.session_state.get("app_mode", "compliant")
+    st.session_state.setdefault("top_app_mode_pills", _cur_app_mode)
+    st.session_state.setdefault("sidebar_app_mode_pills", _cur_app_mode)
 
 if "_jump_to_ws" in st.session_state:
     _target_ws = st.session_state.pop("_jump_to_ws")
@@ -1235,10 +1308,142 @@ def _render_mcda_map_fragment(
         )
 
 
+def _render_permissibility_section(
+    bundle: dict[str, Any],
+    *,
+    widget_prefix: str = "perm",
+    show_map_expanded: bool = True,
+) -> dict[str, Any]:
+    """Render the 4-category 'Dopustnost stanovanjske gradnje' map + 5-status legal regime audit table."""
+    typo_keys = ["A", "B", "C"]
+    cur_typo = st.session_state.get("building_typology", "A")
+    if cur_typo not in typo_keys:
+        cur_typo = "A"
+
+    t_c1, t_c2 = st.columns([2.2, 1.2])
+    with t_c1:
+        chosen_typo = st.pills(
+            "Tipologija načrtovanih stavb (presoja po PNRP / PIP)",
+            options=typo_keys,
+            default=cur_typo,
+            format_func=lambda k: BUILDING_TYPOLOGY_SPECS[k]["label_sl"],
+            key=f"{widget_prefix}_typo_pills_{st.session_state.get('bundle_id', 'b')}",
+        ) or cur_typo
+        if chosen_typo != st.session_state.get("building_typology"):
+            st.session_state["building_typology"] = chosen_typo
+    with t_c2:
+        perm_op = st.slider(
+            "Prosojnost karte dopustnosti",
+            min_value=0.25,
+            max_value=0.95,
+            value=0.72,
+            step=0.05,
+            key=f"{widget_prefix}_perm_op_{st.session_state.get('bundle_id', 'b')}",
+        )
+
+    eff_opn_gdf = st.session_state.get("opn_uploaded_gdf")
+    perm_res = evaluate_permissibility_map(
+        bundle,
+        opn_gdf=eff_opn_gdf,
+        building_typology=chosen_typo,
+        include_mixed_cu=bool(st.session_state.get("opn_include_cu", True)),
+    )
+    st.session_state["permissibility_result"] = perm_res
+
+    pm = perm_res["metrics"]
+    if not perm_res["has_official_opn"]:
+        st.warning(
+            "⚠️ **Uradni OPN za to območje ni naložen.** V Načinu 1 (*Načrtovanje v skladu s prostorskimi akti*) "
+            "se informativni proxy OPN **NE uporablja** kot nadomestilo za pravno presojo — nepreverjena območja so označena kot "
+            "**SIVA (manjkajoči podatki)** in izključena iz samodejne izbire lokacij. Uradni OPN naložite v Delovnem prostoru 4 "
+            "ali v stranski vrstici."
+        )
+
+    st.markdown(
+        f"""
+        <div class="gn-kpi-grid">
+          <div class="gn-kpi-card">
+            <div class="gn-kpi-label">ZELENA (Dopustno · Tip {chosen_typo})</div>
+            <div class="gn-kpi-value" style="color:#16A34A;">{pm['zelena_ha']:.1f} ha</div>
+            <div class="gn-kpi-sub">{pm['zelena_pct']:.1f} % območja — vstopa v MCDA</div>
+          </div>
+          <div class="gn-kpi-card">
+            <div class="gn-kpi-label">RUMENA (Pogojno / preveritve)</div>
+            <div class="gn-kpi-value" style="color:#CA8A04;">{pm['rumena_ha']:.1f} ha</div>
+            <div class="gn-kpi-sub">{pm['rumena_pct']:.1f} % — izključeno iz samod. izbire</div>
+          </div>
+          <div class="gn-kpi-card">
+            <div class="gn-kpi-label">RDEČA (Prepoved / nedopustno)</div>
+            <div class="gn-kpi-value" style="color:#DC2626;">{pm['rdeca_ha']:.1f} ha</div>
+            <div class="gn-kpi-sub">{pm['rdeca_pct']:.1f} % — pravno/prostorsko izključeno</div>
+          </div>
+          <div class="gn-kpi-card">
+            <div class="gn-kpi-label">SIVA (Manjkajoči podatki)</div>
+            <div class="gn-kpi-value" style="color:#64748B;">{pm['siva_ha']:.1f} ha</div>
+            <div class="gn-kpi-sub">{pm['siva_pct']:.1f} % — ni dovolj podatkov za presojo</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("🗺️ Karta: Dopustnost stanovanjske gradnje (4 kategorije + vpogled v območja)", expanded=show_map_expanded):
+        pmap = build_permissibility_map(bundle, perm_res, opacity=float(perm_op), height=460)
+        components.html(pmap.get_root().render(), height=470, scrolling=False)
+        leg_items = "".join(
+            f"<span style='display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:#334155;'>"
+            f"<span style='width:12px;height:12px;border-radius:3px;background:{DOPUSTNOST_CLASSES[c]['hex']};"
+            f"display:inline-block;border:1px solid #cbd5e1;'></span>{DOPUSTNOST_CLASSES[c]['label_sl']}</span>"
+            for c in (1, 2, 3, 4)
+        )
+        st.markdown(
+            f"<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:8px 12px;margin-top:4px;'>{leg_items}</div>",
+            unsafe_allow_html=True,
+        )
+
+    with st.expander("📜 Pregled preverjenih pravnih in prostorskih režimov (5 pravnih statusov)", expanded=False):
+        reg_rows = []
+        for r in perm_res["regime_summary"]:
+            st_meta = LEGAL_STATUS_SPECS.get(r["legal_status"], LEGAL_STATUS_SPECS["missing_data"])
+            reg_rows.append(
+                {
+                    "Pravni / prostorski režim": r["regime_sl"],
+                    "Pravni status": f"{st_meta['badge']} {st_meta['label_sl']}",
+                    "Površina [ha]": r["area_ha"],
+                    "Vir podatkov": r["source"],
+                    "Pojasnilo / opomba": r["note"],
+                }
+            )
+        st.dataframe(pd.DataFrame(reg_rows), use_container_width=True, hide_index=True)
+
+    return perm_res
+
+
 @st.fragment
 def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
-    """Instant, @st.fragment-powered MCDA Studio in Workspace 3 (recomputes < 0.2 s)."""
+    """Instant, @st.fragment-powered MCDA Studio in Workspace 3 supporting Mode 1 (legal-first) and Mode 2 (OPN-free)."""
+    app_mode = st.session_state.get("app_mode", "compliant")
+    is_mode1 = app_mode == "compliant"
+
+    _render_active_mode_badge(
+        "Najprej presoja dopustnosti (samo ZELENA v MCDA)"
+        if is_mode1
+        else "Neodvisna MCDA brez OPN (OPN se vrednoti ločeno v 4. zavihku)"
+    )
     _render_methodology_popover("ws3_mcda")
+
+    # In Mode 1, STEP 1 is ALWAYS the Permissibility Map (Dopustnost stanovanjske gradnje) BEFORE MCDA!
+    perm_res: dict[str, Any] | None = None
+    if is_mode1:
+        st.markdown("#### ⚖️ Korak 1: Dopustnost stanovanjske gradnje (OPN / EUP / tipologija / pravni režimi)")
+        perm_res = _render_permissibility_section(bundle, widget_prefix="ws3_perm", show_map_expanded=True)
+        st.markdown("#### 🎯 Korak 2: Večkriterijska analiza primernosti (samo na ZELENIH dopustnih površinah)")
+    else:
+        st.info(
+            "🔍 **Način 2 — Vrednotenje smiselnosti OPN:** OPN je strogo izključen iz omejitev in uteži MCDA. "
+            "Model ocenjuje prostor izključno po naravnih, infrastrukturnih in tehničnih kriterijih."
+        )
+
     preset_keys = list(MCDA_PRESETS.keys())
     preset_labels = {k: MCDA_PRESETS[k]["short_sl"] for k in preset_keys}
 
@@ -1257,7 +1462,6 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
     with col_ctrl:
         st.markdown("#### ⚖️ Uteži kriterijev")
         raw_weights: dict[str, float] = {}
-        # First read current values to display live normalized %
         preview_raw = {k: float(st.session_state.get(f"mcda_w_{k}", DEFAULT_WEIGHTS[k])) for k in CRITERIA_KEYS}
         preview_norm = normalize_weights(preview_raw)
 
@@ -1275,10 +1479,42 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             )
 
         with st.expander("🚫 Trde omejitve (Maska izključitve)", expanded=True):
-            c_b = st.checkbox("Obstoječe stavbe in pozidava", key="mcda_c_exclude_existing_buildings")
-            c_w = st.checkbox("Vodotoki (+15 m priobalni pas)", key="mcda_c_exclude_water")
-            c_fl = st.checkbox("Poplavna nevarnost", key="mcda_c_exclude_flood_zones")
-            c_ls = st.checkbox("Plazljivost terena", key="mcda_c_exclude_landslide_zones")
+            if is_mode1:
+                st.caption("🔒 V Načinu 1 zakonskih prepovedi in maske dopustnosti (`ZELENA`) ni mogoče izklopiti.")
+                c_b = st.checkbox(
+                    "🔒 Obstoječe stavbe in pozidava",
+                    value=True,
+                    disabled=True,
+                    help="Zaklenjeno v Načinu 1: obstoječih stavb ni mogoče izklopiti.",
+                    key="mcda_c_lock_bldg",
+                )
+                c_w = st.checkbox(
+                    "🔒 Vodna telesa in priobalno območje",
+                    value=True,
+                    disabled=True,
+                    help="Zaklenjeno v Načinu 1: vodnih teles in zakonskih omejitev ni mogoče izklopiti.",
+                    key="mcda_c_lock_water",
+                )
+                c_fl = st.checkbox(
+                    "🔒 Poplavna nevarnost",
+                    value=True,
+                    disabled=True,
+                    help="Zaklenjeno v Načinu 1: poplavno ogroženih območij ni mogoče izklopiti.",
+                    key="mcda_c_lock_flood",
+                )
+                c_ls = st.checkbox(
+                    "🔒 Plazljivost terena",
+                    value=True,
+                    disabled=True,
+                    help="Zaklenjeno v Načinu 1: plazljivih območij ni mogoče izklopiti.",
+                    key="mcda_c_lock_land",
+                )
+            else:
+                c_b = st.checkbox("Obstoječe stavbe in pozidava", key="mcda_c_exclude_existing_buildings")
+                c_w = st.checkbox("Vodotoki (orientacijski priobalni pas)", key="mcda_c_exclude_water")
+                c_fl = st.checkbox("Poplavna nevarnost", key="mcda_c_exclude_flood_zones")
+                c_ls = st.checkbox("Plazljivost terena", key="mcda_c_exclude_landslide_zones")
+
             c_st = st.checkbox("Strma pobočja", key="mcda_c_exclude_steep_slopes")
             max_slp = st.slider(
                 "Največji dovoljeni naklon [°]",
@@ -1308,6 +1544,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
         "exclude_forest": c_fo,
     }
 
+    active_typo = st.session_state.get("building_typology", "A")
     mcda_res = run_mcda_analysis(
         bundle,
         weights=raw_weights,
@@ -1316,8 +1553,15 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
         min_score=70.0,
         top_n=5,
         preset_key=st.session_state["mcda_preset_key"],
+        mode=app_mode,
+        building_typology=active_typo,
+        permissibility_result=perm_res,
+        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
     )
-    run_sig = f"{st.session_state['bundle_id']}_{hash((tuple(round(v, 1) for v in raw_weights.values()), tuple(constraints.items()), round(float(min_area_ha), 2))) & 0xFFFFFF:x}"
+    run_sig = (
+        f"{st.session_state['bundle_id']}_{app_mode}_{active_typo}_"
+        f"{hash((tuple(round(v, 1) for v in raw_weights.values()), tuple(constraints.items()), round(float(min_area_ha), 2))) & 0xFFFFFF:x}"
+    )
     st.session_state["mcda_result"] = mcda_res
     st.session_state["mcda_run_id"] = run_sig
 
@@ -1326,7 +1570,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
         _render_mcda_kpi_strip(mcda_res)
         _render_mcda_map_fragment(bundle, mcda_res, run_sig, widget_prefix="ws3_mcda")
 
-        st.markdown("#### 🎯 Najboljša kandidatna območja (Top 5)")
+        st.markdown("#### 🎯 Najboljša kandidatna območja (do 5)")
         candidates = mcda_res["candidate_sites"]
         if candidates:
             cand_df = _build_candidates_dataframe(candidates)
@@ -1342,7 +1586,19 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             sel_idx = cand_opts.index(sel_cand_lbl)
             st.session_state["selected_candidate_site"] = candidates[sel_idx]
         else:
-            st.warning("Nobeno povezano območje ne dosega minimalne površine. Znižajte prag površine ali prilagodite omejitve.")
+            st.error(f"🚫 {mcda_res.get('no_candidate_message') or NO_CANDIDATE_MESSAGE_SL}")
+            eb_rows = [
+                {
+                    "Razlog izključitve": r["label_sl"],
+                    "Površina [ha]": r["area_ha"],
+                    "Delež območja [%]": r["pct_aoi"],
+                }
+                for r in (mcda_res.get("exclusion_breakdown") or [])
+                if r.get("area_ha", 0) > 0
+            ]
+            if eb_rows:
+                st.markdown("##### Pregled razlogov izključitve")
+                st.dataframe(pd.DataFrame(eb_rows), use_container_width=True, hide_index=True)
 
         # Geoinformatics II: Interactive MCDA Sensitivity Analysis (OAT ±% + 4 Scenarios)
         with st.expander("📈 Analiza občutljivosti MCDA (Stabilnost izbora lokacij)", expanded=False):
@@ -1523,32 +1779,38 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 def _render_opn_kpi_strip(opn_res: dict[str, Any]) -> None:
     m = opn_res["metrics"]
+    if not opn_res.get("is_actual_opn_evaluation", True):
+        st.warning(
+            "⚠️ **Uradni OPN ni naložen — to NI vrednotenje občinskega OPN.** "
+            "Samostojna neodvisna MCDA je na voljo v 3. zavihku; za dejansko vrednotenje skladnosti in IoU naložite uradni OPN zgoraj."
+        )
+        return
     html = f"""
     <div class="gn-kpi-grid">
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Skladnost OPN</div>
-        <div class="gn-kpi-value" style="color:#0F766E;">{m['opn_validated_pct']:.1f} %</div>
-        <div class="gn-kpi-sub">Model potrjuje OPN ({m['opn_residential_ha']:.1f} ha)</div>
+        <div class="gn-kpi-label">Skladnost OPN (brez manjk.)</div>
+        <div class="gn-kpi-value" style="color:#16A34A;">{m['opn_validated_pct']:.1f} %</div>
+        <div class="gn-kpi-sub">OPN stan.: {m['opn_residential_ha']:.1f} ha (že pozidano: {m.get('already_builtup_opn_ha', 0.0):.1f} ha)</div>
       </div>
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Skladno (OPN + Model)</div>
-        <div class="gn-kpi-value">{m['concordant_ha']:.1f} ha</div>
+        <div class="gn-kpi-label">ZELENA (Skladno)</div>
+        <div class="gn-kpi-value" style="color:#16A34A;">{m['concordant_ha']:.1f} ha</div>
         <div class="gn-kpi-sub">Pokritost modela: {m['model_covered_by_opn_pct']:.1f} %</div>
       </div>
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Neizkoriščen potencial</div>
+        <div class="gn-kpi-label">MODRA (Potencial zunaj OPN)</div>
         <div class="gn-kpi-value" style="color:#2563EB;">{m['potential_ha']:.1f} ha</div>
-        <div class="gn-kpi-sub">Ni v OPN + Model primerno</div>
+        <div class="gn-kpi-sub">Nepozidano + model primerno</div>
       </div>
       <div class="gn-kpi-card">
-        <div class="gn-kpi-label">Konflikt / Odstopanje</div>
-        <div class="gn-kpi-value" style="color:#E11D48;">{m['conflict_ha']:.1f} ha</div>
-        <div class="gn-kpi-sub">OPN + Model neprimerno</div>
+        <div class="gn-kpi-label">ORANŽNA (Odstopanje OPN)</div>
+        <div class="gn-kpi-value" style="color:#F97316;">{m['conflict_ha']:.1f} ha</div>
+        <div class="gn-kpi-sub">Nepozidano OPN + nižja ocena</div>
       </div>
       <div class="gn-kpi-card">
         <div class="gn-kpi-label">Indeks prekrivanja (IoU)</div>
         <div class="gn-kpi-value">{m['jaccard_iou_pct']:.1f} %</div>
-        <div class="gn-kpi-sub">Prag primernosti ≥ {opn_res['suitability_threshold']:.0f}</div>
+        <div class="gn-kpi-sub">Manjkajoči: {m.get('missing_data_ha', 0.0):.1f} ha (izklj. iz IoU)</div>
       </div>
     </div>
     """
@@ -1557,7 +1819,7 @@ def _render_opn_kpi_strip(opn_res: dict[str, Any]) -> None:
 
 def _render_opn_legend() -> None:
     items = []
-    for cid in (1, 2, 3, 4):
+    for cid in (1, 2, 3, 4, 5):
         spec = CONCORDANCE_CLASSES[cid]
         items.append(
             f"<span style='display:inline-flex;align-items:center;gap:5px;margin-right:12px;font-size:12px;color:#334155;'>"
@@ -1579,7 +1841,7 @@ def _render_opn_map_fragment(
     widget_prefix: str = "opn",
     default_opacity: float = 0.60,
 ) -> None:
-    """Interactive Leaflet 4-class OPN Concordance Map (height=470, Fullscreen + overlay toggles)."""
+    """Interactive Leaflet 5-class OPN Concordance Map (height=470, Fullscreen + overlay toggles)."""
     mg = bundle["master_grid"]
 
     c1, c2 = st.columns([1.6, 1.4])
@@ -1612,7 +1874,7 @@ def _render_opn_map_fragment(
 
     overlays = [
         {
-            "name": "🏛️ Skladnost z OPN (4 razredi)",
+            "name": "🏛️ Vrednotenje OPN (4 razredi + manjkajoči)",
             "image": uri,
             "bounds": bounds,
             "opacity": float(opacity),
@@ -1706,8 +1968,15 @@ def _render_opn_download_guide() -> None:
 
 @st.fragment
 def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any]) -> None:
-    """Interactive Workspace 4 Studio: OPN Concordance Matrix, Conflict Causes, and 300 DPI Report Exports."""
+    """Interactive Workspace 4 Studio: Permissibility Map (Mode 1) & OPN Evaluation Matrix (Mode 2) + 300 DPI Exports."""
+    app_mode = st.session_state.get("app_mode", "compliant")
+    _render_active_mode_badge(
+        "Presoja dopustnosti gradnje po prostorskih aktih"
+        if app_mode == "compliant"
+        else "Primerjava neodvisne MCDA z uradnim OPN (ločeno od že pozidanih naselij)"
+    )
     _render_methodology_popover("ws4_opn")
+
     # Inline OPN uploader synced with session state (RAM-safe bbox streaming, re-clipped per bundle_id!)
     up_col, ctrl1, ctrl2 = st.columns([1.8, 1.2, 1.0])
     cur_bundle_id = str(st.session_state.get("bundle_id") or "")
@@ -1729,6 +1998,7 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
                 st.session_state["opn_upload_sig"] = up_sig
                 st.session_state["opn_result"] = None
                 st.session_state["opn_run_id"] = None
+                st.session_state["permissibility_result"] = None
                 if parsed_gdf is not None and not parsed_gdf.empty:
                     st.session_state["opn_uploaded_gdf"] = parsed_gdf
                     st.session_state["opn_uploaded_name"] = inline_opn.name
@@ -1757,18 +2027,25 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
 
     eff_opn_gdf = st.session_state.get("opn_uploaded_gdf")
 
+    # Always show the Permissibility Map prominently in Mode 1
+    if app_mode == "compliant":
+        st.markdown("#### ⚖️ Karta dopustnosti stanovanjske gradnje (Način 1)")
+        _render_permissibility_section(bundle, widget_prefix="ws4_perm", show_map_expanded=True)
+        st.divider()
+
     opn_res = run_opn_comparison(
         bundle,
         mcda_res,
         opn_gdf=eff_opn_gdf,
         suitability_threshold=float(thresh),
         include_mixed_cu=bool(include_cu),
+        mode=app_mode,
     )
-    run_sig = f"{cur_bundle_id}_{st.session_state.get('mcda_run_id', 'm')}_{int(thresh)}_{int(include_cu)}_{opn_res['opn_source_mode']}_{st.session_state['opn_uploaded_name']}"
+    run_sig = f"{cur_bundle_id}_{app_mode}_{st.session_state.get('mcda_run_id', 'm')}_{int(thresh)}_{int(include_cu)}_{opn_res['opn_source_mode']}_{st.session_state['opn_uploaded_name']}"
     st.session_state["opn_result"] = opn_res
     st.session_state["opn_run_id"] = run_sig
 
-    # Clear Provenance Banner (3-Tier Official vs. Proxy) + 1-Click Clipped Municipality OPN Export
+    # Clear Provenance Banner + 1-Click Clipped Municipality OPN Export
     opn_prov = opn_res.get("opn_provenance") or {}
     if opn_res["opn_source_mode"] == "official":
         ban_c, exp_c = st.columns([2.4, 1.1])
@@ -1808,13 +2085,17 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
                     )
     else:
         st.info(
-            "ℹ️ Trenutno je aktiven **informativni proxy OPN** (iz obstoječe pozidave + 50 m pas). "
-            "Za končno analizo seminarske naloge naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP) "
+            "ℹ️ **Uradni OPN za to območje ni naložen.** Proxy OPN se NE uporablja kot vrednotenje občinskega OPN ali pravna presoja. "
+            "Za popolno vrednotenje OPN naložite uradni občinski OPN (GeoJSON / GPKG / ZIP) "
             "s portala [pis.eprostor.gov.si/pis/prenos-podatkov](https://pis.eprostor.gov.si/pis/prenos-podatkov)."
         )
 
     _render_opn_kpi_strip(opn_res)
     _render_opn_map_fragment(bundle, mcda_res, opn_res, run_sig, widget_prefix="ws4_opn", default_opacity=0.60)
+    pot_reasons = opn_res.get("potential_reasons") or []
+    if opn_res.get("is_actual_opn_evaluation") and pot_reasons:
+        with st.expander("🔎 Verjetni razlogi odstopanj (zakaj so primerna zemljišča zunaj OPN — MODRA)", expanded=False):
+            st.dataframe(pd.DataFrame(pot_reasons), use_container_width=True, hide_index=True)
 
     # Analytical Charts & Tables (2 columns)
     col_l, col_r = st.columns(2, gap="large")
@@ -2550,6 +2831,12 @@ def _render_workspace_5_studio(
     opn_res: dict[str, Any] | None,
 ) -> None:
     """Full Interactive Workspace 5: 3-Mode Site Picker + Parametric Settlement Controls + 3D Studio + Cross-Section & Solar Curve."""
+    _cur_mode_ws5 = st.session_state.get("app_mode", "compliant")
+    _render_active_mode_badge(
+        "Avtomatska izbira območja uporablja samo pravno dopustne (ZELENE) MCDA kandidate."
+        if _cur_mode_ws5 == "compliant"
+        else "Raziskovalna 3D zasnova na izbranem območju (neodvisno od OPN)."
+    )
     mode_labels = {
         "mcda": "🎯 Avtomatsko MCDA območje (Top 5)",
         "draw": "✏️ Ročno nariši območje na karti",
@@ -2593,6 +2880,15 @@ def _render_workspace_5_studio(
             site_info = cands[cand_labels.index(chosen_lbl)]
             st.session_state["selected_candidate_site"] = site_info
             site_sig = f"mcda_r{int(site_info['rank'])}"
+        elif _cur_mode_ws5 == "compliant":
+            st.error((mcda_res or {}).get("no_candidate_message") or NO_CANDIDATE_MESSAGE_SL)
+            st.info(
+                "V **Načinu 1 (Načrtovanje v skladu s prostorskimi akti)** avtomatsko generiranje naselja "
+                "na nedopustnih (RDEČIH), pogojnih (RUMENIH) ali nepreverjenih (SIVIH) površinah ni dovoljeno. "
+                "Naložite uradni občinski OPN, preverite tipologijo stavb v **3. MCDA** ali preklopite na "
+                "**✏️ Ročno nariši območje** oziroma **Način 2 (Vrednotenje smiselnosti OPN)**."
+            )
+            return
         else:
             st.info("Uporabljeno je središčno območje analize (2,25 ha), saj MCDA še ni našel povezanih kandidatnih območij.")
     elif site_mode == "draw":
@@ -3244,7 +3540,19 @@ full_muni_query_to_load = ""
 
 with st.sidebar:
     st.markdown("### 🏘️ GeoNaselje 3D")
-    st.caption("Izbira območja · Celotna Slovenija (D96/TM)")
+    st.caption("Način delovanja · Celotna Slovenija (D96/TM)")
+
+    sb_mode_sel = st.pills(
+        "Način delovanja aplikacije",
+        options=["compliant", "evaluate_opn"],
+        format_func=lambda k: APP_MODE_SPECS[k]["label_sl"],
+        key="sidebar_app_mode_pills",
+    )
+    if sb_mode_sel is not None and sb_mode_sel != st.session_state.get("app_mode"):
+        _switch_app_mode(sb_mode_sel)
+    _sb_ms = APP_MODE_SPECS[st.session_state.get("app_mode", "compliant")]
+    st.caption(_sb_ms["description_sl"])
+    st.divider()
 
     # ONE clean, unambiguous 2-mode selector: Municipality Polygon vs. Place Radius
     b_mode = st.pills(
@@ -3529,6 +3837,9 @@ if active_bundle:
 else:
     active_place_badge = f"📍 {st.session_state['aoi_label']} (pripravljeno)"
 
+_hdr_mode_key = st.session_state.get("app_mode", "compliant")
+_hdr_mode_spec = APP_MODE_SPECS.get(_hdr_mode_key, APP_MODE_SPECS["compliant"])
+
 st.markdown(
     f"""
     <div class="gn-header">
@@ -3537,6 +3848,7 @@ st.markdown(
         <div class="gn-header-sub">Interaktivni 3D pregledovalnik primernosti prostora za načrtovanje stanovanjskih naselij</div>
       </div>
       <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+        <span style="display:inline-flex;align-items:center;padding:4px 11px;border-radius:999px;background:{_hdr_mode_spec['badge_bg']};color:{_hdr_mode_spec['badge_fg']};border:1px solid {_hdr_mode_spec['badge_border']};font-size:12px;font-weight:700;">{_hdr_mode_spec['label_sl']}</span>
         <span class="gn-crs-pill">🇸🇮 D96/TM · EPSG:3794</span>
         <span class="gn-badge">{active_place_badge}</span>
       </div>
@@ -3544,6 +3856,27 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# Prominent Global Operating Mode Selector (mirrored in sidebar)
+_mode_col1, _mode_col2 = st.columns([1.45, 1.55], vertical_alignment="center")
+with _mode_col1:
+    top_mode_sel = st.pills(
+        "Način delovanja",
+        options=["compliant", "evaluate_opn"],
+        format_func=lambda k: APP_MODE_SPECS[k]["label_sl"],
+        key="top_app_mode_pills",
+        label_visibility="collapsed",
+    )
+    if top_mode_sel is not None and top_mode_sel != st.session_state.get("app_mode"):
+        _switch_app_mode(top_mode_sel)
+with _mode_col2:
+    _cur_ms = APP_MODE_SPECS[st.session_state.get("app_mode", "compliant")]
+    st.markdown(
+        f"<div style='padding:6px 12px;border-radius:10px;background:{_cur_ms['badge_bg']};"
+        f"border:1px solid {_cur_ms['badge_border']};color:{_cur_ms['badge_fg']};"
+        f"font-size:12.5px;line-height:1.4;'><strong>{_cur_ms['short_sl']}:</strong> {_cur_ms['description_sl']}</div>",
+        unsafe_allow_html=True,
+    )
 
 chosen_ws = st.pills(
     "Delovni prostor",
@@ -3877,6 +4210,8 @@ if active_ws == WORKSPACES[0]:
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
                     default_resolution_m=float(st.session_state["aoi_resolution_m"]),
+                    app_mode=str(st.session_state.get("app_mode", "compliant")),
+                    building_typology=str(st.session_state.get("building_typology", "A")),
                     progress_cb=lambda _pct, txt: status_box.write(f"⚙️ {txt}"),
                 )
 
@@ -3904,6 +4239,8 @@ if active_ws == WORKSPACES[0]:
 
                 if exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None:
                     _sync_mcda_state_from_result(exec_res["mcda_result"])
+                    if exec_res.get("permissibility_result") is not None:
+                        st.session_state["permissibility_result"] = exec_res["permissibility_result"]
 
                 if exec_res.get("ran_sensitivity") and exec_res.get("sensitivity_result") is not None:
                     st.session_state["mcda_sensitivity_result"] = exec_res["sensitivity_result"]
@@ -3979,6 +4316,7 @@ if active_ws == WORKSPACES[0]:
 # WORKSPACE 2: 🗺️ 2. Podatki in Dejavniki
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[1]:
+    _render_active_mode_badge("Pregled prostorskih dejavnikov, pravnih režimov in izvora podatkov v D96/TM.")
     _render_methodology_popover("ws2_relief")
     bundle = st.session_state["spatial_bundle"]
     bundle_id = st.session_state["bundle_id"]
@@ -4166,8 +4504,15 @@ elif active_ws == WORKSPACES[3]:
                 )
             cur_b = st.session_state["spatial_bundle"]
             if cur_b is not None:
-                mcda_auto = run_mcda_analysis(cur_b)
+                mcda_auto = run_mcda_analysis(
+                    cur_b,
+                    mode=str(st.session_state.get("app_mode", "compliant")),
+                    building_typology=str(st.session_state.get("building_typology", "A")),
+                    opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                )
                 _sync_mcda_state_from_result(mcda_auto)
+                if mcda_auto.get("permissibility_result") is not None:
+                    st.session_state["permissibility_result"] = mcda_auto["permissibility_result"]
             st.rerun()
     else:
         _render_opn_workspace_studio(active_bundle, st.session_state["mcda_result"])
@@ -4203,8 +4548,15 @@ elif active_ws == WORKSPACES[4]:
                 )
             cur_b = st.session_state["spatial_bundle"]
             if cur_b is not None:
-                mcda_auto = run_mcda_analysis(cur_b)
+                mcda_auto = run_mcda_analysis(
+                    cur_b,
+                    mode=str(st.session_state.get("app_mode", "compliant")),
+                    building_typology=str(st.session_state.get("building_typology", "A")),
+                    opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                )
                 _sync_mcda_state_from_result(mcda_auto)
+                if mcda_auto.get("permissibility_result") is not None:
+                    st.session_state["permissibility_result"] = mcda_auto["permissibility_result"]
             st.rerun()
     else:
         _render_workspace_5_studio(

@@ -662,6 +662,19 @@ def find_top_candidate_sites(
 # ---------------------------------------------------------------------------
 # 4. Full Weighted Linear Combination (WLC) Orchestrator
 # ---------------------------------------------------------------------------
+NO_CANDIDATE_MESSAGE_SL: str = (
+    "Na izbranem območju glede na preverjene prostorske pogoje in zahteve ni bilo mogoče "
+    "določiti ustrezne lokacije za načrtovano stanovanjsko naselje."
+)
+
+MODE1_LOCKED_CONSTRAINTS: tuple[str, ...] = (
+    "exclude_existing_buildings",
+    "exclude_water",
+    "exclude_flood_zones",
+    "exclude_landslide_zones",
+)
+
+
 def run_mcda_analysis(
     spatial_bundle: dict[str, Any],
     weights: dict[str, float] | None = None,
@@ -671,8 +684,20 @@ def run_mcda_analysis(
     min_score: float = 70.0,
     top_n: int = 5,
     preset_key: str | None = None,
+    mode: str = "compliant",
+    building_typology: str = "A",
+    permissibility_result: dict[str, Any] | None = None,
+    opn_gdf: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute full D96/TM Multi-Criteria Suitability Analysis (WLC + Exclusions + Top-N Candidate Sites)."""
+    """Execute D96/TM Multi-Criteria Suitability Analysis in Mode 1 (compliant) or Mode 2 (evaluate_opn).
+
+    - Mode 1 (``compliant``): Legal permissibility (``M_dopustnost``, ZELENA only for typology A/B/C)
+      and locked legal prohibitions are strictly applied BEFORE WLC:
+      ``S(x,y) = M_dopustnost(x,y) * M_omejitve(x,y) * sum(w_i * c_i)``.
+      All RUMENA / RDEČA / SIVA / prohibited pixels become ``NaN`` and cannot enter candidate selection.
+    - Mode 2 (``evaluate_opn``): OPN is strictly NOT an exclusion mask and NOT a criterion.
+      Independent MCDA runs on natural, infrastructural, and technical criteria only.
+    """
     mg = spatial_bundle["master_grid"]
     h, w = int(mg["height"]), int(mg["width"])
     res_m = float(mg["resolution_m"])
@@ -681,10 +706,70 @@ def run_mcda_analysis(
     aoi_mask = np.asarray(aoi_mask_raw, dtype=bool) if aoi_mask_raw is not None else np.ones((h, w), dtype=bool)
     total_area_ha = max(1e-6, float(np.sum(aoi_mask)) * cell_area_ha)
 
+    eff_mode = "evaluate_opn" if str(mode or "").strip().lower() == "evaluate_opn" else "compliant"
+    typo = str(building_typology or "A").strip().upper()
+    if typo not in ("A", "B", "C"):
+        typo = "A"
+
+    eff_constraints = dict(DEFAULT_CONSTRAINTS)
+    if constraints:
+        eff_constraints.update(constraints)
+    if eff_mode == "compliant":
+        # Legal prohibitions CANNOT be disabled in Mode 1
+        for lk in MODE1_LOCKED_CONSTRAINTS:
+            eff_constraints[lk] = True
+
     norm_w = normalize_weights(weights)
     criteria = normalize_criteria(spatial_bundle)
-    excl_res = build_exclusion_mask(spatial_bundle, constraints=constraints)
-    excl_mask = np.asarray(excl_res["exclusion_mask"], dtype=bool) & aoi_mask
+    excl_res = build_exclusion_mask(spatial_bundle, constraints=eff_constraints)
+    tech_excl_mask = np.asarray(excl_res["exclusion_mask"], dtype=bool) & aoi_mask
+    breakdown_rows: list[dict[str, Any]] = list(excl_res["breakdown"])
+
+    # Mode 1: compute / apply strict M_dopustnost (1 ONLY on ZELENA pixels for typology A/B/C)
+    perm_res_used: dict[str, Any] | None = None
+    if eff_mode == "compliant":
+        if permissibility_result is not None:
+            perm_res_used = permissibility_result
+        else:
+            from opn_primerjava import evaluate_permissibility_map
+
+            perm_res_used = evaluate_permissibility_map(
+                spatial_bundle,
+                opn_gdf=opn_gdf,
+                building_typology=typo,
+            )
+        m_dopustnost = np.asarray(perm_res_used["m_dopustnost"], dtype=bool) & aoi_mask
+        m_omejitve = (~tech_excl_mask) & aoi_mask
+        combined_valid = m_dopustnost & m_omejitve
+        excl_mask = aoi_mask & (~combined_valid)
+
+        # Prepend legal permissibility exclusion reasons to breakdown for full transparency
+        perm_cls = np.asarray(perm_res_used["permissibility_class"].values, dtype=np.uint8)
+        legal_rows: list[dict[str, Any]] = []
+        for cid_p, lbl_p in (
+            (3, f"RDEČA — Pravna prepoved / nedopustna raba za Tip {typo}"),
+            (2, "RUMENA — Pogojno dopustno / potrebne dodatne preveritve (izključeno iz samodejne izbire)"),
+            (4, "SIVA — Manjkajoči pravni podatki (npr. manjkajoč uradni OPN)"),
+        ):
+            px_p = int(np.sum((perm_cls == cid_p) & aoi_mask))
+            if px_p > 0:
+                a_p = px_p * cell_area_ha
+                legal_rows.append(
+                    {
+                        "key": f"perm_class_{cid_p}",
+                        "label_sl": lbl_p,
+                        "enabled": True,
+                        "locked": True,
+                        "pixels": px_p,
+                        "area_ha": round(a_p, 2),
+                        "pct_aoi": round((a_p / total_area_ha) * 100.0, 1),
+                    }
+                )
+        breakdown_rows = legal_rows + breakdown_rows
+    else:
+        # Mode 2: OPN is strictly NOT an exclusion mask or criterion
+        m_dopustnost = aoi_mask.copy()
+        excl_mask = tech_excl_mask
 
     # Weighted Linear Combination (vectorized float32)
     score = np.zeros((h, w), dtype=np.float32)
@@ -692,7 +777,7 @@ def run_mcda_analysis(
         score += float(norm_w[k]) * np.asarray(criteria[k].values, dtype=np.float32)
     score = np.clip(score, 0.0, 100.0).astype(np.float32)
 
-    # Strictly enforce hard exclusion mask AND municipality polygon mask
+    # Strictly remove excluded / non-ZELENA cells (NaN, not just 0) so high solar/roads NEVER override bans
     score_masked = np.where((~aoi_mask) | excl_mask, np.nan, score).astype(np.float32)
     score_zeroed = np.where((~aoi_mask) | excl_mask, 0.0, score).astype(np.float32)
 
@@ -739,12 +824,23 @@ def run_mcda_analysis(
         top_n=top_n,
     )
 
+    excl_ha_total = round(float(np.sum(excl_mask)) * cell_area_ha, 2)
+    excl_pct_total = round((excl_ha_total / total_area_ha) * 100.0, 1)
+    excl_da = xr.DataArray(
+        np.where(aoi_mask, excl_mask.astype(np.uint8), 0).astype(np.uint8),
+        coords={"y": mg["y_coords"], "x": mg["x_coords"]},
+        dims=("y", "x"),
+        name="exclusion_mask",
+    )
+    excl_da = excl_da.rio.write_crs("EPSG:3794", inplace=False)
+    excl_da = excl_da.rio.write_transform(mg["transform"], inplace=False)
+
     suit_score_da = make_master_dataarray(
         score_masked,
         mg,
         name="suitability_score",
         units="0-100",
-        attrs={"crs": "EPSG:3794", "preset": preset_key or "custom"},
+        attrs={"crs": "EPSG:3794", "preset": preset_key or "custom", "mode": eff_mode, "typology": typo},
     )
     suit_class_da = xr.DataArray(
         cls,
@@ -755,32 +851,46 @@ def run_mcda_analysis(
     suit_class_da = suit_class_da.rio.write_crs("EPSG:3794", inplace=False)
     suit_class_da = suit_class_da.rio.write_transform(mg["transform"], inplace=False)
 
+    # Separate already built-up vs undeveloped land for honest Mode 2 reporting
+    b_osm = _get_raster_array(spatial_bundle, "existing_buildings_mask", fill_value=0.0) > 0.5
+    b_wc = _get_raster_array(spatial_bundle, "builtup_mask", fill_value=0.0) > 0.5
+    builtup_ha = round(float(np.sum((b_osm | b_wc) & aoi_mask)) * cell_area_ha, 2)
+    undeveloped_ha = round(max(0.0, total_area_ha - builtup_ha), 2)
+
     c5 = class_areas[4]
     c4 = class_areas[3]
+    no_cand_msg = NO_CANDIDATE_MESSAGE_SL if len(candidates) == 0 else None
 
     return {
+        "mode": eff_mode,
+        "building_typology": typo,
+        "permissibility_result": perm_res_used,
+        "m_dopustnost": m_dopustnost,
+        "no_candidate_message": no_cand_msg,
         "suitability_score": suit_score_da,
         "suitability_score_zeroed": score_zeroed,
         "suitability_class": suit_class_da,
         "exclusion_mask": excl_mask,
-        "exclusion_da": excl_res["exclusion_da"],
+        "exclusion_da": excl_da,
         "criteria": criteria,
         "weights_normalized": norm_w,
         "weights_pct": {k: round(norm_w[k] * 100.0, 1) for k in CRITERIA_KEYS},
-        "constraints_used": excl_res["constraints_used"],
-        "exclusion_breakdown": excl_res["breakdown"],
+        "constraints_used": eff_constraints,
+        "exclusion_breakdown": breakdown_rows,
         "class_areas": class_areas,
         "candidate_sites": candidates,
         "summary": {
             "total_area_ha": round(total_area_ha, 2),
+            "builtup_area_ha": builtup_ha,
+            "undeveloped_area_ha": undeveloped_ha,
             "class5_ha": c5["area_ha"],
             "class5_pct": c5["pct_aoi"],
             "class4_ha": c4["area_ha"],
             "class4_pct": c4["pct_aoi"],
             "suitable_45_ha": round(c4["area_ha"] + c5["area_ha"], 2),
             "suitable_45_pct": round(c4["pct_aoi"] + c5["pct_aoi"], 2),
-            "excluded_ha": excl_res["total_excluded_ha"],
-            "excluded_pct": excl_res["total_excluded_pct"],
+            "excluded_ha": excl_ha_total,
+            "excluded_pct": excl_pct_total,
             "mean_score": mean_score,
             "max_score": max_score,
             "num_candidates": len(candidates),
