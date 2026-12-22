@@ -4652,6 +4652,23 @@ def build_full_technical_report_md(
     ]
     if eff_mode == "evaluate_opn" or (model_3d_gen and model_3d_gen.get("is_hypothetical_mode2")):
         lines.extend([f"> ⚠️ **OPOZORILO:** {HYPOTHETICAL_MODE2_WARNING_SL}", ""])
+    opn_prov_rep = (
+        (opn_result or {}).get("opn_provenance")
+        or ((mcda_result or {}).get("permissibility_result") or {}).get("opn_provenance")
+        or spatial_bundle.get("opn_source_meta")
+        or {}
+    )
+    has_off_opn_rep = bool(
+        (opn_result and opn_result.get("is_actual_opn_evaluation"))
+        or (mcda_result and (mcda_result.get("permissibility_result") or {}).get("has_official_opn"))
+        or spatial_bundle.get("opn_source_mode") == "official"
+    )
+    opn_line_rep = (
+        f"🟢 **Uradni OPN:** {opn_prov_rep.get('source_name') or 'PIS / GURS NRP'} "
+        f"(datum: {opn_prov_rep.get('downloaded_date') or date.today().strftime('%d. %m. %Y')})"
+        if has_off_opn_rep
+        else "⚪ **Uradni OPN:** MANJKAJOČI PODATKI (uradni OPN ni naložen; proxy se v Načinu 1 ne uporablja kot pravna presoja)"
+    )
     lines.extend(
         [
             "## 1. Območje analize in izvor prostorskih podatkov",
@@ -4660,6 +4677,7 @@ def build_full_technical_report_md(
             f"- **Model reliefa (DMR):** {spatial_bundle.get('dem_source')}",
             f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
             f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
+            f"- {opn_line_rep}",
         ]
     )
     if prov:
@@ -4831,37 +4849,72 @@ def benchmark_top5_sites_in_3d(
     *,
     season: str = "winter",
     mcda_result: dict[str, Any] | None = None,
+    app_mode: str | None = None,
+    opn_gdf: Any = None,
 ) -> dict[str, Any]:
-    """Run the EXACT same concept & SettlementDesignParams across up to Top-5 MCDA sites and compare 2D vs. 3D ranks."""
+    """Run the EXACT same concept & SettlementDesignParams across up to Top-5 MCDA sites and compare 2D vs. 3D ranks.
+
+    - Mode 1 (``compliant``): benchmarks ONLY ZELENA admissible sites with active per-site EUP/OPN PIP enforced.
+    - Mode 2 (``evaluate_opn``): runs hypothetical multi-site 3D comparison with mandatory research-scenario disclaimer.
+    """
     p_base = coerce_design_params(params)
     p_base.is_custom_polygon = False
+    eff_mode = (
+        ("evaluate_opn" if str(app_mode) == "evaluate_opn" else "compliant")
+        if app_mode is not None
+        else p_base.app_mode
+    )
+    p_base.app_mode = eff_mode
+    p_base.enforce_pip_limits = eff_mode == "compliant"
+    is_hyp_m2 = eff_mode == "evaluate_opn"
     ckey = concept_key if concept_key in CONCEPT_SPECS else "A"
     sites = list(candidates or [])[:5]
+
+    resolve_pip_fn = None
+    if eff_mode == "compliant":
+        try:
+            from opn_primerjava import resolve_site_pip_rule as resolve_pip_fn
+        except Exception:
+            resolve_pip_fn = None
 
     raw_records: list[dict[str, Any]] = []
     for idx, site in enumerate(sites, start=1):
         rank_2d = int(site.get("rank", idx))
+        site_pip = p_base.pip_rule
+        if eff_mode == "compliant" and resolve_pip_fn is not None and site.get("polygon_d96") is not None:
+            try:
+                site_pip = resolve_pip_fn(site["polygon_d96"], spatial_bundle, opn_gdf=opn_gdf)
+            except Exception:
+                pass
+        p_site = coerce_design_params(p_base.to_dict())
+        p_site.app_mode = eff_mode
+        p_site.pip_rule = site_pip
+        p_site.enforce_pip_limits = eff_mode == "compliant"
+
         gen_s = generate_settlement_concepts(
             site,
             spatial_bundle,
-            params=p_base,
+            params=p_site,
             mcda_result=mcda_result,
             only_concepts=(ckey,),
+            app_mode=eff_mode,
+            pip_rule=site_pip,
         )
         eval_s = evaluate_settlement_concepts(gen_s, spatial_bundle, season=season, hour=12.0)
         concept_s = gen_s["concepts"][ckey]
         ev_s = eval_s["evaluations"][ckey]
+        is_perm_site = bool(concept_s.get("is_permissible", True))
         topo_s = run_topological_validation(
             concept_s,
             site,
             spatial_bundle,
-            p_base,
+            p_site,
             existing_buildings=gen_s.get("existing_buildings"),
         )
 
         achieved_u = int(ev_s["achieved_units"])
         target_u = int(ev_s["target_units"])
-        fulfill_pct = min(100.0, (achieved_u / max(1, target_u)) * 100.0)
+        fulfill_pct = min(100.0, (achieved_u / max(1, target_u)) * 100.0) if is_perm_site else 0.0
         unsh_pct = float(ev_s["daily_unshaded_pct"])
         sun_h = float(ev_s["daily_sun_hours"])
         cut_m3 = float(ev_s["cut_m3"])
@@ -4869,26 +4922,31 @@ def benchmark_top5_sites_in_3d(
         net_m3 = float(ev_s["net_balance_m3"])
         ew_per_unit = (cut_m3 + fill_m3) / max(1, achieved_u)
         fzp_pct = float(ev_s["fzp_pct"])
-        topo_pct = float(topo_s["pass_rate_pct"])
+        topo_pct = float(topo_s["pass_rate_pct"]) if is_perm_site else 0.0
 
         # Transparent 3D composite score (0–100):
         # 25% Target Unit Fulfillment + 25% Hourly Solar + 25% Low Earthwork/unit + 15% FZP + 10% Topology
-        earthwork_score = float(np.clip(100.0 - ew_per_unit * 0.45, 0.0, 100.0))
-        fzp_score = float(np.clip((fzp_pct / 75.0) * 100.0, 0.0, 100.0))
-        score_3d = round(
-            0.25 * fulfill_pct
-            + 0.25 * unsh_pct
-            + 0.25 * earthwork_score
-            + 0.15 * fzp_score
-            + 0.10 * topo_pct,
-            1,
-        )
+        if not is_perm_site or achieved_u == 0:
+            score_3d = 0.0
+        else:
+            earthwork_score = float(np.clip(100.0 - ew_per_unit * 0.45, 0.0, 100.0))
+            fzp_score = float(np.clip((fzp_pct / 75.0) * 100.0, 0.0, 100.0))
+            score_3d = round(
+                0.25 * fulfill_pct
+                + 0.25 * unsh_pct
+                + 0.25 * earthwork_score
+                + 0.15 * fzp_score
+                + 0.10 * topo_pct,
+                1,
+            )
 
         raw_records.append(
             {
                 "site_info": site,
                 "label": str(site.get("label") or f"Kandidatno območje #{rank_2d}"),
                 "location_hint": str(site.get("location_hint") or "—"),
+                "is_permissible": is_perm_site,
+                "pip_pnrp": str((site_pip or {}).get("pnrp_code") or "—"),
                 "rank_2d": rank_2d,
                 "mcda_score_2d": round(float(site.get("mean_score", 0.0)), 1),
                 "site_slope_2d_deg": round(float(site.get("mean_slope_deg", ev_s["mean_building_slope_deg"])), 1),
@@ -4911,7 +4969,7 @@ def benchmark_top5_sites_in_3d(
         )
 
     # Sort by score_3d descending to assign rank_3d (1..N)
-    sorted_by_3d = sorted(raw_records, key=lambda r: (r["score_3d"], r["mcda_score_2d"]), reverse=True)
+    sorted_by_3d = sorted(raw_records, key=lambda r: (r["is_permissible"], r["score_3d"], r["mcda_score_2d"]), reverse=True)
     for r3, rec in enumerate(sorted_by_3d, start=1):
         rec["rank_3d"] = r3
         rec["rank_shift"] = int(rec["rank_2d"] - r3)
@@ -4925,6 +4983,7 @@ def benchmark_top5_sites_in_3d(
             {
                 "Lokacija": f"#{rec['rank_2d']}",
                 "Lega": rec["location_hint"],
+                "Status PIP": "🟢 Dopustno" if (rec["is_permissible"] and not is_hyp_m2) else ("🟡 Hipotetično (Način 2)" if is_hyp_m2 else "🔴 Nedopustno"),
                 "2D MCDA rang": rec["rank_2d"],
                 "3D rang": rec["rank_3d"],
                 "Premik": shift_str,
@@ -4945,7 +5004,11 @@ def benchmark_top5_sites_in_3d(
     rank_changed = bool(winner_3d and site_2d_1 and winner_3d["rank_2d"] != site_2d_1["rank_2d"])
 
     if winner_3d is None or site_2d_1 is None:
-        summary_sl = "Ni najdenih kandidatnih območij za 3D primerjavo."
+        summary_sl = (
+            "Na izbranem območju v Načinu 1 ni dopustnih (ZELENIH) kandidatnih lokacij za 3D primerjavo."
+            if eff_mode == "compliant"
+            else "Ni najdenih kandidatnih območij za 3D primerjavo."
+        )
     elif not rank_changed:
         summary_sl = (
             f"**2D zmagovalec (#1, {site_2d_1['location_hint']}) je potrdil 1. mesto tudi po 3D postavitvi naselja** "
@@ -4981,6 +5044,9 @@ def benchmark_top5_sites_in_3d(
         )
 
     return {
+        "app_mode": eff_mode,
+        "is_hypothetical_mode2": is_hyp_m2,
+        "mode2_warning_sl": HYPOTHETICAL_MODE2_WARNING_SL if is_hyp_m2 else "",
         "concept_key": ckey,
         "season": season,
         "records": sorted_by_3d,

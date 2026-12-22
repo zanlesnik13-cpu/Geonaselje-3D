@@ -1193,14 +1193,28 @@ def execute_geonaselje_plan(
         )
         ran_opn = True
 
-    elif action in {"model_3d", "topological_check", "export_cityjson"} and bundle is not None and mcda_result is not None:
+    blocked_by_mode1 = False
+    if action in {"model_3d", "topological_check", "export_cityjson"} and bundle is not None and mcda_result is not None:
         d_params = _build_design_params()
+        d_params.app_mode = "evaluate_opn" if app_mode == "evaluate_opn" else "compliant"
+        d_params.enforce_pip_limits = d_params.app_mode == "compliant"
         cands_chk = mcda_result.get("candidate_sites") or []
-        if app_mode == "compliant" and not cands_chk:
-            module_note = mcda_result.get("no_candidate_message") or (
-                "Na izbranem območju glede na preverjene prostorske pogoje in zahteve "
-                "ni bilo mogoče določiti ustrezne lokacije za načrtovano stanovanjsko naselje."
-            )
+        perm_res = mcda_result.get("permissibility_result") or {}
+        if d_params.app_mode == "compliant" and (not cands_chk or not perm_res.get("has_official_opn", True)):
+            blocked_by_mode1 = True
+            model_3d_result = None
+            if not perm_res.get("has_official_opn", True):
+                module_note = (
+                    "Generiranje 3D zasnove naselja v Načinu 1 (Načrtovanje v skladu s prostorskimi akti) je blokirano: "
+                    "uradni občinski OPN ni naložen (celotno območje je označeno kot SIVA — manjkajoči podatki). "
+                    "Informativni proxy OPN se v Načinu 1 NE uporablja kot pravna presoja. Naložite uradni OPN ali "
+                    "preklopite v Način 2 (Vrednotenje smiselnosti OPN) za raziskovalni scenarij."
+                )
+            else:
+                module_note = mcda_result.get("no_candidate_message") or (
+                    "Na izbranem območju glede na preverjene prostorske pogoje in zahteve "
+                    "ni bilo mogoče določiti ustrezne lokacije za načrtovano stanovanjsko naselje."
+                )
         else:
             need_gen = (action == "model_3d") or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
             if need_gen:
@@ -1212,28 +1226,54 @@ def execute_geonaselje_plan(
                 cands = cands_chk
                 req_rank = max(1, int(route.get("candidate_rank", 1)))
                 site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
+                site_pip = None
+                if d_params.app_mode == "compliant" and site_info is not None and site_info.get("polygon_d96") is not None:
+                    try:
+                        from opn_primerjava import resolve_site_pip_rule
+                        site_pip = resolve_site_pip_rule(site_info["polygon_d96"], bundle, opn_gdf=opn_gdf)
+                    except Exception:
+                        site_pip = None
+                d_params.pip_rule = site_pip
                 season = str(route.get("season") or "winter")
-                gen_b = generate_settlement_concepts(site_info, bundle, params=d_params, mcda_result=mcda_result)
-                eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
-                pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
-                topology_result = run_topological_validation(
-                    gen_b["concepts"][pref_c],
+                gen_b = generate_settlement_concepts(
                     site_info,
                     bundle,
-                    d_params,
-                    existing_buildings=gen_b.get("existing_buildings"),
+                    params=d_params,
+                    mcda_result=mcda_result,
+                    app_mode=d_params.app_mode,
+                    pip_rule=site_pip,
                 )
-                model_3d_result = {
-                    "gen": gen_b,
-                    "eval": eval_b,
-                    "active_concept": pref_c,
-                    "site_info": site_info,
-                    "lod_level": eff_lod,
-                    "topology_report": topology_result,
-                    "design_params": d_params.to_dict(),
-                }
-                ran_model_3d = True
-                ran_topology = True
+                eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
+                pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
+                if d_params.app_mode == "compliant" and not gen_b["concepts"][pref_c].get("is_permissible", True):
+                    perm_cs = gen_b.get("permissible_concepts") or []
+                    if perm_cs:
+                        pref_c = perm_cs[0]
+                    else:
+                        blocked_by_mode1 = True
+                        model_3d_result = None
+                        module_note = gen_b["concepts"][pref_c].get("inadmissible_reason_sl") or (
+                            "Izbrana tipologija naselja na tem območju po veljavnih prostorskih aktih ni dopustna."
+                        )
+                if not blocked_by_mode1:
+                    topology_result = run_topological_validation(
+                        gen_b["concepts"][pref_c],
+                        site_info,
+                        bundle,
+                        d_params,
+                        existing_buildings=gen_b.get("existing_buildings"),
+                    )
+                    model_3d_result = {
+                        "gen": gen_b,
+                        "eval": eval_b,
+                        "active_concept": pref_c,
+                        "site_info": site_info,
+                        "lod_level": eff_lod,
+                        "topology_report": topology_result,
+                        "design_params": d_params.to_dict(),
+                    }
+                    ran_model_3d = True
+                    ran_topology = True
             else:
                 gen_b = model_3d_result["gen"]
                 eval_b = model_3d_result["eval"]
@@ -1241,7 +1281,7 @@ def execute_geonaselje_plan(
                 site_info = model_3d_result.get("site_info")
                 eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
 
-            if action == "topological_check":
+            if not blocked_by_mode1 and action == "topological_check":
                 topology_result = run_topological_validation(
                     gen_b["concepts"][pref_c],
                     site_info,
@@ -1254,7 +1294,7 @@ def execute_geonaselje_plan(
                 model_3d_result["active_concept"] = pref_c
                 ran_topology = True
 
-            elif action == "export_cityjson":
+            elif not blocked_by_mode1 and action == "export_cityjson":
                 if topology_result is None:
                     topology_result = run_topological_validation(
                         gen_b["concepts"][pref_c],
@@ -1286,24 +1326,34 @@ def execute_geonaselje_plan(
                 }
 
     elif action == "benchmark_top5_3d" and bundle is not None and mcda_result is not None:
-        if progress_cb is not None:
-            try:
-                progress_cb(0.94, "Primerjam enako 3D zasnovo naselja na vseh Top-5 MCDA lokacijah (2D vs. 3D)...")
-            except Exception:
-                pass
         cands = mcda_result.get("candidate_sites") or []
-        d_params = _build_design_params()
-        ckey = route.get("preferred_concept") or ((model_3d_result or {}).get("active_concept") if isinstance(model_3d_result, dict) else None) or "A"
-        season = str(route.get("season") or "winter")
-        benchmark_result = benchmark_top5_sites_in_3d(
-            cands,
-            bundle,
-            concept_key=ckey,
-            params=d_params,
-            season=season,
-            mcda_result=mcda_result,
-        )
-        ran_benchmark = True
+        if app_mode == "compliant" and not cands:
+            blocked_by_mode1 = True
+            benchmark_result = None
+            module_note = mcda_result.get("no_candidate_message") or (
+                "V Načinu 1 ni dopustnih (ZELENIH) kandidatnih lokacij za 3D primerjavo Top-5."
+            )
+        else:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.94, "Primerjam enako 3D zasnovo naselja na vseh Top-5 MCDA lokacijah (2D vs. 3D)...")
+                except Exception:
+                    pass
+            d_params = _build_design_params()
+            d_params.app_mode = "evaluate_opn" if app_mode == "evaluate_opn" else "compliant"
+            ckey = route.get("preferred_concept") or ((model_3d_result or {}).get("active_concept") if isinstance(model_3d_result, dict) else None) or "A"
+            season = str(route.get("season") or "winter")
+            benchmark_result = benchmark_top5_sites_in_3d(
+                cands,
+                bundle,
+                concept_key=ckey,
+                params=d_params,
+                season=season,
+                mcda_result=mcda_result,
+                app_mode=d_params.app_mode,
+                opn_gdf=opn_gdf,
+            )
+            ran_benchmark = True
 
     map_export: dict[str, Any] | None = None
     if action == "generate_map" and bundle is not None:
@@ -1330,6 +1380,7 @@ def execute_geonaselje_plan(
             mcda_result=mcda_result,
             opn_result=opn_result,
             map_type=eff_map_type,
+            app_mode=app_mode,
             fmt="png",
         )
         pdf_bytes = render_geonaselje_print_map(
@@ -1337,6 +1388,7 @@ def execute_geonaselje_plan(
             mcda_result=mcda_result,
             opn_result=opn_result,
             map_type=eff_map_type,
+            app_mode=app_mode,
             fmt="pdf",
         )
         slug = bundle["master_grid"].get("municipality_key") or "slovenija"
@@ -1365,6 +1417,8 @@ def execute_geonaselje_plan(
         "ran_model_3d": ran_model_3d,
         "ran_topology": ran_topology,
         "ran_benchmark": ran_benchmark,
+        "blocked_by_mode1": blocked_by_mode1,
+        "app_mode": app_mode,
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -1624,9 +1678,48 @@ def _generate_local_geonaselje_reply(
     topology_result: dict[str, Any] | None = None,
     cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
+    app_mode: str = "compliant",
+    blocked_by_mode1: bool = False,
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
     action = str(route.get("action") or "chat_qa")
+
+    if blocked_by_mode1:
+        place_b = (bundle or {}).get("master_grid", {}).get("municipality_label", "izbrano območje")
+        perm_r = (mcda_result or {}).get("permissibility_result") or {}
+        has_opn = bool(perm_r.get("has_official_opn", False))
+        excl_rows = [
+            f"- **{b['label_sl']}:** {b['area_ha']:.1f} ha ({b['pct_aoi']:.1f} %)"
+            for b in ((mcda_result or {}).get("exclusion_breakdown") or [])
+            if b.get("enabled") and float(b.get("area_ha", 0.0)) > 0
+        ]
+        lines = [
+            f"### 🚫 Generiranje 3D zasnove naselja je blokirano ({place_b})",
+            "**Aktivni način delovanja:** 🏗️ *Načrtovanje v skladu s prostorskimi akti (Način 1)*.",
+            "",
+            f"> {module_note or 'Na izbranem območju glede na preverjene prostorske pogoje in zahteve ni bilo mogoče določiti ustrezne lokacije za načrtovano stanovanjsko naselje.'}",
+            "",
+            "#### Pravni in prostorski razlogi zavrnitve",
+        ]
+        if not has_opn:
+            lines.append(
+                "- **Manjkajoči uradni občinski OPN:** Celotno območje je označeno kot **SIVA (nepreverjeni podatki)**. "
+                "Informativni proxy OPN se v Načinu 1 **ne sme** uporabljati kot pravna potrditev dopustnosti gradnje."
+            )
+        if excl_rows:
+            lines.extend(excl_rows[:6])
+        else:
+            lines.append("- Nobeno povezano območje ne spada v kategorijo **ZELENA** (preverjeno dopustno za izbrano tipologijo).")
+        lines.extend(
+            [
+                "",
+                "#### Kako nadaljevati?",
+                "- Naložite uradni občinski OPN (GeoJSON / GPKG / ZIP) s portala **pis.eprostor.gov.si/pis/prenos-podatkov**.",
+                "- V zavihku **3. MCDA** preverite karto *Dopustnost stanovanjske gradnje* ali preizkusite drugo tipologijo stavb (`A`, `B`, `C`).",
+                "- Če želite izvesti **raziskovalni (hipotetični) scenarij** ne glede na veljavni OPN, preklopite na **🔍 Način 2: Vrednotenje smiselnosti OPN**.",
+            ]
+        )
+        return "\n".join(lines)
 
     if action == "ask_clarification":
         return (
@@ -1929,14 +2022,16 @@ def generate_geonaselje_reply(
     topology_result: dict[str, Any] | None = None,
     cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
+    app_mode: str = "compliant",
+    blocked_by_mode1: bool = False,
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
     paid_api_key: str | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict[str, Any]:
     """Generate a crisp urban-planning narrative via Gemini (Free->Paid failover) or clean local report."""
-    # Short-circuit deterministic export/check actions cleanly without burning API quota
-    if route.get("action") in ("ask_clarification", "generate_map", "export_cityjson", "topological_check", "sensitivity_mcda", "benchmark_top5_3d"):
+    # Short-circuit Mode 1 legal/spatial refusals & deterministic export/check actions cleanly without burning API quota
+    if blocked_by_mode1 or route.get("action") in ("ask_clarification", "generate_map", "export_cityjson", "topological_check", "sensitivity_mcda", "benchmark_top5_3d"):
         return {
             "reply_md": _generate_local_geonaselje_reply(
                 route,
@@ -1949,12 +2044,15 @@ def generate_geonaselje_reply(
                 topology_result=topology_result,
                 cityjson_export=cityjson_export,
                 module_note=module_note,
+                app_mode=app_mode,
+                blocked_by_mode1=blocked_by_mode1,
             ),
-            "used_model": "GeoNaselje 3D Usmerjevalnik",
+            "used_model": "GeoNaselje 3D Pravna kontrola (Način 1)" if blocked_by_mode1 else "GeoNaselje 3D Usmerjevalnik",
             "api_tier": None,
             "failover_note": "",
             "action": route.get("action", "chat_qa"),
             "focus_layer": route.get("focus_layer", "solar_index"),
+            "blocked_by_mode1": blocked_by_mode1,
         }
 
     keys = get_gemini_api_keys(free_key=free_api_key, paid_key=paid_api_key)
@@ -1971,12 +2069,15 @@ def generate_geonaselje_reply(
                 topology_result=topology_result,
                 cityjson_export=cityjson_export,
                 module_note=module_note,
+                app_mode=app_mode,
+                blocked_by_mode1=blocked_by_mode1,
             ),
             "used_model": "Lokalni analizator (brez API ključa)",
             "api_tier": None,
             "failover_note": "",
             "action": route.get("action", "chat_qa"),
             "focus_layer": route.get("focus_layer", "solar_index"),
+            "blocked_by_mode1": False,
         }
 
     ctx_text = _build_bundle_context_text(
@@ -1984,6 +2085,11 @@ def generate_geonaselje_reply(
         mcda_result=mcda_result,
         opn_result=opn_result,
         model_3d_result=model_3d_result,
+    )
+    mode_banner = (
+        "AKTIVNI NAČIN DELOVANJA: Način 2 — Vrednotenje smiselnosti OPN (raziskovalni/hipotetični scenarij; OBVEZNO opozori, da prikazana pozidava ni pravna potrditev dopustnosti)."
+        if app_mode == "evaluate_opn"
+        else "AKTIVNI NAČIN DELOVANJA: Način 1 — Načrtovanje v skladu s prostorskimi akti (proxy OPN se NIKOLI ne sme obravnavati kot pravni dokaz; upoštevaj le preverjene uradne sloje in ZELENE površine)."
     )
     note_block = f"\nDodatna opomba sistema: {module_note}" if module_note else ""
     recent_hist = ""
@@ -1994,6 +2100,7 @@ def generate_geonaselje_reply(
         )
 
     user_prompt = (
+        f"{mode_banner}\n\n"
         f"Vprašanje uporabnika: {message}\n\n"
         f"Izmerjeni prostorski podatki (D96/TM):\n{ctx_text}{note_block}\n\n"
         f"Nedavni pogovor:\n{recent_hist or 'Ni predhodnih sporočil.'}\n\n"
@@ -2024,6 +2131,7 @@ def generate_geonaselje_reply(
             "failover_note": res.get("failover_note_sl") or "",
             "action": route.get("action", "chat_qa"),
             "focus_layer": route.get("focus_layer", "solar_index"),
+            "blocked_by_mode1": False,
         }
     except Exception:
         return {
@@ -2034,10 +2142,13 @@ def generate_geonaselje_reply(
                 opn_result=opn_result,
                 model_3d_result=model_3d_result,
                 module_note=module_note,
+                app_mode=app_mode,
+                blocked_by_mode1=blocked_by_mode1,
             ),
             "used_model": "Lokalni analizator (API nedosegljiv)",
             "api_tier": None,
             "failover_note": "Gemini API trenutno ni dosegljiv → uporabljen lokalni povzetek.",
             "action": route.get("action", "chat_qa"),
             "focus_layer": route.get("focus_layer", "solar_index"),
+            "blocked_by_mode1": False,
         }

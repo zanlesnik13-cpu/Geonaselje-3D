@@ -2732,6 +2732,7 @@ def render_geonaselje_print_map(
     mcda_result: dict[str, Any] | None = None,
     opn_result: dict[str, Any] | None = None,
     map_type: str = "opn",
+    app_mode: str | None = None,
     fmt: str = "png",
     dpi: int = 300,
 ) -> bytes:
@@ -2741,15 +2742,49 @@ def render_geonaselje_print_map(
     place = mg["municipality_label"]
     res_m = float(mg["resolution_m"])
 
+    eff_mode = (
+        app_mode
+        or ((opn_result or {}).get("mode") if isinstance(opn_result, dict) else None)
+        or ((mcda_result or {}).get("mode") if isinstance(mcda_result, dict) else None)
+        or "compliant"
+    )
+    mode_short = (
+        "Način 2: Vrednotenje smiselnosti OPN (raziskovalni scenarij)"
+        if eff_mode == "evaluate_opn"
+        else "Način 1: Načrtovanje v skladu s prostorskimi akti"
+    )
+
+    opn_prov = (
+        (opn_result or {}).get("opn_provenance")
+        or ((mcda_result or {}).get("permissibility_result") or {}).get("opn_provenance")
+        or spatial_bundle.get("opn_source_meta")
+        or {}
+    )
+    has_off_opn = bool(
+        (opn_result and opn_result.get("is_actual_opn_evaluation"))
+        or (mcda_result and (mcda_result.get("permissibility_result") or {}).get("has_official_opn"))
+        or spatial_bundle.get("opn_source_mode") == "official"
+    )
+    if has_off_opn:
+        opn_src_str = f"{opn_prov.get('source_name') or 'Uradni OPN (PIS)'} ({opn_prov.get('downloaded_date') or date.today().strftime('%d. %m. %Y')})"
+    else:
+        opn_src_str = "MANJKAJOČI URADNI OPN (proxy ni pravna presoja)"
+
+    mode2_warn = (
+        " | OPOZORILO: Raziskovalni scenarij (hipotetično, ni pravna potrditev dopustnosti)"
+        if eff_mode == "evaluate_opn"
+        else ""
+    )
+
     if map_type == "opn" and opn_result is not None:
         grid = np.asarray(opn_result["concordance_class"].values, dtype=np.uint8)
         title = f"Karta skladnosti in odstopanj z OPN — {place}"
         subtitle = (
-            f"Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {res_m:.0f} m · "
-            f"Vir OPN: {opn_result['opn_source_label']} · Datum: {date.today().isoformat()}"
+            f"{mode_short} · D96/TM (EPSG:3794, {res_m:.0f} m) · "
+            f"OPN: {opn_src_str} · Izdelano: {date.today().isoformat()}{mode2_warn}"
         )
-        cmap = mcolors.ListedColormap(["#0F766E", "#2563EB", "#E11D48", "#E2E8F0"])
-        norm = mcolors.BoundaryNorm([0.5, 1.5, 2.5, 3.5, 4.5], cmap.N)
+        cmap = mcolors.ListedColormap([CONCORDANCE_CLASSES[i]["hex"] for i in (1, 2, 3, 4, 5)])
+        norm = mcolors.BoundaryNorm([0.5, 1.5, 2.5, 3.5, 4.5, 5.5], cmap.N)
         legend_items = [
             (r["hex"], f"{r['short_sl']}\n{r['area_ha']:.1f} ha ({r['pct_aoi']:.1f} %)")
             for r in opn_result["class_rows"]
@@ -2758,7 +2793,8 @@ def render_geonaselje_print_map(
         footer_stats = (
             f"Skladnost OPN: {m['opn_validated_pct']:.1f} %  |  "
             f"Pokritost modela z OPN: {m['model_covered_by_opn_pct']:.1f} %  |  "
-            f"Indeks prekrivanja (IoU): {m['jaccard_iou_pct']:.1f} %"
+            f"IoU: {m['jaccard_iou_pct']:.1f} %  |  "
+            f"Manjkajoči podatki: {m.get('missing_data_ha', 0.0):.1f} ha"
         )
         markers = opn_result.get("top_potential_zones") or []
         marker_color = "#1D4ED8"
@@ -2766,8 +2802,8 @@ def render_geonaselje_print_map(
         grid = np.asarray(mcda_result["suitability_class"].values, dtype=np.uint8)
         title = f"Karta primernosti prostora za stanovanjsko gradnjo (MCDA) — {place}"
         subtitle = (
-            f"Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {res_m:.0f} m · "
-            f"DMR: {spatial_bundle.get('dem_source', 'DEM')} · Datum: {date.today().isoformat()}"
+            f"{mode_short} · D96/TM (EPSG:3794, {res_m:.0f} m) · "
+            f"OPN: {opn_src_str} · DMR: {spatial_bundle.get('dem_source', 'DEM')}{mode2_warn}"
         )
         cmap = mcolors.ListedColormap([SUITABILITY_CLASSES[i]["hex"] for i in (1, 2, 3, 4, 5)])
         norm = mcolors.BoundaryNorm([0.5, 1.5, 2.5, 3.5, 4.5, 5.5], cmap.N)

@@ -2187,12 +2187,80 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
             )
             st.dataframe(pot_df, use_container_width=True, hide_index=True)
 
+    # Mode 2 Comparative View: Candidate Site Selection WITH vs. WITHOUT OPN Residential Land-Use Enforcement
+    _cur_mode_ws4 = st.session_state.get("app_mode", "compliant")
+    if _cur_mode_ws4 == "evaluate_opn" and opn_res.get("is_actual_opn_evaluation"):
+        st.markdown("#### 🔀 Vpliv OPN na izbor kandidatnih lokacij (BREZ OPN vs. Z OPN omejitvijo)")
+        show_opn_impact = st.toggle(
+            "Prikaži primerjavo Top-5 kandidatnih lokacij BREZ OPN (Način 2) vs. Z upoštevanjem OPN (Način 1)",
+            value=bool(st.session_state.get("ws4_show_opn_impact", False)),
+            key=f"ws4_toggle_opn_impact_{run_sig}",
+        )
+        st.session_state["ws4_show_opn_impact"] = bool(show_opn_impact)
+        if show_opn_impact:
+            _typo_cmp = str(st.session_state.get("building_typology", "A"))
+            mcda_with_opn = run_mcda_analysis(
+                bundle,
+                weights=mcda_res.get("weights_pct"),
+                constraints=mcda_res.get("constraints_used"),
+                mode="compliant",
+                building_typology=_typo_cmp,
+                opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+            )
+            cands_no_opn = mcda_res.get("candidate_sites") or []
+            cands_with_opn = mcda_with_opn.get("candidate_sites") or []
+            cm_l, cm_r = st.columns(2)
+            with cm_l:
+                st.markdown(f"**🔍 BREZ OPN (Način 2 — neodvisna prostorska primernost):** {len(cands_no_opn)} kandidatov")
+                if cands_no_opn:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "#": f"#{c['rank']}",
+                                    "Lega": c.get("location_hint", "—"),
+                                    "Površina [ha]": c["area_ha"],
+                                    "MCDA ocena": c["mean_score"],
+                                    "Naklon [°]": c.get("mean_slope_deg"),
+                                }
+                                for c in cands_no_opn[:5]
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("Brez kandidatnih lokacij.")
+            with cm_r:
+                st.markdown(f"**🏗️ Z OPN (Način 1, Tip {_typo_cmp} — samo ZELENA dopustnost):** {len(cands_with_opn)} kandidatov")
+                if cands_with_opn:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "#": f"#{c['rank']}",
+                                    "Lega": c.get("location_hint", "—"),
+                                    "Površina [ha]": c["area_ha"],
+                                    "MCDA ocena": c["mean_score"],
+                                    "Naklon [°]": c.get("mean_slope_deg"),
+                                }
+                                for c in cands_with_opn[:5]
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.warning(mcda_with_opn.get("no_candidate_message") or NO_CANDIDATE_MESSAGE_SL)
+
     # Publication Export Bar (300 DPI PNG / PDF + GeoTIFF + CSV)
     st.markdown("#### 🖨️ Izvoz kart (300 DPI, D96/TM) in podatkov za poročilo")
+    if _cur_mode_ws4 == "evaluate_opn":
+        st.caption(f"⚠️ {HYPOTHETICAL_MODE2_WARNING_SL}")
     slug = bundle["master_grid"]["municipality_key"] or "slovenija"
     e1, e2, e3, e4, e5 = st.columns(5)
     with e1:
-        png_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", fmt="png")
+        png_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", app_mode=_cur_mode_ws4, fmt="png")
         st.download_button(
             "🖨️ Karta OPN (.png)",
             data=png_opn,
@@ -2201,7 +2269,7 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
             use_container_width=True,
         )
     with e2:
-        pdf_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", fmt="pdf")
+        pdf_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", app_mode=_cur_mode_ws4, fmt="pdf")
         st.download_button(
             "📄 Karta OPN (.pdf)",
             data=pdf_opn,
@@ -2210,7 +2278,7 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
             use_container_width=True,
         )
     with e3:
-        png_mcda = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="mcda", fmt="png")
+        png_mcda = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="mcda", app_mode=_cur_mode_ws4, fmt="png")
         st.download_button(
             "🖨️ Karta MCDA (.png)",
             data=png_mcda,
@@ -3603,6 +3671,8 @@ def _render_workspace_5_studio(
                         params=design_params,
                         season=bench_season,
                         mcda_result=mcda_res,
+                        app_mode=_cur_mode_ws5,
+                        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     )
                 st.rerun(scope="fragment")
         bench_res = bench_cache.get(bench_key)
@@ -3617,6 +3687,8 @@ def _render_workspace_5_studio(
                     )
 
         if bench_res is not None:
+            if bench_res.get("is_hypothetical_mode2"):
+                st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
             if bench_res.get("rank_changed"):
                 st.warning(f"🔄 {bench_res['benchmark_summary_sl']}")
             else:
@@ -4569,6 +4641,8 @@ if active_ws == WORKSPACES[0]:
                     topology_result=exec_res.get("topology_result"),
                     cityjson_export=exec_res.get("cityjson_export"),
                     module_note=exec_res.get("module_note", ""),
+                    app_mode=str(st.session_state.get("app_mode", "compliant")),
+                    blocked_by_mode1=bool(exec_res.get("blocked_by_mode1")),
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
                     paid_api_key=st.session_state["gemini_api_key_paid"] or None,
