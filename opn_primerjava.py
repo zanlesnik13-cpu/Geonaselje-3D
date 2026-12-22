@@ -17,8 +17,13 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import re
-from datetime import date
+import shutil
+import tempfile
+import zipfile
+from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import geopandas as gpd
@@ -29,8 +34,10 @@ import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import numpy as np
+import pyogrio
+import requests
 import xarray as xr
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from rasterio.features import rasterize
 from scipy.ndimage import label as ndimage_label
 from shapely.geometry import mapping
@@ -44,8 +51,12 @@ from prostorski_podatki import make_master_dataarray
 # Constants: Slovenian NRP Classification & 4-Class Concordance Palette
 # ---------------------------------------------------------------------------
 NRP_COLUMN_CANDIDATES: tuple[str, ...] = (
-    "PODROBNA_NRP",
+    "ONRP",
+    "PNRP",
     "NRP_ID",
+    "OZNAKA_NRP",
+    "PODROBNA_NRP",
+    "OSNOVNA_NRP",
     "NRP",
     "NAMENSKA_RABA",
     "OZNAKA",
@@ -55,6 +66,12 @@ NRP_COLUMN_CANDIDATES: tuple[str, ...] = (
     "LANDUSE",
     "TIP",
 )
+
+GITHUB_OPN_RELEASES_API: str = "https://api.github.com/repos/zanlesnik13-cpu/Geonaselje-3D/releases"
+GITHUB_OPN_CACHE_PATH: Path = Path("/tmp/geonaselje_opn_slovenija.gpkg")
+GITHUB_OPN_META_PATH: Path = Path("/tmp/geonaselje_opn_slovenija.meta.json")
+_GITHUB_RELEASE_CHECKED: bool = False
+_GITHUB_RELEASE_OPN_META_CACHE: dict[str, Any] | None = None
 
 RESIDENTIAL_PREFIXES: tuple[str, ...] = ("SS", "SB", "SK", "SP")
 MIXED_CU_PREFIXES: tuple[str, ...] = ("CU",)
@@ -100,6 +117,285 @@ CONCORDANCE_RGBA_MAP: dict[int, tuple[int, int, int, int]] = {
     0: (0, 0, 0, 0),
     **{k: v["rgba"] for k, v in CONCORDANCE_CLASSES.items()},
 }
+
+
+# ---------------------------------------------------------------------------
+# 0. Whole-Slovenia PIS OPN via GitHub Releases + RAM-Safe BBOX Loader
+# ---------------------------------------------------------------------------
+def _format_slovenian_date_from_iso(iso_str: str | None, fallback: str = "22. 12. 2026") -> str:
+    if not iso_str:
+        return fallback
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        return dt.strftime("%d. %m. %Y")
+    except Exception:
+        return fallback
+
+
+def fetch_github_release_opn_path(force_refresh: bool = False) -> dict[str, Any] | None:
+    """Auto-discover and stream-cache the whole-Slovenia PIS OPN asset from GitHub Releases.
+
+    Downloads in 4 MB chunks directly to ``/tmp/geonaselje_opn_slovenija.gpkg`` (<15 MB RAM).
+    If the release asset is a ``.zip``, extracts the contained ``.gpkg``/``.geojson`` and deletes
+    the zip immediately. Checked once per server boot unless ``force_refresh=True``.
+    """
+    global _GITHUB_RELEASE_CHECKED, _GITHUB_RELEASE_OPN_META_CACHE
+    import json
+
+    if not force_refresh and _GITHUB_RELEASE_CHECKED:
+        if _GITHUB_RELEASE_OPN_META_CACHE is not None and Path(_GITHUB_RELEASE_OPN_META_CACHE["path"]).exists():
+            return dict(_GITHUB_RELEASE_OPN_META_CACHE)
+        return None
+
+    # Reuse existing disk cache + metadata if already downloaded on this container
+    if not force_refresh and GITHUB_OPN_CACHE_PATH.exists() and GITHUB_OPN_CACHE_PATH.stat().st_size > 1024:
+        if GITHUB_OPN_META_PATH.exists():
+            try:
+                meta = json.loads(GITHUB_OPN_META_PATH.read_text(encoding="utf-8"))
+                if meta.get("path") and Path(meta["path"]).exists():
+                    _GITHUB_RELEASE_CHECKED = True
+                    _GITHUB_RELEASE_OPN_META_CACHE = meta
+                    return dict(meta)
+            except Exception:
+                pass
+
+    _GITHUB_RELEASE_CHECKED = True
+    try:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "GeoNaselje3D/1.0 (geodesy-research)",
+        }
+        resp = requests.get(GITHUB_OPN_RELEASES_API, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return None
+        releases = resp.json()
+        if not isinstance(releases, list) or not releases:
+            return None
+
+        best_asset: dict[str, Any] | None = None
+        best_release: dict[str, Any] | None = None
+        best_score = -1
+
+        for rel in releases:
+            if not isinstance(rel, dict) or rel.get("draft"):
+                continue
+            for asset in rel.get("assets") or []:
+                aname = str(asset.get("name") or "")
+                low = aname.lower()
+                if not low.endswith((".gpkg", ".zip", ".geojson")):
+                    continue
+                score = 10
+                if "nrp" in low or "opn" in low:
+                    score += 20
+                if low.endswith(".gpkg"):
+                    score += 5
+                elif low.endswith(".zip"):
+                    score += 3
+                if score > best_score:
+                    best_score = score
+                    best_asset = asset
+                    best_release = rel
+            if best_asset is not None:
+                # Newest release containing an OPN asset wins
+                break
+
+        if best_asset is None or best_release is None:
+            return None
+
+        dl_url = str(best_asset.get("browser_download_url") or "")
+        asset_name = str(best_asset.get("name") or "opn_slovenija.gpkg")
+        release_tag = str(best_release.get("tag_name") or "latest")
+        downloaded_date = _format_slovenian_date_from_iso(
+            best_release.get("published_at") or best_release.get("created_at"),
+            fallback="22. 12. 2026",
+        )
+        if not dl_url:
+            return None
+
+        # Stream download in 4 MB chunks to disk
+        tmp_dl = Path(f"/tmp/geonaselje_opn_dl_{os.getpid()}{Path(asset_name).suffix.lower()}")
+        with requests.get(dl_url, headers={"User-Agent": "GeoNaselje3D/1.0"}, stream=True, timeout=(10, 180)) as r:
+            r.raise_for_status()
+            with open(tmp_dl, "wb") as f_out:
+                for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
+                    if chunk:
+                        f_out.write(chunk)
+
+        final_path = GITHUB_OPN_CACHE_PATH
+        if tmp_dl.suffix.lower() == ".zip":
+            try:
+                with zipfile.ZipFile(tmp_dl, "r") as zf:
+                    members = [m for m in zf.namelist() if not m.endswith("/") and "__MACOSX" not in m]
+                    gpkg_members = [m for m in members if m.lower().endswith(".gpkg")]
+                    gj_members = [m for m in members if m.lower().endswith(".geojson")]
+                    pick = gpkg_members[0] if gpkg_members else (gj_members[0] if gj_members else None)
+                    if pick is None:
+                        tmp_dl.unlink(missing_ok=True)
+                        return None
+                    if pick.lower().endswith(".geojson"):
+                        final_path = Path("/tmp/geonaselje_opn_slovenija.geojson")
+                    with zf.open(pick) as src_f, open(final_path, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f, length=4 * 1024 * 1024)
+            finally:
+                tmp_dl.unlink(missing_ok=True)
+        else:
+            if tmp_dl.suffix.lower() == ".geojson":
+                final_path = Path("/tmp/geonaselje_opn_slovenija.geojson")
+            shutil.move(str(tmp_dl), str(final_path))
+
+        meta = {
+            "path": str(final_path),
+            "source_name": "PIS — Prostorski informacijski sistem (pis.eprostor.gov.si)",
+            "downloaded_date": downloaded_date,
+            "release_tag": release_tag,
+            "asset_name": asset_name,
+            "is_github_release": True,
+        }
+        try:
+            GITHUB_OPN_META_PATH.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        _GITHUB_RELEASE_OPN_META_CACHE = meta
+        return dict(meta)
+    except Exception:
+        return None
+
+
+def _select_opn_layer(file_path: Path) -> str | None:
+    """Select the polygon NRP layer inside a GeoPackage/vector file via pyogrio."""
+    try:
+        layers = pyogrio.list_layers(file_path)
+    except Exception:
+        return None
+    if layers is None or len(layers) == 0:
+        return None
+
+    best_name: str | None = None
+    best_score = -1
+    for row in layers:
+        lname = str(row[0])
+        gtype = str(row[1] or "").lower()
+        low = lname.lower()
+        score = 0
+        if "polygon" in gtype or "surface" in gtype or gtype == "":
+            score += 10
+        if any(tok in low for tok in ("nrp", "namenska", "pas", "opn", "raba")):
+            score += 20
+        if score > best_score:
+            best_score = score
+            best_name = lname
+    return best_name
+
+
+def load_opn_for_aoi(
+    path_or_bytes: str | Path | bytes | Any,
+    bbox_d96: tuple[float, float, float, float] | list[float],
+    *,
+    filename: str = "",
+) -> tuple[gpd.GeoDataFrame | None, str | None]:
+    """RAM-safe spatial bbox loader for OPN/NRP files (supports 666 MB PIS ``nrp_nrp_pas.gpkg``).
+
+    Never reads the entire national GeoPackage into memory: streams uploads to disk, inspects
+    layers and CRS via ``pyogrio``, transforms ``bbox_d96`` into the file CRS, and reads ONLY
+    the polygons intersecting the active AOI bounding box.
+
+    Returns ``(gdf_epsg3794, error_message)``.
+    """
+    tmp_dir: Path | None = None
+    try:
+        src_path: Path
+        if isinstance(path_or_bytes, (str, Path)):
+            src_path = Path(path_or_bytes)
+            if not src_path.exists():
+                return None, f"Datoteka OPN ne obstaja: {src_path.name}"
+        else:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="gn_opn_"))
+            ext = Path(filename or "opn.gpkg").suffix.lower() or ".gpkg"
+            src_path = tmp_dir / f"uploaded_opn{ext}"
+            if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
+                src_path.write_bytes(bytes(path_or_bytes))
+            elif hasattr(path_or_bytes, "read"):
+                if hasattr(path_or_bytes, "seek"):
+                    try:
+                        path_or_bytes.seek(0)
+                    except Exception:
+                        pass
+                with open(src_path, "wb") as f_out:
+                    shutil.copyfileobj(path_or_bytes, f_out, length=4 * 1024 * 1024)
+            else:
+                return None, "Nepodprt vhodni tip za datoteko OPN."
+
+        # Unpack ZIP archives cleanly to disk (handles zipped .gpkg, .geojson, or Shapefile)
+        read_path = src_path
+        if src_path.suffix.lower() == ".zip":
+            if tmp_dir is None:
+                tmp_dir = Path(tempfile.mkdtemp(prefix="gn_opn_zip_"))
+            extract_dir = tmp_dir / "unzipped"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(src_path, "r") as zf:
+                zf.extractall(extract_dir)
+            found = None
+            for ext_pref in (".gpkg", ".shp", ".geojson"):
+                matches = [p for p in extract_dir.rglob(f"*{ext_pref}") if "__MACOSX" not in str(p)]
+                if matches:
+                    found = matches[0]
+                    break
+            if found is None:
+                return None, "ZIP arhiv ne vsebuje veljavne datoteke .gpkg, .shp ali .geojson."
+            read_path = found
+
+        layer_name = _select_opn_layer(read_path)
+        read_kw: dict[str, Any] = {"engine": "pyogrio"}
+        if layer_name:
+            read_kw["layer"] = layer_name
+
+        # Detect file CRS without loading any features
+        file_crs_obj = None
+        try:
+            info = pyogrio.read_info(read_path, layer=layer_name) if layer_name else pyogrio.read_info(read_path)
+            if info.get("crs"):
+                file_crs_obj = CRS.from_user_input(info["crs"])
+        except Exception:
+            file_crs_obj = None
+
+        minx, miny, maxx, maxy = (float(v) for v in bbox_d96)
+        bbox_query: tuple[float, float, float, float] = (minx, miny, maxx, maxy)
+        if file_crs_obj is not None:
+            try:
+                crs_d96 = CRS.from_epsg(3794)
+                if not file_crs_obj.equals(crs_d96):
+                    tr = Transformer.from_crs(crs_d96, file_crs_obj, always_xy=True)
+                    xs, ys = tr.transform([minx, maxx, minx, maxx], [miny, miny, maxy, maxy])
+                    bbox_query = (float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
+            except Exception:
+                pass
+
+        gdf = gpd.read_file(read_path, bbox=bbox_query, **read_kw)
+        if gdf is None or gdf.empty:
+            return None, (
+                "Naložena datoteka OPN ne vsebuje nobenega poligona znotraj aktivnega območja (občine). "
+                "Preverite, ali ste izbrali pravo občino ali datoteko za celotno Slovenijo."
+            )
+
+        if gdf.crs is None:
+            gdf = gdf.set_crs(EPSG_D96TM)
+        else:
+            try:
+                if not CRS.from_user_input(gdf.crs).equals(CRS.from_epsg(3794)):
+                    gdf = gdf.to_crs(EPSG_D96TM)
+            except Exception:
+                gdf = gdf.to_crs(EPSG_D96TM)
+
+        gdf = gdf[gdf.geometry.notnull() & (~gdf.geometry.is_empty)].copy()
+        if gdf.empty:
+            return None, "Datoteka OPN ne vsebuje veljavnih geometrij znotraj aktivnega območja."
+
+        return gdf, None
+    except Exception as exc:
+        return None, f"Napaka pri branju datoteke OPN ({type(exc).__name__}: {exc})."
+    finally:
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -343,13 +639,62 @@ def run_opn_comparison(
     aoi_mask = np.asarray(aoi_mask_raw, dtype=bool) if aoi_mask_raw is not None else np.ones((h, w), dtype=bool)
     total_aoi_ha = max(1e-6, float(np.sum(aoi_mask)) * cell_area_ha)
 
-    # Resolve OPN source (explicit arg -> spatial_bundle vectors -> informative proxy)
+    # 3-Tier OPN Priority Chain:
+    # 1. Explicit user-uploaded OPN in current session
+    # 2. Local municipality OPN from data/<obcina>/opn_nrp.* (already in spatial_bundle)
+    # 3. Auto-discovered Whole-Slovenia PIS OPN from GitHub Releases (bbox-clipped)
+    # 4. Informative proxy fallback ONLY if none of 1-3 exist
     eff_gdf = opn_gdf
-    if eff_gdf is None:
-        eff_gdf = (spatial_bundle.get("vectors") or {}).get("opn_gdf")
+    opn_provenance: dict[str, Any] = {
+        "tier": "proxy",
+        "is_github_release": False,
+        "source_name": "Informativni proxy OPN (obstoječa pozidava + 50 m pas)",
+        "downloaded_date": "",
+        "release_tag": "",
+        "asset_name": "",
+    }
+    if eff_gdf is not None and not eff_gdf.empty:
+        opn_provenance = {
+            "tier": "upload",
+            "is_github_release": False,
+            "source_name": "Ročno naložen uradni OPN (NRP)",
+            "downloaded_date": "",
+            "release_tag": "",
+            "asset_name": "",
+        }
+    else:
+        bundle_opn = (spatial_bundle.get("vectors") or {}).get("opn_gdf")
+        if bundle_opn is not None and not bundle_opn.empty:
+            eff_gdf = bundle_opn
+            gh_meta = spatial_bundle.get("opn_github_meta")
+            if isinstance(gh_meta, dict) and gh_meta.get("is_github_release"):
+                opn_provenance = dict(gh_meta)
+                opn_provenance["tier"] = "github_release"
+            else:
+                opn_provenance = {
+                    "tier": "local",
+                    "is_github_release": False,
+                    "source_name": str(spatial_bundle.get("opn_provenance") or "Lokalni uradni občinski OPN (data/)"),
+                    "downloaded_date": "",
+                    "release_tag": "",
+                    "asset_name": "",
+                }
+        else:
+            gh_meta = fetch_github_release_opn_path()
+            if gh_meta is not None and gh_meta.get("path"):
+                gh_gdf, _gh_err = load_opn_for_aoi(gh_meta["path"], mg["bbox_3794"])
+                if gh_gdf is not None and not gh_gdf.empty:
+                    eff_gdf = gh_gdf
+                    opn_provenance = dict(gh_meta)
+                    opn_provenance["tier"] = "github_release"
 
     if eff_gdf is not None and not eff_gdf.empty:
         opn_layer = classify_opn_gdf(eff_gdf, mg, include_mixed_cu=include_mixed_cu)
+        if opn_provenance.get("is_github_release"):
+            opn_layer["opn_source_label"] = (
+                f"Uradni OPN ({opn_provenance['source_name']} · "
+                f"Datum prenosa: {opn_provenance.get('downloaded_date', '22. 12. 2026')})"
+            )
     else:
         opn_layer = build_opn_proxy_layer(spatial_bundle)
 
@@ -487,6 +832,7 @@ def run_opn_comparison(
         "opn_residential_mask": opn_res,
         "opn_source_mode": opn_layer["opn_source_mode"],
         "opn_source_label": opn_layer["opn_source_label"],
+        "opn_provenance": opn_provenance,
         "nrp_column": opn_layer["nrp_column"],
         "residential_geojson": opn_layer["residential_geojson"],
         "suitability_threshold": thresh,

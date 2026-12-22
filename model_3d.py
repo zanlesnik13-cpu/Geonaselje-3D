@@ -20,18 +20,24 @@ and 2D geodetic terrain cross-sections, projecting cleanly to WGS84 for key-free
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
 
+import folium
+from folium.plugins import Fullscreen
 import numpy as np
 import pandas as pd
+from PIL import Image
 import plotly.graph_objects as go
 import pydeck as pdk
+import requests
 from pyproj import Transformer
 from scipy.interpolate import RegularGridInterpolator
+from scipy.ndimage import distance_transform_edt
 from shapely.affinity import rotate as shapely_rotate
 from shapely.geometry import LineString, MultiPoint, Point, Polygon, box, mapping, shape
 from shapely.geometry.polygon import orient as shapely_orient
@@ -40,6 +46,16 @@ from shapely.prepared import prep as shapely_prep
 from shapely.strtree import STRtree
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
+from map_overlay import GURS_KN_LAYERS, GURS_WMS_ENDPOINT
+
+try:
+    import streamlit as st
+    _st_cache_data = st.cache_data
+except Exception:
+    def _st_cache_data(*_args: Any, **_kwargs: Any):  # type: ignore[misc]
+        def _dec(fn: Any) -> Any:
+            return fn
+        return _dec
 
 # ---------------------------------------------------------------------------
 # Concept Definitions, LoD / Roof Specs, Parametric Controls & Solar Ephemeris
@@ -1644,7 +1660,7 @@ def _building_topology_status_sl(bldg_id: str, topology_report: dict[str, Any] |
         return True, "Ni preverjeno"
     issues = (topology_report.get("issues_by_building") or {}).get(bldg_id) or []
     if not issues:
-        return True, "✅ Skladno"
+        return True, "✅ Skladno (5/5 pravil)"
     return False, "❌ Napake: " + "; ".join(issues)
 
 
@@ -2521,6 +2537,496 @@ def _build_extruded_boxes_mesh(
     return _faces_to_mesh3d(faces, ce, cn, color_hex, name)
 
 
+def _fill_nan_nearest(arr: np.ndarray, fallback: float = 100.0) -> np.ndarray:
+    """Fill any NaN/Inf cells via nearest valid neighbor so 3D terrain meshes never have holes or cliff artifacts."""
+    out = np.asarray(arr, dtype=np.float32).copy()
+    valid = np.isfinite(out)
+    if np.all(valid):
+        return out
+    if not np.any(valid):
+        return np.full_like(out, float(fallback), dtype=np.float32)
+    _, indices = distance_transform_edt(~valid, return_indices=True)
+    return out[tuple(indices)].astype(np.float32, copy=False)
+
+
+def _latlon_to_tile_xy_float(lat: float, lon: float, zoom: int) -> tuple[float, float]:
+    lat_c = max(-85.0511, min(85.0511, float(lat)))
+    n = 2.0 ** int(zoom)
+    xt = (float(lon) + 180.0) / 360.0 * n
+    lat_rad = math.radians(lat_c)
+    yt = (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * n
+    return xt, yt
+
+
+@_st_cache_data(ttl=3600, show_spinner=False)
+def _fetch_esri_satellite_rgb_cached(
+    south: float,
+    west: float,
+    north: float,
+    east: float,
+    zoom: int,
+    ny: int,
+    nx: int,
+) -> np.ndarray | None:
+    """Fetch & stitch crisp Esri World Imagery XYZ tiles for a WGS84 bbox and resample to (ny, nx, 3) uint8."""
+    try:
+        x0_f, y0_f = _latlon_to_tile_xy_float(north, west, zoom)
+        x1_f, y1_f = _latlon_to_tile_xy_float(south, east, zoom)
+        tx_min = int(math.floor(min(x0_f, x1_f)))
+        tx_max = int(math.floor(max(x0_f, x1_f)))
+        ty_min = int(math.floor(min(y0_f, y1_f)))
+        ty_max = int(math.floor(max(y0_f, y1_f)))
+
+        # Cap tile grid cleanly to <= 16 tiles (fast & lightweight)
+        while (tx_max - tx_min + 1) * (ty_max - ty_min + 1) > 16 and zoom > 11:
+            zoom -= 1
+            x0_f, y0_f = _latlon_to_tile_xy_float(north, west, zoom)
+            x1_f, y1_f = _latlon_to_tile_xy_float(south, east, zoom)
+            tx_min = int(math.floor(min(x0_f, x1_f)))
+            tx_max = int(math.floor(max(x0_f, x1_f)))
+            ty_min = int(math.floor(min(y0_f, y1_f)))
+            ty_max = int(math.floor(max(y0_f, y1_f)))
+
+        cols = tx_max - tx_min + 1
+        rows = ty_max - ty_min + 1
+        canvas = Image.new("RGB", (cols * 256, rows * 256))
+        fetched = 0
+        headers = {"User-Agent": "GeoNaselje3D/1.0 (geodesy-research)"}
+        for ty in range(ty_min, ty_max + 1):
+            for tx in range(tx_min, tx_max + 1):
+                url = (
+                    f"https://server.arcgisonline.com/ArcGIS/rest/services/"
+                    f"World_Imagery/MapServer/tile/{zoom}/{ty}/{tx}"
+                )
+                resp = requests.get(url, headers=headers, timeout=4)
+                if resp.status_code == 200 and resp.content:
+                    tile_img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                    canvas.paste(tile_img, ((tx - tx_min) * 256, (ty - ty_min) * 256))
+                    fetched += 1
+        if fetched == 0:
+            return None
+
+        px_left = max(0.0, (min(x0_f, x1_f) - tx_min) * 256.0)
+        px_right = min(float(cols * 256), (max(x0_f, x1_f) - tx_min) * 256.0)
+        px_top = max(0.0, (min(y0_f, y1_f) - ty_min) * 256.0)
+        px_bot = min(float(rows * 256), (max(y0_f, y1_f) - ty_min) * 256.0)
+        if px_right <= px_left + 2 or px_bot <= px_top + 2:
+            return None
+
+        cropped = canvas.crop((px_left, px_top, px_right, px_bot))
+        resized = cropped.resize((int(nx), int(ny)), resample=Image.Resampling.BILINEAR)
+        return np.asarray(resized, dtype=np.uint8)
+    except Exception:
+        return None
+
+
+def sample_satellite_texture_for_dem_grid(
+    x_grid_d96: np.ndarray,
+    y_grid_d96: np.ndarray,
+    spatial_bundle: dict[str, Any],
+) -> tuple[np.ndarray, list[list[Any]], str]:
+    """Sample a natural RGB satellite/orthophoto texture onto a 3D DEM grid and quantize to a 256-color Plotly surfacecolor.
+
+    Priority:
+    1. Crisp Esri World Imagery XYZ tiles (cached, 4–9 tiles, z=14..16).
+    2. Sentinel-2 RGB from ``spatial_bundle["rgb_ds"]`` / ``s2_rgb`` resampled onto ``(y_grid_d96, x_grid_d96)``.
+    3. Realistic shaded landcover/NDVI RGB synthesis (offline fallback, guarantees zero holes/errors).
+
+    Returns ``(palette_index_grid_f32, plotly_256_colorscale, source_label)``.
+    """
+    x_arr = np.asarray(x_grid_d96, dtype=np.float64)
+    y_arr = np.asarray(y_grid_d96, dtype=np.float64)
+    nx = int(x_arr.size)
+    ny = int(y_arr.size)
+    y_ascending = bool(ny > 1 and y_arr[0] < y_arr[-1])
+
+    minx, maxx = float(np.min(x_arr)), float(np.max(x_arr))
+    miny, maxy = float(np.min(y_arr)), float(np.max(y_arr))
+    span_m = max(maxx - minx, maxy - miny, 100.0)
+
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True)
+    lons, lats = to_wgs.transform([minx, maxx, minx, maxx], [miny, miny, maxy, maxy])
+    west, east = float(min(lons)), float(max(lons))
+    south, north = float(min(lats)), float(max(lats))
+
+    if span_m <= 460.0:
+        zoom = 16
+    elif span_m <= 980.0:
+        zoom = 15
+    else:
+        zoom = 14
+
+    rgb_u8: np.ndarray | None = _fetch_esri_satellite_rgb_cached(
+        round(south, 5), round(west, 5), round(north, 5), round(east, 5), zoom, ny, nx
+    )
+    src_label = f"Esri World Imagery (z={zoom})"
+
+    # Fallback 1: Sentinel-2 RGB from spatial_bundle
+    if rgb_u8 is None:
+        rgb_ds = spatial_bundle.get("rgb_ds") or spatial_bundle.get("s2_rgb")
+        mg = spatial_bundle.get("master_grid") or {}
+        if rgb_ds is not None and "x_coords" in mg and "y_coords" in mg:
+            try:
+                gx = np.asarray(mg["x_coords"], dtype=np.float64)
+                gy = np.asarray(mg["y_coords"], dtype=np.float64)
+                gy_asc = gy.copy()
+                flip_gy = bool(gy.size > 1 and gy[0] > gy[-1])
+                if flip_gy:
+                    gy_asc = gy[::-1]
+
+                band_names = list(rgb_ds.data_vars)[:3] if hasattr(rgb_ds, "data_vars") else []
+                if len(band_names) == 3:
+                    yy, xx = np.meshgrid(y_arr, x_arr, indexing="ij")
+                    pts = np.column_stack([yy.ravel(), xx.ravel()])
+                    pts[:, 0] = np.clip(pts[:, 0], gy_asc[0], gy_asc[-1])
+                    pts[:, 1] = np.clip(pts[:, 1], gx[0], gx[-1])
+                    chans = []
+                    for bn in band_names:
+                        barr = np.asarray(rgb_ds[bn].values, dtype=np.float32)
+                        if flip_gy:
+                            barr = barr[::-1, :]
+                        barr = _fill_nan_nearest(barr, fallback=0.1)
+                        interp = RegularGridInterpolator((gy_asc, gx), barr, bounds_error=False, fill_value=None)
+                        samp = interp(pts).reshape((ny, nx))
+                        lo, hi = np.nanpercentile(samp, [2, 98])
+                        denom = max(float(hi - lo), 1e-4)
+                        ch = np.clip((samp - lo) / denom * 255.0, 0, 255).astype(np.uint8)
+                        chans.append(ch)
+                    rgb_u8 = np.stack(chans, axis=-1)
+                    if y_ascending:
+                        # RegularGridInterpolator already sampled at y_arr directly
+                        y_ascending = False
+                    src_label = "Sentinel-2 L2A RGB"
+            except Exception:
+                rgb_u8 = None
+    elif y_ascending:
+        # Esri image row 0 is North; flip if y_arr runs South->North
+        rgb_u8 = rgb_u8[::-1, :, :].copy()
+
+    # Fallback 2: Shaded natural landcover / NDVI RGB synthesis (offline guarantee)
+    if rgb_u8 is None:
+        mg = spatial_bundle.get("master_grid") or {}
+        rasters = spatial_bundle.get("rasters") or {}
+        rgb_synth = np.zeros((ny, nx, 3), dtype=np.uint8)
+        rgb_synth[..., 0] = 122
+        rgb_synth[..., 1] = 148
+        rgb_synth[..., 2] = 104
+        try:
+            gx = np.asarray(mg["x_coords"], dtype=np.float64)
+            gy = np.asarray(mg["y_coords"], dtype=np.float64)
+            flip_gy = bool(gy.size > 1 and gy[0] > gy[-1])
+            gy_asc = gy[::-1] if flip_gy else gy
+            yy, xx = np.meshgrid(y_arr, x_arr, indexing="ij")
+            pts = np.column_stack([
+                np.clip(yy.ravel(), gy_asc[0], gy_asc[-1]),
+                np.clip(xx.ravel(), gx[0], gx[-1]),
+            ])
+            wc_da = rasters.get("worldcover")
+            if wc_da is not None:
+                wc_arr = np.asarray(wc_da.values, dtype=np.float32)
+                if flip_gy:
+                    wc_arr = wc_arr[::-1, :]
+                wc_arr = _fill_nan_nearest(wc_arr, fallback=30.0)
+                interp_wc = RegularGridInterpolator(
+                    (gy_asc, gx), wc_arr, method="nearest", bounds_error=False, fill_value=30.0
+                )
+                wc_s = np.round(interp_wc(pts).reshape((ny, nx))).astype(np.int32)
+                palette_wc = {
+                    10: (56, 98, 52),    # Forest
+                    20: (116, 134, 82),  # Shrubland
+                    30: (146, 174, 108), # Grassland
+                    40: (186, 176, 114), # Cropland
+                    50: (168, 162, 158), # Built-up
+                    60: (184, 172, 154), # Bare
+                    80: (66, 118, 166),  # Water
+                }
+                for code, col in palette_wc.items():
+                    m = wc_s == code
+                    if np.any(m):
+                        rgb_synth[m] = col
+        except Exception:
+            pass
+        rgb_u8 = rgb_synth
+        src_label = "Sintetična tekstura rabe tal (WorldCover)"
+
+    # Quantize RGB to 256-color palette for fast Plotly WebGL go.Surface rendering
+    pil_img = Image.fromarray(rgb_u8, mode="RGB")
+    q_img = pil_img.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+    idx_grid = np.asarray(q_img, dtype=np.float32)
+    raw_pal = q_img.getpalette() or ([120, 145, 110] * 256)
+    if len(raw_pal) < 256 * 3:
+        raw_pal = list(raw_pal) + [120, 145, 110] * (256 - len(raw_pal) // 3)
+    colorscale: list[list[Any]] = [
+        [i / 255.0, f"rgb({int(raw_pal[3 * i])},{int(raw_pal[3 * i + 1])},{int(raw_pal[3 * i + 2])})"]
+        for i in range(256)
+    ]
+    return idx_grid, colorscale, src_label
+
+
+def build_3d_location_context_map(
+    site_info: dict[str, Any] | None,
+    concept: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    terrain_radius_m: int = 700,
+    gen_bundle: dict[str, Any] | None = None,
+) -> folium.Map:
+    """Build a compact 2D Folium location-context map showing where the 3D settlement sits inside the municipality."""
+    mg = spatial_bundle["master_grid"]
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+
+    site_poly: Polygon | None = concept.get("site_poly_d96")
+    if site_poly is None and gen_bundle is not None:
+        site_poly = gen_bundle.get("site_poly_d96")
+    if site_poly is not None:
+        ce, cn = float(site_poly.centroid.x), float(site_poly.centroid.y)
+        s_minx, s_miny, s_maxx, s_maxy = site_poly.bounds
+    else:
+        ce, cn = float(mg["center_e"]), float(mg["center_n"])
+        s_minx, s_miny, s_maxx, s_maxy = ce - 100.0, cn - 100.0, ce + 100.0, cn + 100.0
+
+    clon, clat = to_wgs(ce, cn)
+    half_span = max(float(terrain_radius_m) / 2.0, 0.58 * max(s_maxx - s_minx, s_maxy - s_miny))
+
+    fmap = folium.Map(
+        location=[float(clat), float(clon)],
+        zoom_start=15,
+        tiles=None,
+        control_scale=True,
+        max_zoom=19,
+        scroll_wheel_zoom=True,
+        height="340px",
+    )
+
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="🛰️ Satelitska podlaga (Esri)",
+        max_zoom=19,
+        show=True,
+    ).add_to(fmap)
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers="SI.GURS.ZPD:DOF025",
+        fmt="image/jpeg",
+        transparent=False,
+        version="1.1.1",
+        attr="© GURS — DOF 0,25 m",
+        name="🇸🇮 GURS Ortofoto (DOF 0,25 m)",
+        overlay=False,
+        control=True,
+        show=False,
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles="OpenStreetMap",
+        name="🛣️ Osnovna karta (OpenStreetMap)",
+        max_zoom=19,
+        show=False,
+    ).add_to(fmap)
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers=GURS_KN_LAYERS,
+        fmt="image/png",
+        transparent=True,
+        version="1.1.1",
+        attr="© GURS — Kataster nepremičnin",
+        name="📐 GURS Kataster nepremičnin (parcele)",
+        overlay=True,
+        control=True,
+        show=False,
+    ).add_to(fmap)
+
+    # 1. Municipality / AOI outer boundary
+    aoi_gj = spatial_bundle.get("aoi_polygon_wgs84")
+    fg_aoi = folium.FeatureGroup(name=f"Meja občine / AOI ({mg.get('municipality_label', '')})", show=True)
+    if aoi_gj is not None:
+        folium.GeoJson(
+            {"type": "Feature", "geometry": aoi_gj, "properties": {}},
+            style_function=lambda _f: {
+                "color": "#475569",
+                "weight": 2.0,
+                "dashArray": "6, 4",
+                "fill": False,
+                "fillOpacity": 0.0,
+            },
+            tooltip=f"Meja območja: {mg.get('municipality_label', '')}",
+        ).add_to(fg_aoi)
+    elif mg.get("bbox_4326") and len(mg["bbox_4326"]) == 4:
+        min_lon, min_lat, max_lon, max_lat = (float(v) for v in mg["bbox_4326"])
+        folium.Rectangle(
+            bounds=[[min_lat, min_lon], [max_lat, max_lon]],
+            color="#475569",
+            weight=2.0,
+            dash_array="6, 4",
+            fill=False,
+            tooltip=f"Meja analize: {mg.get('municipality_label', '')}",
+        ).add_to(fg_aoi)
+    fg_aoi.add_to(fmap)
+
+    # 2. Full MCDA candidate site polygon (soft amber dashed outline)
+    cand_gj = (site_info or {}).get("polygon_wgs84")
+    if cand_gj is not None:
+        fg_cand = folium.FeatureGroup(name="🎯 Celotno MCDA kandidatno območje", show=True)
+        folium.GeoJson(
+            {"type": "Feature", "geometry": cand_gj, "properties": {}},
+            style_function=lambda _f: {
+                "color": "#F59E0B",
+                "weight": 2.2,
+                "dashArray": "5, 4",
+                "fillColor": "#F59E0B",
+                "fillOpacity": 0.06,
+            },
+            tooltip=f"MCDA območje: {(site_info or {}).get('label', '')}",
+        ).add_to(fg_cand)
+        fg_cand.add_to(fmap)
+
+    # 3. Active 3D relief extent dashed box (±half_span)
+    rel_box_d96 = box(ce - half_span, cn - half_span, ce + half_span, cn + half_span)
+    rel_box_wgs = shapely_transform(to_wgs, rel_box_d96)
+    fg_rel = folium.FeatureGroup(name=f"🏔️ Obseg 3D reliefa ({int(round(half_span * 2))} m)", show=True)
+    folium.GeoJson(
+        {"type": "Feature", "geometry": mapping(rel_box_wgs), "properties": {}},
+        style_function=lambda _f: {
+            "color": "#6366F1",
+            "weight": 2.0,
+            "dashArray": "4, 5",
+            "fill": False,
+            "fillOpacity": 0.0,
+        },
+        tooltip=f"Obseg 3D modela terena (±{int(round(half_span))} m okoli naselja)",
+    ).add_to(fg_rel)
+    fg_rel.add_to(fmap)
+
+    # 4. Exact 3D settlement footprint boundary + proposed building footprints
+    fg_set = folium.FeatureGroup(name="🏘️ 3D Zasnova naselja in stavbe", show=True)
+    if site_poly is not None:
+        site_wgs = shapely_transform(to_wgs, site_poly)
+        folium.GeoJson(
+            {"type": "Feature", "geometry": mapping(site_wgs), "properties": {}},
+            style_function=lambda _f: {
+                "color": "#0F766E",
+                "weight": 3.0,
+                "fillColor": "#14B8A6",
+                "fillOpacity": 0.14,
+            },
+            tooltip=f"Območje 3D zasnove ({site_poly.area / 10000.0:.2f} ha)",
+        ).add_to(fg_set)
+
+    b_col = (concept.get("spec") or {}).get("hex", "#0F766E")
+    b_feats = []
+    for b in concept.get("proposed_buildings") or []:
+        ring = b.get("polygon_wgs84")
+        if ring and len(ring) >= 4:
+            b_feats.append(
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Polygon", "coordinates": [ring]},
+                    "properties": {"id": b.get("id", "")},
+                }
+            )
+    if b_feats:
+        folium.GeoJson(
+            {"type": "FeatureCollection", "features": b_feats},
+            style_function=lambda _f, _c=b_col: {
+                "color": "#0F172A",
+                "weight": 1.0,
+                "fillColor": _c,
+                "fillOpacity": 0.78,
+            },
+        ).add_to(fg_set)
+
+    loc_hint = (site_info or {}).get("location_hint") or ""
+    hint_sep = f" · {loc_hint}" if loc_hint else ""
+    pin_tip = (
+        f"<b>📍 3D Zasnova naselja{hint_sep}</b><br>"
+        f"D96/TM: E {ce:.0f} m, N {cn:.0f} m<br>"
+        f"WGS84: {clat:.5f}° N, {clon:.5f}° E"
+    )
+    pin_html = (
+        "<div style='background:#0F766E;color:#FFFFFF;border:2.5px solid #FFFFFF;"
+        "border-radius:999px;width:28px;height:28px;line-height:23px;text-align:center;"
+        "font-size:13px;box-shadow:0 2px 8px rgba(15,23,42,0.45);'>📍</div>"
+    )
+    folium.Marker(
+        location=[float(clat), float(clon)],
+        icon=folium.DivIcon(html=pin_html, icon_size=(28, 28), icon_anchor=(14, 14)),
+        tooltip=pin_tip,
+    ).add_to(fg_set)
+    fg_set.add_to(fmap)
+
+    # Fit cleanly to the 3D relief extent box so settlement + neighborhood context are immediately legible
+    rb_w, rb_s, rb_e, rb_n = rel_box_wgs.bounds
+    fmap.fit_bounds([[rb_s, rb_w], [rb_n, rb_e]], padding=(18, 18))
+    map_var = fmap.get_name()
+    fmap.get_root().script.add_child(
+        folium.Element(
+            f"""
+            setTimeout(function() {{
+                try {{
+                    {map_var}.invalidateSize(true);
+                    {map_var}.fitBounds([[{rb_s}, {rb_w}], [{rb_n}, {rb_e}]], {{padding: [18, 18]}});
+                }} catch (e) {{}}
+            }}, 160);
+            """
+        )
+    )
+
+    Fullscreen(position="topleft").add_to(fmap)
+    folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
+    return fmap
+
+
+def _collect_existing_buildings_in_extent(
+    spatial_bundle: dict[str, Any],
+    ce: float,
+    cn: float,
+    half_span: float,
+    site_poly_d96: Polygon,
+    elev_interp: RegularGridInterpolator,
+    fallback_z: float,
+    max_buildings: int = 180,
+) -> list[dict[str, Any]]:
+    """Collect up to ``max_buildings`` nearest existing OSM buildings inside the visible 3D terrain extent."""
+    raw_bldgs = (spatial_bundle.get("vectors") or {}).get("buildings") or []
+    if not raw_bldgs:
+        return []
+
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    extent_box = box(ce - half_span, cn - half_span, ce + half_span, cn + half_span)
+    site_buf = site_poly_d96.buffer(2.0)
+
+    candidates: list[tuple[float, Polygon, float]] = []
+    for rec in raw_bldgs:
+        ring = rec.get("polygon_wgs84")
+        if not ring or len(ring) < 4:
+            continue
+        try:
+            poly_w = Polygon(ring)
+            if not poly_w.is_valid or poly_w.is_empty:
+                continue
+            poly_d = shapely_transform(to_d96, poly_w)
+            if not extent_box.intersects(poly_d):
+                continue
+            if site_buf.intersects(poly_d):
+                continue
+            if poly_d.area < 12.0:
+                continue
+            cpt = poly_d.centroid
+            dist = math.hypot(float(cpt.x) - ce, float(cpt.y) - cn)
+            h_m = float(np.clip(float(rec.get("height_m") or 8.0), 3.5, 28.0))
+            candidates.append((dist, poly_d, h_m))
+        except Exception:
+            continue
+
+    candidates.sort(key=lambda t: t[0])
+    out: list[dict[str, Any]] = []
+    for _dist, poly_d, h_m in candidates[:max_buildings]:
+        cpt = poly_d.centroid
+        z_base = float(_sample_dem_points(elev_interp, np.array([cpt.x]), np.array([cpt.y]), fallback_z)[0])
+        out.append({"poly_d96": poly_d, "base_elev_m": z_base, "height_m": h_m})
+    return out
+
+
 def build_plotly_3d_terrain_scene(
     gen_bundle: dict[str, Any],
     spatial_bundle: dict[str, Any],
@@ -2529,61 +3035,145 @@ def build_plotly_3d_terrain_scene(
     mcda_result: dict[str, Any] | None = None,
     color_by: str = "elevation",
     z_exag: float = 1.5,
+    terrain_extent_m: int = 700,
     lod_level: str = "LoD 2",
     selected_building_id: str | None = None,
     topology_report: dict[str, Any] | None = None,
 ) -> go.Figure:
-    """Build a true 3D Plotly DEM terrain surface with LoD 0 / LoD 1 / LoD 2 buildings, error red & selection gold highlights."""
+    """Build a true 3D Plotly DEM terrain surface (350/700/1400 m extent) with elevation, hole-free MCDA, or satellite texture + LoD 0/1/2 buildings."""
     mg = spatial_bundle["master_grid"]
-    ce, cn = gen_bundle["centroid_d96"]
+    ce, cn = float(gen_bundle["centroid_d96"][0]), float(gen_bundle["centroid_d96"][1])
     x_coords = np.asarray(mg["x_coords"], dtype=np.float64)
     y_coords = np.asarray(mg["y_coords"], dtype=np.float64)
-    elev_full = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    elev_full_raw = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    z_med_full = float(np.nanmedian(elev_full_raw)) if np.any(np.isfinite(elev_full_raw)) else 100.0
+    elev_full = _fill_nan_nearest(elev_full_raw, fallback=z_med_full)
 
     s_minx, s_miny, s_maxx, s_maxy = gen_bundle["site_poly_d96"].bounds
-    half_span = max(240.0, 0.75 * max(s_maxx - s_minx, s_maxy - s_miny))
-    col_idx = np.where((x_coords >= ce - half_span) & (x_coords <= ce + half_span))[0]
-    row_idx = np.where((y_coords >= cn - half_span) & (y_coords <= cn + half_span))[0]
-    if col_idx.size < 4:
-        col_idx = np.arange(elev_full.shape[1])
-    if row_idx.size < 4:
-        row_idx = np.arange(elev_full.shape[0])
+    req_half = max(120.0, float(terrain_extent_m) / 2.0)
+    half_span = max(req_half, 0.58 * max(s_maxx - s_minx, s_maxy - s_miny))
 
-    step_r = max(1, int(math.ceil(row_idx.size / 75.0)))
-    step_c = max(1, int(math.ceil(col_idx.size / 75.0)))
-    r_sub = row_idx[::step_r]
-    c_sub = col_idx[::step_c]
+    x_min_clip = max(float(np.min(x_coords)), ce - half_span)
+    x_max_clip = min(float(np.max(x_coords)), ce + half_span)
+    y_min_clip = max(float(np.min(y_coords)), cn - half_span)
+    y_max_clip = min(float(np.max(y_coords)), cn + half_span)
+    if x_max_clip <= x_min_clip + 10.0:
+        x_min_clip, x_max_clip = float(np.min(x_coords)), float(np.max(x_coords))
+    if y_max_clip <= y_min_clip + 10.0:
+        y_min_clip, y_max_clip = float(np.min(y_coords)), float(np.max(y_coords))
 
-    X = x_coords[c_sub] - ce
-    Y = y_coords[r_sub] - cn
-    Z = elev_full[np.ix_(r_sub, c_sub)]
-    z_med = float(np.nanmedian(Z)) if np.any(np.isfinite(Z)) else 100.0
-    Z = np.where(np.isfinite(Z), Z, z_med)
+    # Build smooth 90x90 mesh over the active relief extent (instant <0.5 s WebGL even at 1400 m)
+    n_mesh = 90
+    x_sub = np.linspace(x_min_clip, x_max_clip, n_mesh, dtype=np.float64)
+    y_sub = np.linspace(y_max_clip, y_min_clip, n_mesh, dtype=np.float64)  # North -> South
 
-    if color_by == "suitability" and mcda_result is not None:
-        sc_full = np.asarray(mcda_result["suitability_score_zeroed"], dtype=np.float32)
-        surf_color = sc_full[np.ix_(r_sub, c_sub)]
-        colorscale = "YlGnBu"
-        cbar_title = "MCDA (0–100)"
+    flip_y = bool(y_coords.size > 1 and y_coords[0] > y_coords[-1])
+    y_asc = y_coords[::-1] if flip_y else y_coords
+    elev_asc = elev_full[::-1, :] if flip_y else elev_full
+    elev_interp = RegularGridInterpolator((y_asc, x_coords), elev_asc, bounds_error=False, fill_value=None)
+
+    yy, xx = np.meshgrid(y_sub, x_sub, indexing="ij")
+    pts_grid = np.column_stack([
+        np.clip(yy.ravel(), y_asc[0], y_asc[-1]),
+        np.clip(xx.ravel(), x_coords[0], x_coords[-1]),
+    ])
+    Z = elev_interp(pts_grid).reshape((n_mesh, n_mesh)).astype(np.float32)
+    Z = _fill_nan_nearest(Z, fallback=z_med_full)
+    z_med = float(np.median(Z))
+
+    X = x_sub - ce
+    Y = y_sub - cn
+
+    mode_key = str(color_by or "elevation").strip().lower()
+    surface_kw: dict[str, Any] = {
+        "x": X,
+        "y": Y,
+        "z": Z,
+        "opacity": 0.96,
+        "name": "Teren (DMR D96/TM)",
+    }
+
+    if mode_key in ("suitability", "mcda") and mcda_result is not None:
+        # Hole-free MCDA surface: map excluded/NaN pixels to strictly finite -5.0 (neutral slate gray #94A3B8)
+        sc_da = mcda_result.get("suitability_score")
+        sc_raw = (
+            np.asarray(sc_da.values, dtype=np.float32)
+            if sc_da is not None
+            else np.asarray(mcda_result["suitability_score_zeroed"], dtype=np.float32)
+        )
+        excl_raw = np.asarray(mcda_result.get("exclusion_mask", np.zeros_like(sc_raw, dtype=bool)), dtype=bool)
+        sc_clean = np.where((~excl_raw) & np.isfinite(sc_raw), np.clip(sc_raw, 0.0, 100.0), -5.0).astype(np.float32)
+        sc_asc = sc_clean[::-1, :] if flip_y else sc_clean
+        sc_interp = RegularGridInterpolator(
+            (y_asc, x_coords), sc_asc, method="nearest", bounds_error=False, fill_value=-5.0
+        )
+        surf_color = sc_interp(pts_grid).reshape((n_mesh, n_mesh)).astype(np.float32)
+        surf_color = np.where(np.isfinite(surf_color), surf_color, -5.0).astype(np.float32)
+
+        # cmin=-5.0, cmax=100.0 -> 0.0 sits at 5/105 ≈ 0.0476
+        t0 = 5.0 / 105.0
+        mcda_colorscale = [
+            [0.0, "#94A3B8"],
+            [t0 - 0.002, "#94A3B8"],
+            [t0, "#E11D48"],
+            [t0 + 0.35 * (1.0 - t0), "#F97316"],
+            [t0 + 0.55 * (1.0 - t0), "#FACC15"],
+            [t0 + 0.78 * (1.0 - t0), "#34D399"],
+            [1.0, "#0F766E"],
+        ]
+        surface_kw.update(
+            {
+                "surfacecolor": surf_color,
+                "colorscale": mcda_colorscale,
+                "cmin": -5.0,
+                "cmax": 100.0,
+                "showscale": True,
+                "colorbar": dict(title="MCDA (0–100)", len=0.55, thickness=14),
+            }
+        )
+    elif mode_key == "satellite":
+        idx_grid, sat_colorscale, _sat_src = sample_satellite_texture_for_dem_grid(x_sub, y_sub, spatial_bundle)
+        idx_grid = np.where(np.isfinite(idx_grid), idx_grid, 0.0).astype(np.float32)
+        surface_kw.update(
+            {
+                "surfacecolor": idx_grid,
+                "colorscale": sat_colorscale,
+                "cmin": 0.0,
+                "cmax": 255.0,
+                "showscale": False,
+                "opacity": 1.0,
+                "lighting": dict(ambient=0.78, diffuse=0.45, specular=0.05),
+            }
+        )
     else:
-        surf_color = Z
-        colorscale = "Earth"
-        cbar_title = "Višina [m]"
+        surface_kw.update(
+            {
+                "surfacecolor": Z,
+                "colorscale": "Earth",
+                "showscale": True,
+                "colorbar": dict(title="Višina [m n.m.]", len=0.55, thickness=14),
+            }
+        )
 
     fig = go.Figure()
-    fig.add_trace(
-        go.Surface(
-            x=X,
-            y=Y,
-            z=Z,
-            surfacecolor=surf_color,
-            colorscale=colorscale,
-            opacity=0.92,
-            showscale=True,
-            colorbar=dict(title=cbar_title, len=0.55, thickness=14),
-            name="Teren (DMR D96/TM)",
-        )
+    fig.add_trace(go.Surface(**surface_kw))
+
+    # Nearby existing OSM buildings inside the visible relief extent (capped to 180 nearest)
+    existing_ctx_3d = _collect_existing_buildings_in_extent(
+        spatial_bundle,
+        ce,
+        cn,
+        half_span,
+        gen_bundle["site_poly_d96"],
+        elev_interp,
+        z_med,
+        max_buildings=180,
     )
+    if existing_ctx_3d:
+        ex_tr = _build_extruded_boxes_mesh(existing_ctx_3d, ce, cn, "#CBD5E1", "Obstoječe stavbe (OSM)")
+        if ex_tr is not None:
+            ex_tr.update(opacity=0.88)
+            fig.add_trace(ex_tr)
 
     concept = gen_bundle["concepts"][concept_key]
     bldgs = concept["proposed_buildings"]
@@ -2701,31 +3291,34 @@ def build_plotly_3d_terrain_scene(
     site_coords = list(gen_bundle["site_poly_d96"].exterior.coords)
     bx = [float(p[0]) - ce for p in site_coords]
     by = [float(p[1]) - cn for p in site_coords]
-    bz = [_sample_raster_at_en(elev_full, mg, float(p[0]), float(p[1]), z_med) + 0.8 for p in site_coords]
+    bz = [
+        float(_sample_dem_points(elev_interp, np.array([float(p[0])]), np.array([float(p[1])]), z_med)[0]) + 1.0
+        for p in site_coords
+    ]
     fig.add_trace(
         go.Scatter3d(
             x=bx,
             y=by,
             z=bz,
             mode="lines",
-            line=dict(color="#0F766E", width=4),
+            line=dict(color="#0F766E", width=4.5),
             name="Meja območja zasnove",
         )
     )
 
-    xy_span = max(float(X[-1] - X[0]), float(abs(Y[0] - Y[-1])), 100.0)
+    xy_span = max(float(abs(X[-1] - X[0])), float(abs(Y[0] - Y[-1])), 100.0)
     z_span = max(float(np.max(Z) - np.min(Z)) + 18.0, 25.0)
-    z_ratio = max(0.15, min(1.2, (z_span / xy_span) * float(z_exag)))
+    z_ratio = max(0.14, min(1.25, (z_span / xy_span) * float(z_exag)))
 
     fig.update_layout(
-        height=540,
+        height=550,
         margin=dict(l=0, r=0, t=28, b=0),
         paper_bgcolor="#FFFFFF",
         legend=dict(orientation="h", y=1.01, x=0.01),
         scene=dict(
-            xaxis=dict(title="ΔE (D96/TM) [m]", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
-            yaxis=dict(title="ΔN (D96/TM) [m]", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
-            zaxis=dict(title="Nadmorska višina [m]", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
+            xaxis=dict(title=f"ΔE [m] (E={ce:.0f})", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
+            yaxis=dict(title=f"ΔN [m] (N={cn:.0f})", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
+            zaxis=dict(title="Nadmorska višina [m n.m.]", backgroundcolor="#F8FAFC", gridcolor="#E2E8F0"),
             aspectmode="manual",
             aspectratio=dict(x=1.0, y=1.0, z=z_ratio),
             camera=dict(eye=dict(x=1.35, y=-1.45, z=0.85)),

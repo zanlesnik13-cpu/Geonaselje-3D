@@ -62,14 +62,14 @@ SLIPPY_BASEMAP_SPECS: dict[str, dict[str, Any]] = {
         "wms_url": "https://prostor4.gov.si/ows2-m-pub/wms",
         "wms_layers": "SI.GURS.ZPD:DOF025",
         "fmt": "image/jpeg",
-        "version": "1.3.0",
+        "version": "1.1.1",
         "attr": "© GURS — DOF 0,25 m",
         "max_zoom": 20,
     },
 }
 
 GURS_WMS_ENDPOINT: str = "https://prostor4.gov.si/ows2-m-pub/wms"
-GURS_KN_LAYERS: str = "SI.GURS.KN:OSNOVNI_SLOJ"
+GURS_KN_LAYERS: str = "SI.GURS.KN:PARCELE_MEJE,SI.GURS.KN:PARCELE_STEVILKE"
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -631,8 +631,9 @@ def build_satellite_slippy_map(
     transect_latlon: tuple[tuple[float, float], tuple[float, float]] | None = None,
     height: int = 470,
     lang: str = "sl",
+    add_layer_control: bool = True,
 ) -> folium.Map:
-    """Build a full-width interactive Folium slippy map with satellite/index overlays & QGIS LayerControl.
+    """Build a full-width interactive Folium slippy map with satellite/index overlays & collapsible LayerControl.
 
     Parameters
     ----------
@@ -672,7 +673,7 @@ def build_satellite_slippy_map(
                 name=spec[name_key],
                 fmt=str(spec.get("fmt", "image/jpeg")),
                 transparent=False,
-                version=str(spec.get("version", "1.3.0")),
+                version=str(spec.get("version", "1.1.1")),
                 attr=str(spec.get("attr", "© GURS")),
                 overlay=False,
                 control=True,
@@ -698,7 +699,7 @@ def build_satellite_slippy_map(
         name="📐 GURS Kataster nepremičnin (parcele)" if lang == "sl" else "📐 GURS Cadastral Parcels (KN)",
         fmt="image/png",
         transparent=True,
-        version="1.3.0",
+        version="1.1.1",
         attr="© GURS — Kataster nepremičnin",
         overlay=True,
         control=True,
@@ -813,13 +814,26 @@ def build_satellite_slippy_map(
         force_separate_button=True,
     ).add_to(fmap)
 
-    # Auto-fit tightly to AOI bounds so the analyzed area fills ~80% of the viewport
+    # Auto-fit tightly to AOI bounds (both immediately and after iframe layout settles)
     if aoi_bbox_4326 is not None and len(aoi_bbox_4326) == 4:
         min_lon, min_lat, max_lon, max_lat = (float(v) for v in aoi_bbox_4326)
         fmap.fit_bounds([[min_lat, min_lon], [max_lat, max_lon]], padding=(18, 18))
+        map_var = fmap.get_name()
+        fmap.get_root().script.add_child(
+            folium.Element(
+                f"""
+                setTimeout(function() {{
+                    try {{
+                        {map_var}.invalidateSize(true);
+                        {map_var}.fitBounds([[{min_lat}, {min_lon}], [{max_lat}, {max_lon}]], {{padding: [18, 18]}});
+                    }} catch (e) {{}}
+                }}, 160);
+                """
+            )
+        )
 
-    # QGIS-style always-visible layer control
-    folium.LayerControl(collapsed=False).add_to(fmap)
+    if add_layer_control:
+        folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     return fmap
 
 

@@ -2051,10 +2051,20 @@ def load_hazards_and_opn(
             unbuilt_factor = 1.0
         landslide_arr = np.clip(steep_score * unbuilt_factor, 0.0, 100.0).astype(np.float32)
 
-    # --- C. OPN (Namenska raba prostora) ---
+    # --- C. OPN (Namenska raba prostora) — 3-tier RAM-safe bbox loading ---
     opn_gdf: gpd.GeoDataFrame | None = None
-    opn_provenance = "Ni naložen (na voljo za 3. del: Primerjava z OPN)"
+    opn_provenance = "Ni naložen (uporabljen informativni proxy OPN)"
     opn_is_official = False
+    opn_github_meta: dict[str, Any] | None = None
+    opn_load_error: str | None = None
+
+    try:
+        from opn_primerjava import fetch_github_release_opn_path, load_opn_for_aoi
+    except Exception:
+        fetch_github_release_opn_path = None
+        load_opn_for_aoi = None
+
+    bbox_3794 = master_grid["bbox_3794"]
     for src_kind, src_val in (
         ("upload", uploaded.get("opn_nrp")),
         ("local", local.get("opn_nrp")),
@@ -2063,16 +2073,37 @@ def load_hazards_and_opn(
             continue
         if src_kind == "upload":
             fname, raw_b = src_val
-            opn_gdf = _load_vector_from_source(raw_b, fname)
+            if load_opn_for_aoi is not None:
+                opn_gdf, opn_load_error = load_opn_for_aoi(raw_b, bbox_3794, filename=fname)
+            else:
+                opn_gdf = _load_vector_from_source(raw_b, fname)
             if opn_gdf is not None:
                 opn_provenance = f"Uradni sloj OPN ({fname}, {len(opn_gdf)} poligonov)"
                 opn_is_official = True
         else:
             p = Path(src_val)
-            opn_gdf = _load_vector_from_source(p)
+            if load_opn_for_aoi is not None:
+                opn_gdf, opn_load_error = load_opn_for_aoi(p, bbox_3794, filename=p.name)
+            else:
+                opn_gdf = _load_vector_from_source(p)
             if opn_gdf is not None:
                 opn_provenance = f"Uradni sloj OPN ({p.name}, {len(opn_gdf)} poligonov)"
                 opn_is_official = True
+
+    # Tier 3: Auto-discovered Whole-Slovenia PIS OPN from GitHub Releases (bbox-clipped)
+    if opn_gdf is None and fetch_github_release_opn_path is not None and load_opn_for_aoi is not None:
+        gh_meta = fetch_github_release_opn_path()
+        if gh_meta is not None and gh_meta.get("path"):
+            gh_gdf, _gh_err = load_opn_for_aoi(gh_meta["path"], bbox_3794, filename=gh_meta.get("asset_name", "opn.gpkg"))
+            if gh_gdf is not None and not gh_gdf.empty:
+                opn_gdf = gh_gdf
+                opn_is_official = True
+                opn_github_meta = gh_meta
+                dl_dt = gh_meta.get("downloaded_date") or "22. 12. 2026"
+                opn_provenance = (
+                    f"Uradni OPN (PIS — pis.eprostor.gov.si · Celotna Slovenija, "
+                    f"avtomatsko obrezano na aktivno občino · Datum prenosa: {dl_dt}, {len(opn_gdf)} poligonov)"
+                )
 
     return {
         "flood_hazard_score": make_master_dataarray(
@@ -2096,6 +2127,8 @@ def load_hazards_and_opn(
         "opn_gdf": opn_gdf,
         "opn_provenance": opn_provenance,
         "opn_is_official": opn_is_official,
+        "opn_github_meta": opn_github_meta,
+        "opn_load_error": opn_load_error,
     }
 
 
@@ -2343,7 +2376,11 @@ def load_all_spatial_factors(
         "opn": {
             "status": "official" if hazards["opn_is_official"] else "proxy",
             "title_sl": "OPN (NRP)",
-            "source_label": "Uradni občinski OPN (NRP)" if hazards["opn_is_official"] else "Približek: OSM pozidava + 50 m pas",
+            "source_label": (
+                f"Uradni PIS OPN (Celotna SLO · prenos {hazards['opn_github_meta'].get('downloaded_date', '22. 12. 2026')})"
+                if hazards.get("opn_github_meta")
+                else ("Uradni občinski OPN (NRP)" if hazards["opn_is_official"] else "Približek: OSM pozidava + 50 m pas")
+            ),
         },
         "infrastructure": {
             "status": "proxy",
@@ -2378,5 +2415,8 @@ def load_all_spatial_factors(
         "osm_status_msg": osm.get("osm_status_msg", ""),
         "flood_provenance": hazards["flood_provenance"],
         "landslide_provenance": hazards["landslide_provenance"],
+        "opn_provenance": hazards["opn_provenance"],
         "opn_is_official": hazards["opn_is_official"],
+        "opn_github_meta": hazards.get("opn_github_meta"),
+        "opn_load_error": hazards.get("opn_load_error"),
     }

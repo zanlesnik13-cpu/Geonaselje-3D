@@ -64,6 +64,7 @@ from model_3d import (
     TOPOLOGY_RULE_META,
     SettlementDesignParams,
     benchmark_top5_sites_in_3d,
+    build_3d_location_context_map,
     build_benchmark_earthwork_solar_chart,
     build_benchmark_rank_chart,
     build_building_selector_map_figure,
@@ -84,6 +85,8 @@ from model_3d import (
 from opn_primerjava import (
     CONCORDANCE_CLASSES,
     CONCORDANCE_RGBA_MAP,
+    fetch_github_release_opn_path,
+    load_opn_for_aoi,
     render_geonaselje_print_map,
     run_opn_comparison,
 )
@@ -266,9 +269,50 @@ section[data-testid="stSidebar"] {
     border-color: #0F766E !important;
     background-color: #F0FDFA !important;
 }
+
+/* Disable text caret / keyboard typing inside all st.selectbox dropdowns */
+[data-baseweb="select"] input {
+    caret-color: transparent !important;
+    cursor: pointer !important;
+}
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+# Global MutationObserver: make every Streamlit st.selectbox input non-editable (no mobile/desktop keyboard)
+components.html(
+    """
+    <script>
+    (function() {
+        function lockSelectInputs(root) {
+            if (!root) return;
+            var inputs = root.querySelectorAll('[data-baseweb="select"] input');
+            for (var i = 0; i < inputs.length; i++) {
+                var el = inputs[i];
+                if (!el.hasAttribute('readonly')) {
+                    el.setAttribute('readonly', 'readonly');
+                }
+                if (el.getAttribute('inputmode') !== 'none') {
+                    el.setAttribute('inputmode', 'none');
+                }
+            }
+        }
+        try {
+            var doc = window.parent && window.parent.document ? window.parent.document : document;
+            lockSelectInputs(doc);
+            if (!window.parent.__gnSelectReadonlyObserver) {
+                var obs = new MutationObserver(function() {
+                    lockSelectInputs(doc);
+                });
+                obs.observe(doc.body, { childList: true, subtree: true });
+                window.parent.__gnSelectReadonlyObserver = obs;
+            }
+        } catch (e) {}
+    })();
+    </script>
+    """,
+    height=0,
+)
 
 # ---------------------------------------------------------------------------
 # Workspace Definitions & Session State Initialization
@@ -779,7 +823,7 @@ def _render_interactive_factor_map(
     if default_layer not in available_layers and available_layers:
         default_layer = available_layers[0]
 
-    c1, c2, c3 = st.columns([2.2, 1.3, 1.0])
+    c1, c2 = st.columns([2.2, 1.4])
     with c1:
         selected_layer = st.selectbox(
             "Prostorski sloj",
@@ -796,18 +840,6 @@ def _render_interactive_factor_map(
             value=0.78,
             step=0.05,
             key=f"{widget_prefix}_opacity_{bundle_id}",
-        )
-    with c3:
-        basemap = st.selectbox(
-            "Podlaga",
-            options=["satellite", "gurs_dof", "topo", "osm"],
-            format_func=lambda x: {
-                "satellite": "Satelit (Esri)",
-                "gurs_dof": "🇸🇮 GURS Ortofoto (0,25 m)",
-                "topo": "Topografska",
-                "osm": "OpenStreetMap",
-            }[x],
-            key=f"{widget_prefix}_bm_{bundle_id}",
         )
 
     uri, bounds, vmin, vmax = _get_cached_layer_overlay(bundle, bundle_id, selected_layer)
@@ -827,7 +859,7 @@ def _render_interactive_factor_map(
     fmap = build_satellite_slippy_map(
         center_lat=mg["center_lat"],
         center_lon=mg["center_lon"],
-        basemap_mode=basemap,
+        basemap_mode="satellite",
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
         aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
@@ -836,6 +868,7 @@ def _render_interactive_factor_map(
         aoi_outline_label=f"Območje analize ({mg['municipality_label']}, D96/TM)",
         height=470,
         lang="sl",
+        add_layer_control=False,
     )
 
     # Subtle service markers when viewing accessibility
@@ -854,6 +887,8 @@ def _render_interactive_factor_map(
             ).add_to(fg)
         fg.add_to(fmap)
 
+    folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
+
     if enable_click_aoi:
         map_ret = st_folium(
             fmap,
@@ -861,7 +896,7 @@ def _render_interactive_factor_map(
             width=None,
             use_container_width=True,
             returned_objects=["last_clicked"],
-            key=f"{widget_prefix}_folium_{bundle_id}_{selected_layer}_{basemap}",
+            key=f"{widget_prefix}_folium_{bundle_id}_{selected_layer}",
         )
     else:
         components.html(fmap.get_root().render(), height=480, scrolling=False)
@@ -1008,7 +1043,6 @@ def _render_mcda_charts(mcda_res: dict[str, Any]) -> None:
             st.info("Vse trde omejitve so trenutno izklopljene.")
 
 
-@st.fragment
 def _render_mcda_map_fragment(
     bundle: dict[str, Any],
     mcda_res: dict[str, Any],
@@ -1029,7 +1063,7 @@ def _render_mcda_map_fragment(
     choice_labels = {k: lbl for k, lbl in layer_choices}
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-    m1, m2, m3 = st.columns([2.2, 1.3, 1.0])
+    m1, m2 = st.columns([2.2, 1.4])
     with m1:
         sel_layer = st.selectbox(
             "Prikazan MCDA sloj",
@@ -1047,22 +1081,10 @@ def _render_mcda_map_fragment(
             step=0.05,
             key=f"{widget_prefix}_op_{run_id}",
         )
-    with m3:
-        basemap = st.selectbox(
-            "Podlaga",
-            options=["satellite", "gurs_dof", "topo", "osm"],
-            format_func=lambda x: {
-                "satellite": "Satelit (Esri)",
-                "gurs_dof": "🇸🇮 GURS Ortofoto (0,25 m)",
-                "topo": "Topografska",
-                "osm": "OpenStreetMap",
-            }[x],
-            key=f"{widget_prefix}_bm_{run_id}",
-        )
 
     cache: dict[str, Any] = st.session_state["overlay_cache"]
     ckey = f"mcda:{run_id}:{sel_layer}"
-    if ckey in cache:
+    if ckey in cache and cache[ckey][0] and cache[ckey][1]:
         uri, bounds = cache[ckey]
     else:
         if sel_layer == "suitability_class":
@@ -1118,7 +1140,7 @@ def _render_mcda_map_fragment(
     fmap = build_satellite_slippy_map(
         center_lat=mg["center_lat"],
         center_lon=mg["center_lon"],
-        basemap_mode=basemap,
+        basemap_mode="satellite",
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
         aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
@@ -1127,6 +1149,7 @@ def _render_mcda_map_fragment(
         aoi_outline_label=f"Območje MCDA ({mg['municipality_label']}, D96/TM)",
         height=470,
         lang="sl",
+        add_layer_control=False,
     )
 
     # Top-5 Candidate Sites outlines (crisp gold dashed) + high-contrast #0F172A numbered pins
@@ -1166,6 +1189,7 @@ def _render_mcda_map_fragment(
             ).add_to(fg_cands)
         fg_cands.add_to(fmap)
 
+    folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     components.html(fmap.get_root().render(), height=480, scrolling=False)
 
     if sel_layer == "suitability_class":
@@ -1526,7 +1550,6 @@ def _render_opn_legend() -> None:
     )
 
 
-@st.fragment
 def _render_opn_map_fragment(
     bundle: dict[str, Any],
     mcda_res: dict[str, Any] | None,
@@ -1539,7 +1562,7 @@ def _render_opn_map_fragment(
     """Interactive Leaflet 4-class OPN Concordance Map (height=470, Fullscreen + overlay toggles)."""
     mg = bundle["master_grid"]
 
-    c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
+    c1, c2 = st.columns([1.6, 1.4])
     with c1:
         opacity = st.slider(
             "Prosojnost karte skladnosti",
@@ -1550,18 +1573,12 @@ def _render_opn_map_fragment(
             key=f"{widget_prefix}_op_{run_id}",
         )
     with c2:
-        basemap = st.selectbox(
-            "Podlaga",
-            options=["satellite", "osm", "topo"],
-            format_func=lambda x: {"satellite": "Satelit (Esri)", "osm": "OpenStreetMap", "topo": "Topografska"}[x],
-            key=f"{widget_prefix}_bm_{run_id}",
-        )
-    with c3:
+        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
         show_pins = st.checkbox("Prikaži točke potenciala in kandidatov", value=True, key=f"{widget_prefix}_pins_{run_id}")
 
     cache: dict[str, Any] = st.session_state["overlay_cache"]
     ckey = f"opn:{run_id}:conc"
-    if ckey in cache:
+    if ckey in cache and cache[ckey][0] and cache[ckey][1]:
         uri, bounds = cache[ckey]
     else:
         uri, bounds = raster_to_map_overlay_png(
@@ -1587,7 +1604,7 @@ def _render_opn_map_fragment(
     fmap = build_satellite_slippy_map(
         center_lat=mg["center_lat"],
         center_lon=mg["center_lon"],
-        basemap_mode=basemap,
+        basemap_mode="satellite",
         overlay_layers=overlays,
         aoi_bbox_4326=mg["bbox_4326"],
         aoi_polygon_geojson=bundle.get("aoi_polygon_wgs84"),
@@ -1596,6 +1613,7 @@ def _render_opn_map_fragment(
         aoi_outline_label=f"Območje OPN primerjave ({mg['municipality_label']}, D96/TM)",
         height=470,
         lang="sl",
+        add_layer_control=False,
     )
 
     # Optional official OPN residential outlines
@@ -1647,6 +1665,7 @@ def _render_opn_map_fragment(
                 ).add_to(fg_mcda)
             fg_mcda.add_to(fmap)
 
+    folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     components.html(fmap.get_root().render(), height=480, scrolling=False)
     _render_opn_legend()
 
@@ -1656,11 +1675,11 @@ def _render_opn_download_guide() -> None:
     with st.expander("📖 Navodila: Kako prenesti uradni OPN (namensko rabo prostora)?", expanded=False):
         st.markdown(
             """
-1. **Vir 1 — PIS (Prostorski informacijski sistem):** [https://pis.gov.si/](https://pis.gov.si/) → *Podatki* → *Prenos podatkov* → izberite **Namenska raba prostora (NRP)** in želeno občino.
+1. **Vir 1 — PIS (Prostorski informacijski sistem):** [https://pis.eprostor.gov.si/pis/prenos-podatkov](https://pis.eprostor.gov.si/pis/prenos-podatkov) → *Občinsko načrtovanje* → *Občinski prostorski načrt* → **Zaključeni akti - namenska raba prostora**.
 2. **Vir 2 — eProstor JGP (GURS):** [https://ipi.eprostor.gov.si/jgp/](https://ipi.eprostor.gov.si/jgp/) → *Prostorski akti / Namenska raba prostora (OPN)* → prenesite sloj za izbrano občino.
-3. **Podprti formati za uvoz:** `.gpkg` (*GeoPackage — priporočeno*), `.geojson` ali `.zip` (*stisnjen Shapefile z `.shp/.dbf/.shx/.prj`*). Koordinatni sistem **D96/TM (`EPSG:3794`)** ali **WGS84** se zazna samodejno.
+3. **Podprti formati za uvoz:** `.gpkg` (*GeoPackage — priporočeno, podprt tudi 666 MB celoten sloj Slovenije `nrp_nrp_pas.gpkg` s prostorskim izrezom `bbox`*), `.geojson` ali `.zip` (*stisnjen Shapefile ali GeoPackage*). Koordinatni sistem **D96/TM (`EPSG:3794`)** ali **WGS84** se zazna samodejno.
 4. **Oznake NRP v modelu:** `SS / SB / SK / SP` = stanovanjske površine, `CU` = centralne dejavnosti (mešana raba), `K1 / K2` = kmetijska zemljišča, `G` = gozd.
-5. **Trajno shranjevanje (Šempeter–Vrtojba / Ravne na Koroškem):** Datoteko lahko enkrat naložite tukaj za takojšnjo analizo ali jo shranite v `data/<obcina>/opn_nrp.gpkg` v GitHub repozitoriju za samodejno nalaganje ob vsakem zagonu.
+5. **Trajno shranjevanje:** Datoteko lahko enkrat naložite tukaj za takojšnjo analizo, jo shranite v `data/<obcina>/opn_nrp.gpkg` ali kot GitHub Release asset (`nrp_nrp_pas.gpkg`) za samodejno nalaganje za celotno Slovenijo.
             """
         )
 
@@ -1669,8 +1688,9 @@ def _render_opn_download_guide() -> None:
 def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any]) -> None:
     """Interactive Workspace 4 Studio: OPN Concordance Matrix, Conflict Causes, and 300 DPI Report Exports."""
     _render_methodology_popover("ws4_opn")
-    # Inline OPN uploader synced with session state
+    # Inline OPN uploader synced with session state (RAM-safe bbox streaming!)
     up_col, ctrl1, ctrl2 = st.columns([1.8, 1.2, 1.0])
+    opn_upload_err: str | None = None
     with up_col:
         inline_opn = st.file_uploader(
             "📂 Naloži uradni OPN (.geojson / .gpkg / .zip)",
@@ -1678,12 +1698,19 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
             key="ws4_inline_opn_upload",
         )
         if inline_opn is not None and inline_opn.name != st.session_state["opn_uploaded_name"]:
-            parsed_gdf = _load_vector_from_source(inline_opn.getvalue(), inline_opn.name)
-            if parsed_gdf is not None:
+            with st.spinner(f"Berem uradni OPN ({inline_opn.name}) samo znotraj aktivne občine (bbox)..."):
+                parsed_gdf, opn_upload_err = load_opn_for_aoi(
+                    inline_opn,
+                    bundle["master_grid"]["bbox_3794"],
+                    filename=inline_opn.name,
+                )
+            if parsed_gdf is not None and not parsed_gdf.empty:
                 st.session_state["opn_uploaded_gdf"] = parsed_gdf
                 st.session_state["opn_uploaded_name"] = inline_opn.name
             else:
-                st.error("Datoteke OPN ni bilo mogoče prebrati. Preverite format (.geojson, .gpkg ali .zip Shapefile).")
+                st.warning(
+                    f"⚠️ {opn_upload_err or 'Datoteke OPN ni bilo mogoče prebrati ali ne pokriva aktivne občine.'}"
+                )
         _render_opn_download_guide()
     with ctrl1:
         thresh = st.slider(
@@ -1698,8 +1725,6 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
         include_cu = st.checkbox("Vključi centralne dejavnosti (CU)", key="opn_include_cu")
 
     eff_opn_gdf = st.session_state.get("opn_uploaded_gdf")
-    if eff_opn_gdf is None:
-        eff_opn_gdf = (bundle.get("vectors") or {}).get("opn_gdf")
 
     opn_res = run_opn_comparison(
         bundle,
@@ -1712,13 +1737,26 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
     st.session_state["opn_result"] = opn_res
     st.session_state["opn_run_id"] = run_sig
 
-    # Clear Provenance Banner
+    # Clear Provenance Banner (3-Tier Official vs. Proxy)
+    opn_prov = opn_res.get("opn_provenance") or {}
     if opn_res["opn_source_mode"] == "official":
-        st.success(f"✅ **Uradni sloj OPN (NRP) aktiven** — stolpec oznak: `{opn_res['nrp_column']}`.")
+        if opn_prov.get("is_github_release"):
+            dl_date = opn_prov.get("downloaded_date") or "22. 12. 2026"
+            st.success(
+                f"✅ **Uradni OPN (PIS — pis.eprostor.gov.si · Celotna Slovenija, avtomatsko obrezano na aktivno občino · "
+                f"Datum prenosa podatkov: {dl_date}).** Če so podatki za vašo občino zastareli, lahko zgoraj ročno naložite "
+                f"novejši OPN s portala PIS. *(Stolpec oznak: `{opn_res['nrp_column']}`)*"
+            )
+        else:
+            st.success(
+                f"✅ **Uradni sloj OPN (NRP) aktiven** — vir: {opn_prov.get('source_name', 'Uradni OPN')} · "
+                f"stolpec oznak: `{opn_res['nrp_column']}`."
+            )
     else:
         st.info(
             "ℹ️ Trenutno je aktiven **informativni proxy OPN** (iz obstoječe pozidave + 50 m pas). "
-            "Za končno analizo seminarske naloge naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP)."
+            "Za končno analizo seminarske naloge naložite uradni občinski OPN (GeoJSON / GPKG / Shapefile ZIP) "
+            "s portala [pis.eprostor.gov.si/pis/prenos-podatkov](https://pis.eprostor.gov.si/pis/prenos-podatkov)."
         )
 
     _render_opn_kpi_strip(opn_res)
@@ -1952,8 +1990,10 @@ def _render_3d_viewer_core(
     lod_level: str | None = None,
     selected_building_id: str | None = None,
     topology_report: dict[str, Any] | None = None,
+    site_info: dict[str, Any] | None = None,
+    design_params: SettlementDesignParams | None = None,
 ) -> tuple[str, dict[str, Any], str]:
-    """Core Interactive 3D Viewer: Concept A/B/C + LoD 0/1/2 + PyDeck/Plotly 3D + Sun/Shadow controls."""
+    """Core Interactive 3D Viewer: Concept A/B/C + LoD 0/1/2 + PyDeck/Plotly 3D + Location Context + Sun/Shadow."""
     c_keys = ["A", "B", "C"]
     c_labels = {k: CONCEPT_SPECS[k]["short_sl"] for k in c_keys}
     lod_keys = ["LoD 0", "LoD 1", "LoD 2"]
@@ -2059,10 +2099,35 @@ def _render_3d_viewer_core(
         bm_3d = "satellite"
         z_exag = 1.6
 
-    # Look up active topology report for this (run_id, concept_key) if caller didn't pass one explicitly
-    eff_topo = topology_report
-    if eff_topo is None and not compact and st.session_state.get("ws5_highlight_topo_errors", True):
-        eff_topo = (st.session_state.get("ws5_topology_reports") or {}).get(f"{run_id}:{concept_key}")
+    # Auto-run & cache fast (<0.05 s) topological validation so 3D viewer AND Semantic Card are always synced
+    topo_store = st.session_state.setdefault("ws5_topology_reports", {})
+    topo_key = f"{run_id}:{concept_key}"
+    full_topo = topology_report if topology_report is not None else topo_store.get(topo_key)
+    if full_topo is None and not compact:
+        eff_params = design_params or SettlementDesignParams(
+            target_units=int((gen_b.get("design_params") or {}).get("target_units", 40)),
+            max_site_area_ha=float((gen_b.get("design_params") or {}).get("max_site_area_ha", 2.5)),
+            floors_override=str((gen_b.get("design_params") or {}).get("floors_override", "auto")),
+            min_building_spacing_m=float((gen_b.get("design_params") or {}).get("min_building_spacing_m", 8.0)),
+            min_boundary_setback_m=float((gen_b.get("design_params") or {}).get("min_boundary_setback_m", 4.0)),
+            parking_per_unit=float((gen_b.get("design_params") or {}).get("parking_per_unit", 1.5)),
+            underground_parking_for_blocks=bool((gen_b.get("design_params") or {}).get("underground_parking_for_blocks", True)),
+            min_green_pct=float((gen_b.get("design_params") or {}).get("min_green_pct", 35.0)),
+            pad_strategy=str((gen_b.get("design_params") or {}).get("pad_strategy", "balanced")),
+        )
+        full_topo = run_topological_validation(
+            gen_b["concepts"][concept_key],
+            site_info,
+            bundle,
+            eff_params,
+            existing_buildings=gen_b.get("existing_buildings"),
+        )
+        topo_store[topo_key] = full_topo
+    if full_topo is not None and not compact:
+        st.session_state["active_topology_report"] = full_topo
+
+    # Red error highlighting in 3D respects the user's checkbox, while semantic hover always gets full_topo
+    eff_topo_3d = full_topo if (compact or st.session_state.get("ws5_highlight_topo_errors", True)) else None
 
     # Only highlight selected_building_id if it belongs to the active concept
     valid_ids = {b["id"] for b in gen_b["concepts"][concept_key]["proposed_buildings"]}
@@ -2072,6 +2137,62 @@ def _render_3d_viewer_core(
 
     ev_item = cur_eval["evaluations"][concept_key]
     _render_3d_kpi_strip(ev_item)
+
+    # Active relief extent (shared between Plotly 3D scene and 2D Location Context Map)
+    terrain_extent_m = 700
+    if view_mode == "plotly" and not compact:
+        p_c1, p_c2 = st.columns([1.65, 1.55])
+        with p_c1:
+            surf_col_mode = st.pills(
+                "Barvanje 3D reliefa",
+                options=["elevation", "suitability", "satellite"],
+                default="elevation",
+                format_func=lambda x: {
+                    "elevation": "⛰️ Nadmorska višina",
+                    "suitability": "🎯 MCDA primernost",
+                    "satellite": "🛰️ Izgled terena (Satelit)",
+                }[x],
+                key=f"{widget_prefix}_surfcol_{run_id}",
+            ) or "elevation"
+        with p_c2:
+            terrain_extent_m = st.pills(
+                "Obseg okoliškega reliefa",
+                options=[350, 700, 1400],
+                default=700,
+                format_func=lambda m: {
+                    350: "🏘️ Soseska (350 m)",
+                    700: "🌄 Širša okolica (700 m)",
+                    1400: "🏔️ Dolina in pobočja (1400 m)",
+                }[m],
+                key=f"{widget_prefix}_extent_{run_id}",
+            ) or 700
+    else:
+        surf_col_mode = "elevation"
+
+    # Compact 2D Location Context Map ("Kje se nahaja naselje v občini?") right above the 3D viewer
+    if not compact:
+        ce_c, cn_c = gen_b["centroid_d96"]
+        clat_c, clon_c = gen_b["centroid_wgs84"]
+        loc_hint = (site_info or {}).get("location_hint") or ""
+        hint_badge = f" · **{loc_hint}**" if loc_hint else ""
+        with st.expander(
+            f"📍 Lokacija 3D naselja v občini — D96/TM (E {ce_c:.0f} m, N {cn_c:.0f} m) · WGS84 ({clat_c:.5f}°, {clon_c:.5f}°)",
+            expanded=False,
+        ):
+            st.caption(
+                f"🗺️ **{bundle['master_grid']['municipality_label']}**{hint_badge} · "
+                f"Zelena meja = območje 3D zasnove ({gen_b['site_area_ha']:.2f} ha) · "
+                f"Vijoličen črtkan okvir = obseg 3D reliefa ({terrain_extent_m} m) · "
+                f"Oranžna črtkana = celotno MCDA kandidatno območje."
+            )
+            loc_map = build_3d_location_context_map(
+                site_info,
+                gen_b["concepts"][concept_key],
+                bundle,
+                terrain_radius_m=int(terrain_extent_m),
+                gen_bundle=gen_b,
+            )
+            components.html(loc_map.get_root().render(), height=350, scrolling=False)
 
     if view_mode == "pydeck":
         st.caption(
@@ -2087,17 +2208,22 @@ def _render_3d_viewer_core(
             basemap_mode=bm_3d,
             lod_level=active_lod,
             selected_building_id=eff_sel_id,
-            topology_report=eff_topo,
+            topology_report=eff_topo_3d,
         )
         st.pydeck_chart(deck, use_container_width=True, height=520)
     else:
-        surf_col_mode = st.radio(
-            "Barvanje 3D reliefa",
-            options=["elevation", "suitability"],
-            format_func=lambda x: "Nadmorska višina (DMR)" if x == "elevation" else "MCDA primernost (0–100)",
-            horizontal=True,
-            key=f"{widget_prefix}_surfcol_{run_id}",
-        )
+        if compact:
+            surf_col_mode = st.pills(
+                "Barvanje 3D reliefa",
+                options=["elevation", "suitability", "satellite"],
+                default="elevation",
+                format_func=lambda x: {
+                    "elevation": "⛰️ Nadmorska višina",
+                    "suitability": "🎯 MCDA primernost",
+                    "satellite": "🛰️ Izgled terena (Satelit)",
+                }[x],
+                key=f"{widget_prefix}_surfcol_{run_id}",
+            ) or "elevation"
         fig3d = build_plotly_3d_terrain_scene(
             gen_b,
             bundle,
@@ -2105,9 +2231,10 @@ def _render_3d_viewer_core(
             mcda_result=mcda_res,
             color_by=surf_col_mode,
             z_exag=float(z_exag),
+            terrain_extent_m=int(terrain_extent_m),
             lod_level=active_lod,
             selected_building_id=eff_sel_id,
-            topology_report=eff_topo,
+            topology_report=eff_topo_3d,
         )
         st.plotly_chart(fig3d, use_container_width=True)
 
@@ -2193,7 +2320,7 @@ def _render_ws5_draw_polygon_panel(bundle: dict[str, Any], mcda_res: dict[str, A
         layers="SI.GURS.ZPD:DOF025",
         fmt="image/jpeg",
         transparent=False,
-        version="1.3.0",
+        version="1.1.1",
         attr="© GURS — DOF 0,25 m",
         name="🇸🇮 GURS Ortofoto (DOF 0,25 m)",
         overlay=False,
@@ -2211,7 +2338,7 @@ def _render_ws5_draw_polygon_panel(bundle: dict[str, Any], mcda_res: dict[str, A
         layers=GURS_KN_LAYERS,
         fmt="image/png",
         transparent=True,
-        version="1.3.0",
+        version="1.1.1",
         attr="© GURS — Kataster nepremičnin",
         name="📐 GURS Kataster nepremičnin (parcele)",
         overlay=True,
@@ -2244,7 +2371,7 @@ def _render_ws5_draw_polygon_panel(bundle: dict[str, Any], mcda_res: dict[str, A
         edit_options={"edit": True, "remove": True},
     ).add_to(m)
     Fullscreen(position="topleft").add_to(m)
-    folium.LayerControl(collapsed=False).add_to(m)
+    folium.LayerControl(position="topright", collapsed=True).add_to(m)
 
     st.caption(
         "✏️ Uporabite orodje **Poligon** ali **Pravokotnik** na levi strani karte (lahko sledite mejam **GURS Katastra nepremičnin** "
@@ -2579,11 +2706,24 @@ def _render_workspace_5_studio(
         default_concept=eval_b["recommended_key"],
         widget_prefix="ws5_3d",
         compact=False,
+        site_info=site_info,
+        design_params=design_params,
     )
 
     concept_obj = gen_b["concepts"][active_concept]
     topo_key = f"{run_sig}:{active_concept}"
     topo_store = st.session_state.setdefault("ws5_topology_reports", {})
+
+    # Ensure active_topo is ALWAYS computed & synced (fast <0.05 s) so Semantic Card never shows stale "Ni preverjeno"
+    if topo_key not in topo_store or topo_store[topo_key] is None:
+        topo_store[topo_key] = run_topological_validation(
+            concept_obj,
+            site_info,
+            bundle,
+            design_params,
+            existing_buildings=gen_b.get("existing_buildings"),
+        )
+    st.session_state["active_topology_report"] = topo_store[topo_key]
 
     # -----------------------------------------------------------------------
     # 5-Rule Topological Validation Panel (with Crimson Red 3D Highlighting)
@@ -2592,13 +2732,15 @@ def _render_workspace_5_studio(
     t_btn_c, t_tog_c, t_info_c = st.columns([1.4, 1.5, 2.1])
     with t_btn_c:
         if st.button("🔍 Zaženi topološko kontrolo", type="primary", use_container_width=True, key=f"ws5_run_topo_{topo_key}"):
-            topo_store[topo_key] = run_topological_validation(
+            fresh_topo = run_topological_validation(
                 concept_obj,
                 site_info,
                 bundle,
                 design_params,
                 existing_buildings=gen_b.get("existing_buildings"),
             )
+            topo_store[topo_key] = fresh_topo
+            st.session_state["active_topology_report"] = fresh_topo
             st.rerun(scope="fragment")
     with t_tog_c:
         hl_err = st.checkbox(
@@ -2609,7 +2751,7 @@ def _render_workspace_5_studio(
         if hl_err != st.session_state.get("ws5_highlight_topo_errors", True):
             st.session_state["ws5_highlight_topo_errors"] = bool(hl_err)
             st.rerun(scope="fragment")
-    active_topo = topo_store.get(topo_key)
+    active_topo = topo_store.get(topo_key) or st.session_state.get("active_topology_report")
     with t_info_c:
         if active_topo is not None:
             if active_topo["invalid_count"] == 0:
@@ -2964,8 +3106,8 @@ def _collect_uploaded_files(
     up_flood: Any,
     up_landslide: Any,
     up_opn: Any,
-) -> dict[str, tuple[str, bytes]]:
-    out: dict[str, tuple[str, bytes]] = {}
+) -> dict[str, tuple[str, Any]]:
+    out: dict[str, tuple[str, Any]] = {}
     for key, fobj in (
         ("lidar_dmr", up_lidar),
         ("poplave_drsv", up_flood),
@@ -2973,7 +3115,11 @@ def _collect_uploaded_files(
         ("opn_nrp", up_opn),
     ):
         if fobj is not None:
-            out[key] = (str(fobj.name), fobj.getvalue())
+            if key == "opn_nrp":
+                # Pass stream object directly so load_opn_for_aoi streams large 666 MB .gpkg to disk
+                out[key] = (str(fobj.name), fobj)
+            else:
+                out[key] = (str(fobj.name), fobj.getvalue())
     return out
 
 
