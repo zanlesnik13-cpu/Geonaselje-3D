@@ -544,11 +544,13 @@ def _fetch_municipality_boundary_cached(clean_query: str) -> dict[str, Any] | No
     prof = match_municipality_profile(clean_query)
     search_variants: list[str] = []
     if prof is not None:
-        search_variants.append(prof["name"].replace("–", "-"))
-        search_variants.append(f"Občina {prof['name'].replace('–', '-')}")
-    search_variants.append(clean_query)
-    if not clean_query.lower().startswith("obcin") and not clean_query.lower().startswith("občin"):
+        p_clean = prof["name"].replace("–", "-")
+        search_variants.append(f"Občina {p_clean}")
+        search_variants.append(p_clean)
+    if not clean_query.lower().startswith(("obcin", "občin", "mestna ob")):
         search_variants.append(f"Občina {clean_query}")
+        search_variants.append(f"Mestna občina {clean_query}")
+    search_variants.append(clean_query)
 
     # 1. Primary: Nominatim polygon_geojson=1
     seen_q: set[str] = set()
@@ -566,7 +568,7 @@ def _fetch_municipality_boundary_cached(clean_query: str) -> dict[str, Any] | No
                     "addressdetails": 1,
                     "countrycodes": "si",
                     "accept-language": "sl",
-                    "limit": 5,
+                    "limit": 8,
                 },
                 headers=headers,
                 timeout=12,
@@ -627,6 +629,13 @@ out geom;"""
             rels = [el for el in (payload.get("elements") or []) if el.get("type") == "relation"]
             if not rels:
                 continue
+            # Prefer exact normalized name match if multiple relations match regex
+            rels.sort(
+                key=lambda r: (
+                    0 if norm_q in _norm_ascii(str((r.get("tags") or {}).get("name") or "")) else 1,
+                    len(str((r.get("tags") or {}).get("name") or "")),
+                )
+            )
             rel = rels[0]
             lines = []
             for mem in rel.get("members") or []:

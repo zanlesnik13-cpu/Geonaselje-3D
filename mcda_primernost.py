@@ -606,7 +606,11 @@ def find_top_candidate_sites(
         clon, clat = to_wgs84.transform(ce, cn)
         loc_hint = _format_location_hint(ce, cn)
         f_vals = forest_arr[zmask]
-        forest_share_pct = round(float(np.mean(np.nan_to_num(f_vals, nan=0.0) > 0.5) * 100.0), 1) if f_vals.size > 0 else 0.0
+        if f_vals.size > 0:
+            raw_forest_pct = float(np.mean(np.nan_to_num(f_vals, nan=0.0) > 0.5) * 100.0)
+            forest_share_pct = round(min(100.0, max(0.0, raw_forest_pct)), 1)
+        else:
+            forest_share_pct = 0.0
 
         min_e = float(np.min(x_coords[cols]) - res_m * 0.5)
         max_e = float(np.max(x_coords[cols]) + res_m * 0.5)

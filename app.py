@@ -85,6 +85,7 @@ from model_3d import (
 from opn_primerjava import (
     CONCORDANCE_CLASSES,
     CONCORDANCE_RGBA_MAP,
+    export_clipped_opn_gpkg_bytes,
     fetch_github_release_opn_path,
     load_opn_for_aoi,
     render_geonaselje_print_map,
@@ -270,23 +271,28 @@ section[data-testid="stSidebar"] {
     background-color: #F0FDFA !important;
 }
 
-/* Disable text caret / keyboard typing inside all st.selectbox dropdowns */
-[data-baseweb="select"] input {
+/* Disable text caret, focus, and keyboard typing inside all st.selectbox dropdowns (dropdown remains clickable) */
+div[data-baseweb="select"] input {
     caret-color: transparent !important;
+    pointer-events: none !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+}
+div[data-baseweb="select"] {
     cursor: pointer !important;
 }
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
-# Global MutationObserver: make every Streamlit st.selectbox input non-editable (no mobile/desktop keyboard)
+# Global MutationObserver: hard-lock every Streamlit st.selectbox input (never touches st.text_input/number_input/chat_input)
 components.html(
     """
     <script>
     (function() {
         function lockSelectInputs(root) {
             if (!root) return;
-            var inputs = root.querySelectorAll('[data-baseweb="select"] input');
+            var inputs = root.querySelectorAll('div[data-baseweb="select"] input');
             for (var i = 0; i < inputs.length; i++) {
                 var el = inputs[i];
                 if (!el.hasAttribute('readonly')) {
@@ -294,6 +300,13 @@ components.html(
                 }
                 if (el.getAttribute('inputmode') !== 'none') {
                     el.setAttribute('inputmode', 'none');
+                }
+                if (el.getAttribute('tabindex') !== '-1') {
+                    el.setAttribute('tabindex', '-1');
+                }
+                if (!el.dataset.gnBlurBound) {
+                    el.dataset.gnBlurBound = '1';
+                    el.addEventListener('focus', function() { try { this.blur(); } catch (e) {} });
                 }
             }
         }
@@ -381,6 +394,8 @@ def _init_session_state() -> None:
         "opn_run_id": None,
         "opn_uploaded_gdf": None,
         "opn_uploaded_name": "",
+        "opn_upload_sig": "",
+        "opn_upload_error": "",
         "opn_threshold": 65.0,
         "opn_include_cu": True,
         "opn_opacity": 0.60,
@@ -409,9 +424,10 @@ def _init_session_state() -> None:
         "ws5_topology_reports": {},
         "ws5_highlight_topo_errors": True,
         "_benchmark_top5_cache": {},
-        # Full-municipality boundary state
-        "aoi_boundary_mode": "radius",
+        # Full-municipality boundary state (DEFAULT: Mode 1 — Celotna občina)
+        "aoi_boundary_mode": "municipality",
         "aoi_municipality_boundary": None,
+        "_muni_poly_cache": {},
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -903,8 +919,10 @@ def _render_interactive_factor_map(
         map_ret = None
 
     spec = SPATIAL_LAYER_SPECS[selected_layer]
+    legend_slot = st.empty()
     if spec.get("discrete"):
-        _render_worldcover_legend()
+        with legend_slot.container():
+            _render_worldcover_legend()
     elif not spec.get("is_rgb"):
         cbar_html = build_horizontal_colorbar_html(
             cmap_name=str(spec["cmap"]),
@@ -913,7 +931,9 @@ def _render_interactive_factor_map(
             label=spec["label"],
             units=spec["unit"],
         )
-        st.markdown(cbar_html, unsafe_allow_html=True)
+        legend_slot.markdown(cbar_html, unsafe_allow_html=True)
+    else:
+        legend_slot.empty()
 
     return map_ret
 
@@ -1688,29 +1708,40 @@ def _render_opn_download_guide() -> None:
 def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any]) -> None:
     """Interactive Workspace 4 Studio: OPN Concordance Matrix, Conflict Causes, and 300 DPI Report Exports."""
     _render_methodology_popover("ws4_opn")
-    # Inline OPN uploader synced with session state (RAM-safe bbox streaming!)
+    # Inline OPN uploader synced with session state (RAM-safe bbox streaming, re-clipped per bundle_id!)
     up_col, ctrl1, ctrl2 = st.columns([1.8, 1.2, 1.0])
-    opn_upload_err: str | None = None
+    cur_bundle_id = str(st.session_state.get("bundle_id") or "")
     with up_col:
         inline_opn = st.file_uploader(
             "📂 Naloži uradni OPN (.geojson / .gpkg / .zip)",
             type=["geojson", "gpkg", "zip"],
             key="ws4_inline_opn_upload",
         )
-        if inline_opn is not None and inline_opn.name != st.session_state["opn_uploaded_name"]:
-            with st.spinner(f"Berem uradni OPN ({inline_opn.name}) samo znotraj aktivne občine (bbox)..."):
-                parsed_gdf, opn_upload_err = load_opn_for_aoi(
-                    inline_opn,
-                    bundle["master_grid"]["bbox_3794"],
-                    filename=inline_opn.name,
-                )
-            if parsed_gdf is not None and not parsed_gdf.empty:
-                st.session_state["opn_uploaded_gdf"] = parsed_gdf
-                st.session_state["opn_uploaded_name"] = inline_opn.name
-            else:
-                st.warning(
-                    f"⚠️ {opn_upload_err or 'Datoteke OPN ni bilo mogoče prebrati ali ne pokriva aktivne občine.'}"
-                )
+        if inline_opn is not None:
+            up_sig = f"{inline_opn.name}:{getattr(inline_opn, 'size', 0)}:{cur_bundle_id}"
+            if up_sig != st.session_state.get("opn_upload_sig", ""):
+                with st.spinner(f"Berem uradni OPN ({inline_opn.name}) samo znotraj aktivne občine (bbox)..."):
+                    parsed_gdf, opn_upload_err = load_opn_for_aoi(
+                        inline_opn,
+                        bundle["master_grid"]["bbox_3794"],
+                        filename=inline_opn.name,
+                    )
+                st.session_state["opn_upload_sig"] = up_sig
+                st.session_state["opn_result"] = None
+                st.session_state["opn_run_id"] = None
+                if parsed_gdf is not None and not parsed_gdf.empty:
+                    st.session_state["opn_uploaded_gdf"] = parsed_gdf
+                    st.session_state["opn_uploaded_name"] = inline_opn.name
+                    st.session_state["opn_upload_error"] = ""
+                else:
+                    st.session_state["opn_uploaded_gdf"] = None
+                    st.session_state["opn_uploaded_name"] = ""
+                    st.session_state["opn_upload_error"] = (
+                        opn_upload_err
+                        or "Datoteke OPN ni bilo mogoče prebrati ali ne vsebuje poligonov znotraj aktivne občine."
+                    )
+        if st.session_state.get("opn_upload_error"):
+            st.error(f"❌ **Napaka pri uvozu OPN:** {st.session_state['opn_upload_error']}")
         _render_opn_download_guide()
     with ctrl1:
         thresh = st.slider(
@@ -1733,25 +1764,48 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
         suitability_threshold=float(thresh),
         include_mixed_cu=bool(include_cu),
     )
-    run_sig = f"{st.session_state['bundle_id']}_{st.session_state.get('mcda_run_id', 'm')}_{int(thresh)}_{int(include_cu)}_{opn_res['opn_source_mode']}_{st.session_state['opn_uploaded_name']}"
+    run_sig = f"{cur_bundle_id}_{st.session_state.get('mcda_run_id', 'm')}_{int(thresh)}_{int(include_cu)}_{opn_res['opn_source_mode']}_{st.session_state['opn_uploaded_name']}"
     st.session_state["opn_result"] = opn_res
     st.session_state["opn_run_id"] = run_sig
 
-    # Clear Provenance Banner (3-Tier Official vs. Proxy)
+    # Clear Provenance Banner (3-Tier Official vs. Proxy) + 1-Click Clipped Municipality OPN Export
     opn_prov = opn_res.get("opn_provenance") or {}
     if opn_res["opn_source_mode"] == "official":
-        if opn_prov.get("is_github_release"):
-            dl_date = opn_prov.get("downloaded_date") or "22. 12. 2026"
-            st.success(
-                f"✅ **Uradni OPN (PIS — pis.eprostor.gov.si · Celotna Slovenija, avtomatsko obrezano na aktivno občino · "
-                f"Datum prenosa podatkov: {dl_date}).** Če so podatki za vašo občino zastareli, lahko zgoraj ročno naložite "
-                f"novejši OPN s portala PIS. *(Stolpec oznak: `{opn_res['nrp_column']}`)*"
-            )
-        else:
-            st.success(
-                f"✅ **Uradni sloj OPN (NRP) aktiven** — vir: {opn_prov.get('source_name', 'Uradni OPN')} · "
-                f"stolpec oznak: `{opn_res['nrp_column']}`."
-            )
+        ban_c, exp_c = st.columns([2.4, 1.1])
+        with ban_c:
+            if opn_prov.get("is_github_release"):
+                dl_date = opn_prov.get("downloaded_date") or "22. 12. 2026"
+                st.success(
+                    f"✅ **Uradni OPN (PIS — pis.eprostor.gov.si · Celotna Slovenija, avtomatsko obrezano na aktivno občino · "
+                    f"Datum prenosa podatkov: {dl_date}).** Če so podatki za vašo občino zastareli, lahko zgoraj ročno naložite "
+                    f"novejši OPN s portala PIS. *(Stolpec oznak: `{opn_res['nrp_column']}`)*"
+                )
+            else:
+                st.success(
+                    f"✅ **Uradni sloj OPN (NRP) aktiven** — vir: {opn_prov.get('source_name', 'Uradni OPN')} · "
+                    f"stolpec oznak: `{opn_res['nrp_column']}`."
+                )
+        with exp_c:
+            clipped_gdf = opn_res.get("opn_gdf_clipped")
+            if clipped_gdf is not None and not clipped_gdf.empty:
+                slug_opn = slugify_municipality_name(bundle["master_grid"]["municipality_label"]) or "obcina"
+                gpkg_cache = st.session_state.setdefault("_clipped_opn_gpkg_cache", {})
+                gpkg_ckey = f"{cur_bundle_id}:{st.session_state['opn_uploaded_name']}:{len(clipped_gdf)}"
+                if gpkg_ckey not in gpkg_cache:
+                    try:
+                        gpkg_cache.clear()
+                        gpkg_cache[gpkg_ckey] = export_clipped_opn_gpkg_bytes(clipped_gdf)
+                    except Exception:
+                        gpkg_cache[gpkg_ckey] = b""
+                if gpkg_cache.get(gpkg_ckey):
+                    st.download_button(
+                        "💾 Izreži in prenesi OPN za to občino (.gpkg)",
+                        data=gpkg_cache[gpkg_ckey],
+                        file_name=f"{slug_opn}_opn_nrp.gpkg",
+                        mime="application/geopackage+sqlite3",
+                        use_container_width=True,
+                        key=f"ws4_dl_clipped_opn_{gpkg_ckey}",
+                    )
     else:
         st.info(
             "ℹ️ Trenutno je aktiven **informativni proxy OPN** (iz obstoječe pozidave + 50 m pas). "
@@ -3170,6 +3224,21 @@ def _trigger_load_spatial_bundle(
         prog_bar.empty()
 
 
+def _get_municipality_boundary_cached_in_session(query: str) -> dict[str, Any] | None:
+    """Fetch & cache Slovenian municipality boundary polygon in session_state + st.cache_data."""
+    q_clean = str(query or "").strip()
+    if not q_clean:
+        return None
+    cache = st.session_state.setdefault("_muni_poly_cache", {})
+    key = slugify_municipality_name(q_clean) or q_clean.lower()
+    if key in cache and cache[key] is not None:
+        return cache[key]
+    res = fetch_slovenian_municipality_boundary(q_clean)
+    if res is not None:
+        cache[key] = res
+    return res
+
+
 load_full_muni_clicked = False
 full_muni_query_to_load = ""
 
@@ -3177,46 +3246,15 @@ with st.sidebar:
     st.markdown("### 🏘️ GeoNaselje 3D")
     st.caption("Izbira območja · Celotna Slovenija (D96/TM)")
 
-    # Prominent Full Slovenian Municipality Search
-    muni_search_q = st.text_input(
-        "🔍 Poišči občino v Sloveniji (celotna občina)",
-        placeholder="npr. Šempeter-Vrtojba, Ravne na Koroškem, Ajdovščina, Bled...",
-        key="sidebar_muni_search_input",
-    )
-    if st.button("🏛️ Naloži celotno občino", use_container_width=True, key="sidebar_load_full_muni_btn"):
-        if muni_search_q.strip():
-            load_full_muni_clicked = True
-            full_muni_query_to_load = muni_search_q.strip()
-        else:
-            st.warning("Vnesite ime slovenske občine (npr. Šempeter-Vrtojba, Ravne na Koroškem, Ajdovščina).")
-
-    st.divider()
-
-    local_registry = scan_local_municipality_data_registry()
-    extra_local_map: dict[str, dict[str, Any]] = {}
-    area_choices = [
-        "🏆 Šempeter–Vrtojba (Visoka podrobnost)",
-        "🏆 Ravne na Koroškem (Visoka podrobnost)",
-    ]
-    for entry in local_registry:
-        if entry["is_primary"]:
-            continue
-        badge_txt = f"✅ {entry['n_official']}/4 uradnih slojev" if entry["n_official"] > 0 else "📂 lokalna mapa"
-        lbl = f"📁 {entry['display_name']} ({badge_txt})"
-        area_choices.append(lbl)
-        extra_local_map[lbl] = entry
-    area_choices.append("🇸🇮 Druga občina / kraj v Sloveniji")
-
-    area_mode = st.radio(
-        "Način območja",
-        options=area_choices,
-        index=area_choices.index(st.session_state["selected_area_mode"])
-        if st.session_state["selected_area_mode"] in area_choices
-        else 0,
-        key="sidebar_area_mode",
-        label_visibility="collapsed",
-    )
-    st.session_state["selected_area_mode"] = area_mode
+    # ONE clean, unambiguous 2-mode selector: Municipality Polygon vs. Place Radius
+    b_mode = st.pills(
+        "Način izbire območja",
+        options=["municipality", "radius"],
+        default="municipality" if st.session_state.get("aoi_boundary_mode", "municipality") == "municipality" else "radius",
+        format_func=lambda k: "🏛️ Občina (celotna)" if k == "municipality" else "📍 Kraj (radij)",
+        key="sidebar_boundary_mode",
+    ) or st.session_state.get("aoi_boundary_mode", "municipality")
+    st.session_state["aoi_boundary_mode"] = b_mode
 
     def _render_local_layer_caption(region_lbl: str, slug_key: str) -> None:
         lf = detect_local_official_files(slug_key)
@@ -3225,33 +3263,85 @@ with st.sidebar:
             st.caption(f"📍 {region_lbl} · ✅ **{n_loc}/4 uradnih slojev** zaznanih v `data/{slug_key}/`")
         else:
             st.caption(
-                f"📍 {region_lbl} · 0/4 lokalnih uradnih slojev (uporabljeni so odprti viri: Copernicus DEM, "
-                f"Sentinel-2, WorldCover, OSM — uradne sloje lahko naložite spodaj ali v `data/{slug_key}/`)."
+                f"📍 {region_lbl} · 0/4 lokalnih uradnih slojev (odprti viri: Copernicus DEM, "
+                f"Sentinel-2, WorldCover, OSM; OPN preko PIS / nalaganja)."
             )
 
-    if area_mode.startswith("🏆 Šempeter"):
-        prof = MUNICIPALITY_PROFILES["sempeter_vrtojba"]
-        st.session_state["aoi_lat"] = prof["lat"]
-        st.session_state["aoi_lon"] = prof["lon"]
-        st.session_state["aoi_label"] = prof["name"]
-        st.session_state["aoi_municipality_key"] = "sempeter_vrtojba"
-        _render_local_layer_caption("Goriška", "sempeter_vrtojba")
-    elif area_mode.startswith("🏆 Ravne"):
-        prof = MUNICIPALITY_PROFILES["ravne_na_koroskem"]
-        st.session_state["aoi_lat"] = prof["lat"]
-        st.session_state["aoi_lon"] = prof["lon"]
-        st.session_state["aoi_label"] = prof["name"]
-        st.session_state["aoi_municipality_key"] = "ravne_na_koroskem"
-        _render_local_layer_caption("Koroška", "ravne_na_koroskem")
-    elif area_mode in extra_local_map:
-        ent = extra_local_map[area_mode]
-        if ent.get("lat") is not None and ent.get("lon") is not None:
-            st.session_state["aoi_lat"] = float(ent["lat"])
-            st.session_state["aoi_lon"] = float(ent["lon"])
-        st.session_state["aoi_label"] = ent["display_name"]
-        st.session_state["aoi_municipality_key"] = ent["slug"]
-        _render_local_layer_caption(ent.get("region", "Slovenija"), ent["slug"])
+    if b_mode == "municipality":
+        # MODE 1: Full Slovenian Municipality (True Administrative Polygon, admin_level=8)
+        local_registry = scan_local_municipality_data_registry()
+        extra_local_map: dict[str, dict[str, Any]] = {}
+        muni_choices = [
+            "🏆 Šempeter–Vrtojba",
+            "🏆 Ravne na Koroškem",
+        ]
+        for entry in local_registry:
+            if entry["is_primary"]:
+                continue
+            badge_txt = f"✅ {entry['n_official']}/4" if entry["n_official"] > 0 else "📂 data/"
+            lbl = f"📁 {entry['display_name']} ({badge_txt})"
+            muni_choices.append(lbl)
+            extra_local_map[lbl] = entry
+
+        cur_sel = st.session_state.get("selected_area_mode", muni_choices[0])
+        if cur_sel.startswith("🏆 Šempeter"):
+            cur_sel = "🏆 Šempeter–Vrtojba"
+        elif cur_sel.startswith("🏆 Ravne"):
+            cur_sel = "🏆 Ravne na Koroškem"
+
+        chosen_muni_radio = st.radio(
+            "Hitri izbor občine (visoka podrobnost)",
+            options=muni_choices,
+            index=muni_choices.index(cur_sel) if cur_sel in muni_choices else 0,
+            key="sidebar_muni_quick_radio",
+        )
+        st.session_state["selected_area_mode"] = chosen_muni_radio
+
+        if chosen_muni_radio == "🏆 Šempeter–Vrtojba":
+            prof = MUNICIPALITY_PROFILES["sempeter_vrtojba"]
+            st.session_state["aoi_lat"] = prof["lat"]
+            st.session_state["aoi_lon"] = prof["lon"]
+            st.session_state["aoi_label"] = prof["name"]
+            st.session_state["aoi_municipality_key"] = "sempeter_vrtojba"
+            _render_local_layer_caption("Goriška", "sempeter_vrtojba")
+        elif chosen_muni_radio == "🏆 Ravne na Koroškem":
+            prof = MUNICIPALITY_PROFILES["ravne_na_koroskem"]
+            st.session_state["aoi_lat"] = prof["lat"]
+            st.session_state["aoi_lon"] = prof["lon"]
+            st.session_state["aoi_label"] = prof["name"]
+            st.session_state["aoi_municipality_key"] = "ravne_na_koroskem"
+            _render_local_layer_caption("Koroška", "ravne_na_koroskem")
+        elif chosen_muni_radio in extra_local_map:
+            ent = extra_local_map[chosen_muni_radio]
+            if ent.get("lat") is not None and ent.get("lon") is not None:
+                st.session_state["aoi_lat"] = float(ent["lat"])
+                st.session_state["aoi_lon"] = float(ent["lon"])
+            st.session_state["aoi_label"] = ent["display_name"]
+            st.session_state["aoi_municipality_key"] = ent["slug"]
+            _render_local_layer_caption(ent.get("region", "Slovenija"), ent["slug"])
+
+        muni_search_q = st.text_input(
+            "🔍 Poišči katerokoli slovensko občino",
+            placeholder="npr. Ljubljana, Ajdovščina, Maribor, Kranj, Bled...",
+            key="sidebar_muni_search_input",
+        )
+        if st.button("🏛️ Naloži celotno občino", use_container_width=True, key="sidebar_load_full_muni_btn"):
+            target_q = muni_search_q.strip() or str(st.session_state["aoi_label"])
+            load_full_muni_clicked = True
+            full_muni_query_to_load = target_q
+
+        cur_mb = st.session_state.get("aoi_municipality_boundary")
+        if cur_mb is not None and isinstance(cur_mb, dict):
+            st.caption(
+                f"🏛️ Aktivna meja: **{cur_mb.get('name', '')}** · "
+                f"{cur_mb.get('area_km2', 0.0):.1f} km² ({cur_mb.get('area_ha', 0.0):.0f} ha) · "
+                f"Avto mreža **{cur_mb.get('recommended_res_m', 20)} m**"
+            )
+        else:
+            st.caption("📐 Meja analize = uradna meja občine (`admin_level=8`), avto ločljivost `10–40 m`.")
+
     else:
+        # MODE 2: Place + Custom Radius Window (No Polygon Masking)
         preset_names = [v["name"] for v in SLOVENIA_PRESETS.values()]
         chosen_preset = st.selectbox(
             "Hitri izbor kraja",
@@ -3259,6 +3349,7 @@ with st.sidebar:
             index=preset_names.index(st.session_state["selected_slovenia_preset"])
             if st.session_state["selected_slovenia_preset"] in preset_names
             else 0,
+            key="sidebar_place_preset_sel",
         )
         if chosen_preset != st.session_state["selected_slovenia_preset"]:
             st.session_state["selected_slovenia_preset"] = chosen_preset
@@ -3270,8 +3361,12 @@ with st.sidebar:
                     st.session_state["aoi_municipality_key"] = None
                     break
 
-        search_q = st.text_input("Ali poišči poljuben kraj v Sloveniji", placeholder="npr. Ajdovščina, Ptuj, Kamnik...")
-        if st.button("🔎 Poišči kraj", use_container_width=True) and search_q.strip():
+        search_q = st.text_input(
+            "🔍 Poišči kraj v Sloveniji",
+            placeholder="npr. Ajdovščina, Ptuj, Kamnik, Bled...",
+            key="sidebar_place_search_input",
+        )
+        if st.button("🔎 Poišči kraj", use_container_width=True, key="sidebar_place_search_btn") and search_q.strip():
             found = geocode_slovenia_place(search_q.strip())
             if found:
                 st.session_state["aoi_lat"] = found["lat"]
@@ -3282,38 +3377,23 @@ with st.sidebar:
             else:
                 st.warning("Kraja ni bilo mogoče najti. Poskusite drugo ime ali kliknite na zemljevid.")
 
-    # Toggle between Full Municipality Polygon vs. Point-Radius AOI
-    b_mode_labels = {
-        "municipality": "🏛️ Celotna občina (meja občine)",
-        "radius": "⭕ Izbrani radij okoli točke",
-    }
-    b_mode = st.radio(
-        "Meja analize",
-        options=["municipality", "radius"],
-        index=0 if st.session_state.get("aoi_boundary_mode") == "municipality" else 1,
-        format_func=lambda k: b_mode_labels[k],
-        key="sidebar_boundary_mode",
-    )
-    st.session_state["aoi_boundary_mode"] = b_mode
-
-    if b_mode == "radius":
         radius_m = st.slider(
             "Polmer območja [m]",
             min_value=1000,
             max_value=5000,
             value=int(st.session_state["aoi_radius_m"]),
             step=200,
+            key="sidebar_radius_slider",
         )
         st.session_state["aoi_radius_m"] = radius_m
         res_choice = st.pills(
             "Ločljivost mreže (D96/TM)",
             options=["10 m", "20 m"],
             default="10 m" if int(st.session_state["aoi_resolution_m"]) <= 10 else "20 m",
-        )
+            key="sidebar_res_pills",
+        ) or "10 m"
         resolution_m = 20 if res_choice == "20 m" else 10
         st.session_state["aoi_resolution_m"] = resolution_m
-    else:
-        st.caption("📐 Ločljivost mreže se samodejno prilagodi površini občine (10–40 m, RAM-varno).")
 
     with st.expander("📂 Uradni sloji (Opcijsko: LiDAR, DRSV, GeoZS, OPN)", expanded=False):
         st.caption("Naložite uradne datoteke ali jih shranite v `data/<obcina>/`.")
@@ -3370,7 +3450,7 @@ with st.sidebar:
 
 if load_full_muni_clicked and full_muni_query_to_load:
     with st.spinner(f"Pridobivam uradno mejo občine '{full_muni_query_to_load}' (admin_level=8)..."):
-        muni_b = fetch_slovenian_municipality_boundary(full_muni_query_to_load)
+        muni_b = _get_municipality_boundary_cached_in_session(full_muni_query_to_load)
     if muni_b is not None:
         st.session_state["aoi_municipality_boundary"] = muni_b
         st.session_state["aoi_boundary_mode"] = "municipality"
@@ -3390,7 +3470,7 @@ if load_full_muni_clicked and full_muni_query_to_load:
             aoi_polygon_wgs84=muni_b["polygon_wgs84"],
         )
     else:
-        st.error(f"Meje občine '{full_muni_query_to_load}' ni bilo mogoče pridobiti. Preverite ime ali uporabite način radija.")
+        st.error(f"Meje občine '{full_muni_query_to_load}' ni bilo mogoče pridobiti. Preverite ime ali uporabite način '📍 Kraj (radij)'.")
 
 if load_clicked:
     aoi_poly_d96 = None
@@ -3402,8 +3482,11 @@ if load_clicked:
     eff_muni_key = st.session_state["aoi_municipality_key"]
 
     if st.session_state.get("aoi_boundary_mode") == "municipality":
-        with st.spinner(f"Pridobivam uradno mejo občine '{eff_label}'..."):
-            muni_b = fetch_slovenian_municipality_boundary(eff_label)
+        # If user typed a municipality in the search box, honor it even if they clicked the primary button
+        typed_muni = str(st.session_state.get("sidebar_muni_search_input") or "").strip()
+        target_muni_q = typed_muni or eff_label
+        with st.spinner(f"Pridobivam uradno mejo občine '{target_muni_q}' (admin_level=8)..."):
+            muni_b = _get_municipality_boundary_cached_in_session(target_muni_q)
         if muni_b is not None:
             st.session_state["aoi_municipality_boundary"] = muni_b
             aoi_poly_d96 = muni_b["polygon_d96"]
@@ -3414,7 +3497,9 @@ if load_clicked:
             eff_lon = float(muni_b["centroid_wgs84"][1])
             eff_muni_key = muni_b.get("municipality_key") or eff_muni_key
         else:
-            st.warning(f"Meje občine '{eff_label}' ni bilo mogoče pridobiti — uporabljam radij {st.session_state['aoi_radius_m']} m.")
+            st.warning(f"Meje občine '{target_muni_q}' ni bilo mogoče pridobiti — uporabljam radij {st.session_state['aoi_radius_m']} m.")
+    else:
+        st.session_state["aoi_municipality_boundary"] = None
 
     _trigger_load_spatial_bundle(
         lat=eff_lat,
@@ -4017,14 +4102,34 @@ elif active_ws == WORKSPACES[2]:
             unsafe_allow_html=True,
         )
         if st.button("🚀 Naloži podatke za trenutno občino in zaženi MCDA", type="primary"):
+            _p_d96 = None
+            _p_wgs = None
+            _res_m = int(st.session_state["aoi_resolution_m"])
+            _lbl = str(st.session_state["aoi_label"])
+            _lat = float(st.session_state["aoi_lat"])
+            _lon = float(st.session_state["aoi_lon"])
+            _mkey = st.session_state["aoi_municipality_key"]
+            if st.session_state.get("aoi_boundary_mode") == "municipality":
+                _mb = _get_municipality_boundary_cached_in_session(_lbl)
+                if _mb is not None:
+                    st.session_state["aoi_municipality_boundary"] = _mb
+                    _p_d96 = _mb["polygon_d96"]
+                    _p_wgs = _mb["polygon_wgs84"]
+                    _res_m = int(_mb["recommended_res_m"])
+                    _lbl = str(_mb["name"])
+                    _lat = float(_mb["centroid_wgs84"][0])
+                    _lon = float(_mb["centroid_wgs84"][1])
+                    _mkey = _mb.get("municipality_key") or _mkey
             _trigger_load_spatial_bundle(
-                lat=float(st.session_state["aoi_lat"]),
-                lon=float(st.session_state["aoi_lon"]),
+                lat=_lat,
+                lon=_lon,
                 radius_m=int(st.session_state["aoi_radius_m"]),
-                resolution_m=int(st.session_state["aoi_resolution_m"]),
-                municipality_key=st.session_state["aoi_municipality_key"],
-                place_label=str(st.session_state["aoi_label"]),
+                resolution_m=_res_m,
+                municipality_key=_mkey,
+                place_label=_lbl,
                 uploaded_files=uploaded_files,
+                aoi_polygon_d96=_p_d96,
+                aoi_polygon_wgs84=_p_wgs,
             )
             st.rerun()
     else:

@@ -261,30 +261,56 @@ def fetch_github_release_opn_path(force_refresh: bool = False) -> dict[str, Any]
         return None
 
 
-def _select_opn_layer(file_path: Path) -> str | None:
+def _select_opn_layer(file_path: Path) -> tuple[str | None, list[tuple[str, str]]]:
     """Select the polygon NRP layer inside a GeoPackage/vector file via pyogrio."""
     try:
         layers = pyogrio.list_layers(file_path)
     except Exception:
-        return None
+        return None, []
     if layers is None or len(layers) == 0:
-        return None
+        return None, []
 
+    layer_list: list[tuple[str, str]] = [(str(row[0]), str(row[1] or "")) for row in layers]
     best_name: str | None = None
-    best_score = -1
-    for row in layers:
-        lname = str(row[0])
-        gtype = str(row[1] or "").lower()
+    best_score = -100
+    for lname, gtype_raw in layer_list:
+        gtype = gtype_raw.lower()
         low = lname.lower()
-        score = 0
-        if "polygon" in gtype or "surface" in gtype or gtype == "":
-            score += 10
-        if any(tok in low for tok in ("nrp", "namenska", "pas", "opn", "raba")):
-            score += 20
+        # Penalize pure attribute tables / metadata layers
+        if gtype in ("none", "null") or low.startswith(("gpkg_", "sqlite_", "layer_styles")):
+            score = -50
+        else:
+            score = 0
+            if "polygon" in gtype or "surface" in gtype:
+                score += 25
+            elif "unknown" in gtype or gtype == "":
+                score += 8
+            if any(tok in low for tok in ("nrp", "namenska", "pas", "opn", "raba")):
+                score += 30
         if score > best_score:
             best_score = score
             best_name = lname
-    return best_name
+    return best_name, layer_list
+
+
+def export_clipped_opn_gpkg_bytes(
+    opn_gdf: gpd.GeoDataFrame,
+    *,
+    layer_name: str = "opn_nrp",
+) -> bytes:
+    """Serialize the clipped EPSG:3794 OPN GeoDataFrame to compact GeoPackage (.gpkg) bytes for QGIS/download."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gn_opn_exp_"))
+    try:
+        out_path = tmp_dir / "clipped_opn.gpkg"
+        export_gdf = opn_gdf.copy()
+        if export_gdf.crs is None:
+            export_gdf = export_gdf.set_crs(EPSG_D96TM)
+        elif not CRS.from_user_input(export_gdf.crs).equals(CRS.from_epsg(3794)):
+            export_gdf = export_gdf.to_crs(EPSG_D96TM)
+        export_gdf.to_file(out_path, layer=layer_name, driver="GPKG", engine="pyogrio")
+        return out_path.read_bytes()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def load_opn_for_aoi(
@@ -344,17 +370,19 @@ def load_opn_for_aoi(
                 return None, "ZIP arhiv ne vsebuje veljavne datoteke .gpkg, .shp ali .geojson."
             read_path = found
 
-        layer_name = _select_opn_layer(read_path)
+        layer_name, detected_layers = _select_opn_layer(read_path)
         read_kw: dict[str, Any] = {"engine": "pyogrio"}
         if layer_name:
             read_kw["layer"] = layer_name
 
         # Detect file CRS without loading any features
         file_crs_obj = None
+        file_crs_str = "neznan (privzeto EPSG:3794)"
         try:
             info = pyogrio.read_info(read_path, layer=layer_name) if layer_name else pyogrio.read_info(read_path)
             if info.get("crs"):
                 file_crs_obj = CRS.from_user_input(info["crs"])
+                file_crs_str = file_crs_obj.to_string()
         except Exception:
             file_crs_obj = None
 
@@ -372,9 +400,11 @@ def load_opn_for_aoi(
 
         gdf = gpd.read_file(read_path, bbox=bbox_query, **read_kw)
         if gdf is None or gdf.empty:
+            layers_desc = ", ".join(f"{ln} ({gt})" for ln, gt in detected_layers[:6]) or "brez"
             return None, (
-                "Naložena datoteka OPN ne vsebuje nobenega poligona znotraj aktivnega območja (občine). "
-                "Preverite, ali ste izbrali pravo občino ali datoteko za celotno Slovenijo."
+                f"Naložena datoteka OPN ne vsebuje nobenega poligona znotraj aktivnega območja (občine). "
+                f"Diagnostika: izbran sloj=`{layer_name or 'privzeti'}` (zaznani sloji: {layers_desc}), "
+                f"CRS datoteke=`{file_crs_str}`, bbox AOI (D96/TM)=({minx:.0f}, {miny:.0f}, {maxx:.0f}, {maxy:.0f})."
             )
 
         if gdf.crs is None:
@@ -833,6 +863,7 @@ def run_opn_comparison(
         "opn_source_mode": opn_layer["opn_source_mode"],
         "opn_source_label": opn_layer["opn_source_label"],
         "opn_provenance": opn_provenance,
+        "opn_gdf_clipped": eff_gdf if (eff_gdf is not None and not eff_gdf.empty) else None,
         "nrp_column": opn_layer["nrp_column"],
         "residential_geojson": opn_layer["residential_geojson"],
         "suitability_threshold": thresh,
