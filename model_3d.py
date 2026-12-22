@@ -149,6 +149,29 @@ SEASON_SPECS: dict[str, dict[str, Any]] = {
     "summer": {"label_sl": "☀️ Poletje (21. 6.)", "decl_deg": 23.44, "daylight_h": 15.5},
 }
 
+HYPOTHETICAL_MODE2_WARNING_SL: str = (
+    "Raziskovalni scenarij. Prikazana pozidava je hipotetična in ne predstavlja potrditve "
+    "dopustnosti gradnje po veljavnih prostorskih aktih."
+)
+
+COMPLIANCE_DISCLAIMER_SL: str = (
+    "Opozorilo: Prikazana tabela skladnosti predstavlja izključno informativno prostorsko preveritev na podlagi "
+    "razpoložljivih slojev in evidentiranih PIP; NE nadomešča uradne lokacijske informacije, projektnih pogojev, "
+    "obveznih mnenj/soglasij nosilcev urejanja prostora ali gradbenega dovoljenja."
+)
+
+COMPLIANCE_STATUS_SPECS: dict[str, dict[str, str]] = {
+    "Izpolnjeno": {"hex": "#16A34A", "bg": "#ECFDF5", "fg": "#065F46", "icon": "🟢"},
+    "Neizpolnjeno": {"hex": "#DC2626", "bg": "#FEF2F2", "fg": "#991B1B", "icon": "🔴"},
+    "Pogojno": {"hex": "#CA8A04", "bg": "#FEFCE8", "fg": "#854D0E", "icon": "🟡"},
+    "Ni bilo mogoče preveriti": {"hex": "#64748B", "bg": "#F1F5F9", "fg": "#334155", "icon": "⚪"},
+}
+
+
+def _floors_key_from_int(n_floors: int) -> str:
+    n = max(1, min(4, int(n_floors)))
+    return {1: "P", 2: "P+1", 3: "P+2", 4: "P+3"}[n]
+
 
 @dataclass
 class SettlementDesignParams:
@@ -164,6 +187,9 @@ class SettlementDesignParams:
     min_green_pct: float = 35.0
     pad_strategy: str = "balanced"
     is_custom_polygon: bool = False
+    app_mode: str = "compliant"
+    pip_rule: dict[str, Any] | None = None
+    enforce_pip_limits: bool = True
 
     def sanitized(self) -> "SettlementDesignParams":
         """Return a clamped, validated copy of the parameters."""
@@ -173,6 +199,7 @@ class SettlementDesignParams:
         ps = str(self.pad_strategy or "balanced")
         if ps not in PAD_STRATEGY_SPECS:
             ps = "balanced"
+        am = "evaluate_opn" if str(self.app_mode) == "evaluate_opn" else "compliant"
         return SettlementDesignParams(
             target_units=max(6, min(250, int(round(float(self.target_units))))),
             max_site_area_ha=max(0.5, min(6.0, float(self.max_site_area_ha))),
@@ -184,6 +211,9 @@ class SettlementDesignParams:
             min_green_pct=max(20.0, min(65.0, float(self.min_green_pct))),
             pad_strategy=ps,
             is_custom_polygon=bool(self.is_custom_polygon),
+            app_mode=am,
+            pip_rule=dict(self.pip_rule) if isinstance(self.pip_rule, dict) else None,
+            enforce_pip_limits=bool(self.enforce_pip_limits),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -199,6 +229,164 @@ def coerce_design_params(params: SettlementDesignParams | dict[str, Any] | None)
         filtered = {k: v for k, v in params.items() if k in valid_fields and v is not None}
         return SettlementDesignParams(**filtered).sanitized()
     return SettlementDesignParams().sanitized()
+
+
+def check_pip_parameter_conflicts(
+    params: SettlementDesignParams | dict[str, Any] | None,
+    pip_rule: dict[str, Any] | None,
+    *,
+    app_mode: str = "compliant",
+    concept_key: str | None = None,
+) -> dict[str, Any]:
+    """Compare requested user design parameters against active EUP/OPN PIP rules.
+
+    Users may set STRICTER requirements (fewer floors, larger setbacks/spacing, more green space,
+    more parking), but in Mode 1 CANNOT exceed permitted maximums or drop below required minimums.
+    Returns structured conflict records and an ``adapted_params`` object clamped to PIP limits.
+    """
+    p = coerce_design_params(params)
+    rule = pip_rule if isinstance(pip_rule, dict) else (p.pip_rule if isinstance(p.pip_rule, dict) else None)
+    pip = (rule.get("pip") or {}) if isinstance(rule, dict) else {}
+    verified = bool(rule.get("verified")) if isinstance(rule, dict) else False
+    has_pip = bool(pip)
+
+    allowed_t = [str(t).upper() for t in (rule.get("allowed_typologies") or [])] if isinstance(rule, dict) else ["A", "B", "C"]
+    if isinstance(rule, dict) and rule.get("allowed_typologies_union"):
+        union_t = [str(t).upper() for t in rule.get("allowed_typologies_union") or []]
+        if union_t and not allowed_t:
+            allowed_t = union_t
+
+    adapted = p.sanitized()
+    adapted.app_mode = "evaluate_opn" if app_mode == "evaluate_opn" else "compliant"
+    adapted.pip_rule = dict(rule) if isinstance(rule, dict) else None
+
+    conflicts: list[dict[str, Any]] = []
+    if not has_pip:
+        return {
+            "has_conflicts": False,
+            "conflicts": [],
+            "adapted_params": adapted,
+            "allowed_typologies": allowed_t,
+            "pip_verified": verified,
+            "has_pip": False,
+        }
+
+    sev = "hard" if verified else "pip_default"
+
+    # 1. Max floors
+    max_fl = pip.get("max_floors")
+    if max_fl is not None:
+        max_fl_i = int(max_fl)
+        ov = FLOORS_OVERRIDE_SPECS.get(p.floors_override, FLOORS_OVERRIDE_SPECS["auto"])
+        req_fl = ov.get("floors")
+        if req_fl is None and concept_key in CONCEPT_SPECS:
+            req_fl = int(CONCEPT_SPECS[concept_key]["floors"])
+        if req_fl is not None and int(req_fl) > max_fl_i:
+            sugg_key = _floors_key_from_int(max_fl_i)
+            adapted.floors_override = sugg_key
+            conflicts.append(
+                {
+                    "field": "floors_override",
+                    "label_sl": "Etažnost objektov",
+                    "requested_str": f"{int(req_fl)} etaže ({_format_floors_sl(int(req_fl))})",
+                    "permitted_str": f"največ {max_fl_i} etaže ({_format_floors_sl(max_fl_i)})",
+                    "suggested_value": sugg_key,
+                    "severity": sev,
+                    "message_sl": (
+                        f"Zahtevana etažnost ({int(req_fl)} etaže) presega omejitev PIP "
+                        f"(največ {max_fl_i} etaže / {_format_floors_sl(max_fl_i)})."
+                    ),
+                }
+            )
+
+    # 2. Min boundary setback
+    min_sb = pip.get("min_setback_m")
+    if min_sb is not None and float(p.min_boundary_setback_m) < float(min_sb) - 1e-6:
+        sugg_sb = min(10.0, float(min_sb))
+        adapted.min_boundary_setback_m = sugg_sb
+        conflicts.append(
+            {
+                "field": "min_boundary_setback_m",
+                "label_sl": "Min. odmik od meje",
+                "requested_str": f"{p.min_boundary_setback_m:.1f} m",
+                "permitted_str": f"najmanj {float(min_sb):.1f} m",
+                "suggested_value": sugg_sb,
+                "severity": sev,
+                "message_sl": (
+                    f"Izbrani odmik od meje ({p.min_boundary_setback_m:.1f} m) je manjši od predpisanega PIP "
+                    f"(najmanj {float(min_sb):.1f} m)."
+                ),
+            }
+        )
+
+    # 3. Min inter-building spacing
+    min_sp = pip.get("min_spacing_m")
+    if min_sp is not None and float(p.min_building_spacing_m) < float(min_sp) - 1e-6:
+        sugg_sp = min(16.0, float(min_sp))
+        adapted.min_building_spacing_m = sugg_sp
+        conflicts.append(
+            {
+                "field": "min_building_spacing_m",
+                "label_sl": "Min. odmik med stavbami",
+                "requested_str": f"{p.min_building_spacing_m:.1f} m",
+                "permitted_str": f"najmanj {float(min_sp):.1f} m",
+                "suggested_value": sugg_sp,
+                "severity": sev,
+                "message_sl": (
+                    f"Izbrani odmik med stavbami ({p.min_building_spacing_m:.1f} m) je manjši od predpisanega PIP "
+                    f"(najmanj {float(min_sp):.1f} m)."
+                ),
+            }
+        )
+
+    # 4. Min green space share (FZP %)
+    min_gr = pip.get("min_green_pct")
+    if min_gr is not None and float(p.min_green_pct) < float(min_gr) - 1e-6:
+        sugg_gr = min(65.0, float(min_gr))
+        adapted.min_green_pct = sugg_gr
+        conflicts.append(
+            {
+                "field": "min_green_pct",
+                "label_sl": "Min. zelene površine (FZP)",
+                "requested_str": f"{p.min_green_pct:.0f} %",
+                "permitted_str": f"najmanj {float(min_gr):.0f} %",
+                "suggested_value": int(round(sugg_gr)),
+                "severity": sev,
+                "message_sl": (
+                    f"Zahtevani minimalni delež zelenih površin ({p.min_green_pct:.0f} %) je nižji od PIP "
+                    f"(najmanj {float(min_gr):.0f} %)."
+                ),
+            }
+        )
+
+    # 5. Required parking ratio (PM / unit)
+    min_pk = pip.get("parking_per_unit")
+    if min_pk is not None and float(p.parking_per_unit) < float(min_pk) - 1e-6:
+        sugg_pk = min(2.5, float(min_pk))
+        adapted.parking_per_unit = sugg_pk
+        conflicts.append(
+            {
+                "field": "parking_per_unit",
+                "label_sl": "Normativ parkirišč (PM/stan.)",
+                "requested_str": f"{p.parking_per_unit:.1f} PM/stan.",
+                "permitted_str": f"najmanj {float(min_pk):.1f} PM/stan.",
+                "suggested_value": round(sugg_pk, 1),
+                "severity": sev,
+                "message_sl": (
+                    f"Izbrani normativ parkirišč ({p.parking_per_unit:.1f} PM/stan.) je nižji od PIP "
+                    f"(najmanj {float(min_pk):.1f} PM/stan.)."
+                ),
+            }
+        )
+
+    return {
+        "has_conflicts": len(conflicts) > 0,
+        "conflicts": conflicts,
+        "adapted_params": adapted.sanitized(),
+        "allowed_typologies": allowed_t,
+        "pip_verified": verified,
+        "has_pip": True,
+    }
 
 
 def build_site_info_from_polygon(
@@ -539,18 +727,50 @@ def compute_cut_fill_balance(
 # 2. Parametric Settlement Layout Generator (Concepts A, B, C in EPSG:3794)
 # ---------------------------------------------------------------------------
 def _effective_building_spec(concept_key: str, params: SettlementDesignParams) -> dict[str, Any]:
-    """Apply optional ``floors_override`` cleanly to base Concept A/B/C dimensions and capacities."""
+    """Apply optional ``floors_override`` AND Mode 1 PIP limits (max_floors, max_height_m) cleanly."""
     base = dict(CONCEPT_SPECS[concept_key])
     ov = FLOORS_OVERRIDE_SPECS.get(params.floors_override, FLOORS_OVERRIDE_SPECS["auto"])
+    orig_floors = max(1.0, float(base["floors"]))
+    orig_btp = float(base["btp_per_bldg"])
+    orig_units = int(base["units_per_bldg"])
+
     if ov["floors"] is not None:
         new_floors = int(ov["floors"])
         new_h = float(ov["height_m"])
-        ratio = float(new_floors) / max(1.0, float(base["floors"]))
+        ratio = float(new_floors) / orig_floors
         base["floors"] = new_floors
         base["height_m"] = new_h
-        base["btp_per_bldg"] = round(float(base["btp_per_bldg"]) * ratio, 1)
+        base["btp_per_bldg"] = round(orig_btp * ratio, 1)
         if concept_key == "C":
-            base["units_per_bldg"] = max(2, int(round(float(base["units_per_bldg"]) * ratio)))
+            base["units_per_bldg"] = max(2, int(round(float(orig_units) * ratio)))
+
+    # Mode 1 PIP enforcement: NEVER exceed permitted max_floors or max_height_m
+    pip = ((params.pip_rule or {}).get("pip") or {}) if (params.app_mode == "compliant" and params.enforce_pip_limits) else {}
+    base["pip_clamped_floors"] = False
+    base["pip_clamped_height"] = False
+    if pip:
+        max_fl = pip.get("max_floors")
+        if max_fl is not None and int(base["floors"]) > int(max_fl):
+            clamped_fl = max(1, int(max_fl))
+            fl_key = _floors_key_from_int(clamped_fl)
+            ratio = float(clamped_fl) / orig_floors
+            base["floors"] = clamped_fl
+            base["height_m"] = float(FLOORS_OVERRIDE_SPECS[fl_key]["height_m"])
+            base["btp_per_bldg"] = round(orig_btp * ratio, 1)
+            if concept_key == "C":
+                base["units_per_bldg"] = max(2, int(round(float(orig_units) * ratio)))
+            base["pip_clamped_floors"] = True
+
+        max_h = pip.get("max_height_m")
+        if max_h is not None:
+            # Reserve realistic roof ridge rise so total ridge height stays <= max_height_m
+            roof_forms = pip.get("roof_forms") or []
+            est_ridge = 0.8 if (concept_key == "C" and "flat_parapet" in roof_forms) else 2.0
+            max_eave = max(3.2, float(max_h) - est_ridge)
+            if float(base["height_m"]) > max_eave:
+                base["height_m"] = round(max_eave, 2)
+                base["pip_clamped_height"] = True
+            base["pip_max_ridge_m"] = float(max_h)
     return base
 
 
@@ -568,14 +788,20 @@ def _place_concept_buildings(
     bd = float(spec["b_d"])
     height_m = float(spec["height_m"])
     units_per_bldg = int(spec["units_per_bldg"])
+    btp_per_bldg = float(spec["btp_per_bldg"])
     origin = site_poly.centroid
     site_area_m2 = max(1.0, float(site_poly.area))
 
+    # Mode 1 PIP limits: user may be STRICTER than PIP, never looser than PIP
+    pip = ((params.pip_rule or {}).get("pip") or {}) if (params.app_mode == "compliant" and params.enforce_pip_limits) else {}
     target_units = int(params.target_units)
-    spacing_m = float(params.min_building_spacing_m)
-    setback_m = float(params.min_boundary_setback_m)
-    min_green_pct = float(params.min_green_pct)
-    parking_per_unit = float(params.parking_per_unit)
+    spacing_m = max(float(params.min_building_spacing_m), float(pip["min_spacing_m"])) if pip.get("min_spacing_m") is not None else float(params.min_building_spacing_m)
+    setback_m = max(float(params.min_boundary_setback_m), float(pip["min_setback_m"])) if pip.get("min_setback_m") is not None else float(params.min_boundary_setback_m)
+    min_green_pct = max(float(params.min_green_pct), float(pip["min_green_pct"])) if pip.get("min_green_pct") is not None else float(params.min_green_pct)
+    parking_per_unit = max(float(params.parking_per_unit), float(pip["parking_per_unit"])) if pip.get("parking_per_unit") is not None else float(params.parking_per_unit)
+    max_fz = float(pip["max_fz"]) if pip.get("max_fz") is not None else None
+    max_fi = float(pip["max_fi"]) if pip.get("max_fi") is not None else None
+    min_parcel_m2 = float(pip["min_parcel_m2"]) if pip.get("min_parcel_m2") is not None else None
     surface_park_factor = 0.25 if (concept_key == "C" and params.underground_parking_for_blocks) else 1.0
 
     # Compute building count cap cleanly from target_units (never thousands!)
@@ -585,19 +811,21 @@ def _place_concept_buildings(
     # Rotate site into local solar/contour frame where X = along-row, Y = North-South row spacing
     site_local = shapely_rotate(site_poly, -rot_deg, origin=origin, use_radians=False)
     buildable_local = site_local.buffer(-setback_m)
-    if buildable_local.is_empty or buildable_local.area < bw * bd:
-        buildable_local = site_local.buffer(-max(1.5, setback_m * 0.5))
-    if buildable_local.is_empty or buildable_local.area < bw * bd:
-        buildable_local = site_local.buffer(-0.5)
-    if buildable_local.is_empty:
-        buildable_local = site_local
+    strict_pip_setback = bool(params.app_mode == "compliant" and params.enforce_pip_limits and pip.get("min_setback_m") is not None)
+    if not strict_pip_setback:
+        if buildable_local.is_empty or buildable_local.area < bw * bd:
+            buildable_local = site_local.buffer(-max(1.5, setback_m * 0.5))
+        if buildable_local.is_empty or buildable_local.area < bw * bd:
+            buildable_local = site_local.buffer(-0.5)
+        if buildable_local.is_empty:
+            buildable_local = site_local
 
-    prep_buildable = shapely_prep(buildable_local)
+    prep_buildable = shapely_prep(buildable_local) if not buildable_local.is_empty else None
     road_clip_poly = site_local.buffer(-min(2.0, setback_m * 0.5))
     if road_clip_poly.is_empty:
         road_clip_poly = site_local
 
-    minx, miny, maxx, maxy = buildable_local.bounds
+    minx, miny, maxx, maxy = buildable_local.bounds if not buildable_local.is_empty else (0.0, 0.0, -1.0, -1.0)
     buildings_local: list[Polygon] = []
     roads_local: list[Polygon] = []
     parking_local: list[Polygon] = []
@@ -605,18 +833,37 @@ def _place_concept_buildings(
     road_area_est = 0.0
     achieved_units = 0
     stopped_by_green = False
+    stopped_by_pip_density = False
     stopped_by_target = False
 
     def _can_add_building(cand_area: float, extra_road_area: float = 0.0) -> bool:
-        """Check FZP green-space constraint before accepting the next building."""
-        if not buildings_local:
-            return True
+        """Check FZP green-space AND PIP FZ / FI / min_parcel_m2 constraints before accepting next building."""
+        nonlocal stopped_by_pip_density
+        proj_n = len(buildings_local) + 1
         proj_units = achieved_units + units_per_bldg
         proj_bldg_area = sum(p.area for p in buildings_local) + cand_area
+        proj_btp = proj_n * btp_per_bldg
+
+        # Enforce PIP max FZ, max FI, and min building parcel size strictly in Mode 1
+        if max_fz is not None and (proj_bldg_area / site_area_m2) > max_fz + 1e-6:
+            stopped_by_pip_density = True
+            return False
+        if max_fi is not None and (proj_btp / site_area_m2) > max_fi + 1e-6:
+            stopped_by_pip_density = True
+            return False
+        if min_parcel_m2 is not None:
+            if concept_key in ("A", "B") and (site_area_m2 / float(proj_n)) < min_parcel_m2 - 1e-6:
+                stopped_by_pip_density = True
+                return False
+            if concept_key == "C" and site_area_m2 < min_parcel_m2 - 1e-6:
+                stopped_by_pip_density = True
+                return False
+
+        if not buildings_local:
+            return True
         proj_road_area = road_area_est + extra_road_area
         proj_park_spaces = math.ceil(proj_units * parking_per_unit)
         proj_surf_park = proj_park_spaces * 25.0 * surface_park_factor
-        # Parking bays cannot exceed remaining open space, but check honest projected impervious share
         proj_green_pct = (1.0 - (proj_bldg_area + proj_road_area + proj_surf_park) / site_area_m2) * 100.0
         return proj_green_pct >= min_green_pct - 1e-6
 
@@ -762,17 +1009,25 @@ def _place_concept_buildings(
                 break
             y += step_y
 
-    # Graceful fallback for compact custom parcels: place 1 centered building inside site
+    # Graceful fallback for compact custom parcels: place 1 centered building strictly inside legal buildable area
     if not buildings_local:
-        cx, cy = origin.x, origin.y
-        cand = box(cx - bw * 0.5, cy - bd * 0.5, cx + bw * 0.5, cy + bd * 0.5)
-        if not site_local.contains(cand):
-            cand = cand.intersection(site_local)
-            if cand.geom_type == "MultiPolygon":
-                cand = max(cand.geoms, key=lambda g: g.area)
-        if cand.geom_type == "Polygon" and cand.area >= 35.0:
-            buildings_local.append(cand)
-            achieved_units = units_per_bldg
+        if strict_pip_setback:
+            if not buildable_local.is_empty:
+                bc_pt = buildable_local.representative_point()
+                cand = box(bc_pt.x - bw * 0.5, bc_pt.y - bd * 0.5, bc_pt.x + bw * 0.5, bc_pt.y + bd * 0.5)
+                if buildable_local.contains(cand) and _can_add_building(cand.area):
+                    buildings_local.append(cand)
+                    achieved_units = units_per_bldg
+        else:
+            cx, cy = origin.x, origin.y
+            cand = box(cx - bw * 0.5, cy - bd * 0.5, cx + bw * 0.5, cy + bd * 0.5)
+            if not site_local.contains(cand):
+                cand = cand.intersection(site_local)
+                if cand.geom_type == "MultiPolygon":
+                    cand = max(cand.geoms, key=lambda g: g.area)
+            if cand.geom_type == "Polygon" and cand.area >= 35.0:
+                buildings_local.append(cand)
+                achieved_units = units_per_bldg
 
     # Ensure at least one short access road if buildings exist and none was placed between rows
     if buildings_local and not roads_local:
@@ -826,6 +1081,10 @@ def _place_concept_buildings(
     target_met = achieved_units >= target_units
     if target_met:
         limiting_factor = "Cilj dosežen"
+    elif not buildings_local:
+        limiting_factor = "Premajhna ali neugodna oblika dopustnega območja glede na obvezne odmike in PIP"
+    elif stopped_by_pip_density:
+        limiting_factor = "Omejeno s prostorskimi izvedbenimi pogoji (PIP: FZ / FI / min. parcela)"
     elif stopped_by_green:
         limiting_factor = "Omejeno z minimalnim deležem zelenih površin (FZP)"
     else:
@@ -890,15 +1149,32 @@ def build_lod2_building_geometry(building: dict[str, Any]) -> dict[str, Any]:
     if roof_type not in ROOF_TYPE_LABELS_SL:
         roof_type = "gable"
 
-    # Default ridge rise by concept & roof type
+    # Default ridge rise by concept & roof type (respecting PIP max_height_m & roof_pitch_deg when set)
     if roof_type == "flat_parapet":
         ridge_rise = 0.8
+        pitch_deg = 0.0
     elif roof_type == "shed":
         ridge_rise = 1.8 if ckey == "B" else 1.5
+        pitch_deg = 12.0
     elif roof_type == "hip":
         ridge_rise = 2.4
+        pitch_deg = 28.0
     else:  # gable
         ridge_rise = 2.4 if ckey == "A" else 2.0
+        pitch_deg = 32.0 if ckey == "A" else 26.0
+
+    pip_pitch = building.get("pip_roof_pitch_deg")
+    if isinstance(pip_pitch, (list, tuple)) and len(pip_pitch) == 2 and roof_type != "flat_parapet":
+        p_lo, p_hi = float(pip_pitch[0]), float(pip_pitch[1])
+        pitch_deg = max(p_lo, min(p_hi, pitch_deg))
+        # Estimate half-span for pitch-consistent ridge rise
+        half_span = max(2.5, min(6.0, math.sqrt(fp_area) * 0.45))
+        ridge_rise = round(max(0.6, min(3.8, half_span * math.tan(math.radians(pitch_deg)))), 2)
+
+    pip_max_ridge = building.get("pip_max_ridge_m")
+    if pip_max_ridge is not None and eave_h + ridge_rise > float(pip_max_ridge):
+        ridge_rise = round(max(0.4, float(pip_max_ridge) - eave_h), 2)
+    building["roof_pitch_deg"] = round(float(pitch_deg), 1)
 
     ground_faces: list[list[tuple[float, float, float]]] = []
     wall_faces: list[list[tuple[float, float, float]]] = []
@@ -1037,13 +1313,36 @@ def generate_settlement_concepts(
     target_area_ha: float | None = None,
     max_buildings: int | None = None,
     only_concepts: tuple[str, ...] | None = None,
+    app_mode: str | None = None,
+    pip_rule: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate Concepts A, B, and C (or subset) strictly inside the candidate site / drawn polygon in EPSG:3794 + WGS84."""
+    """Generate Concepts A, B, and C (or subset) strictly inside the candidate site / drawn polygon in EPSG:3794 + WGS84.
+
+    In Mode 1 (``compliant``), enforces active EUP/OPN PIP rules (allowed typologies, floors, height,
+    FZ, FI, FZP, setbacks, spacing, parking, roof forms/pitch) and marks legally disallowed typologies
+    as ``Nedopustna`` instead of force-generating buildings.
+    In Mode 2 (``evaluate_opn``), allows hypothetical 3D scenarios with an explicit warning banner.
+    """
     p = coerce_design_params(params)
     if target_area_ha is not None:
         p.max_site_area_ha = max(0.5, min(6.0, float(target_area_ha)))
     if site_info and site_info.get("is_custom_polygon"):
         p.is_custom_polygon = True
+    if app_mode is not None:
+        p.app_mode = "evaluate_opn" if str(app_mode) == "evaluate_opn" else "compliant"
+    if pip_rule is not None:
+        p.pip_rule = dict(pip_rule)
+
+    eff_mode = p.app_mode
+    eff_pip_rule = p.pip_rule if isinstance(p.pip_rule, dict) else None
+    pip_dict = (eff_pip_rule.get("pip") or {}) if isinstance(eff_pip_rule, dict) else {}
+    is_hypothetical_mode2 = eff_mode == "evaluate_opn"
+
+    # Determine allowed typologies for Mode 1 enforcement
+    allowed_typologies_m1: set[str] | None = None
+    if eff_mode == "compliant" and isinstance(eff_pip_rule, dict):
+        if eff_pip_rule.get("allowed_typologies") is not None:
+            allowed_typologies_m1 = {str(t).upper() for t in (eff_pip_rule.get("allowed_typologies") or [])}
 
     mg = spatial_bundle["master_grid"]
     rasters = spatial_bundle.get("rasters") or {}
@@ -1121,8 +1420,54 @@ def generate_settlement_concepts(
     existing_ctx = [item[1] for item in existing_candidates[:200]]
 
     concepts: dict[str, dict[str, Any]] = {}
+    permissible_concepts: list[str] = []
+    inadmissible_concepts: list[str] = []
     target_keys = tuple(k for k in (only_concepts or ("A", "B", "C")) if k in CONCEPT_SPECS) or ("A", "B", "C")
+    pip_roof_forms = [str(rf) for rf in (pip_dict.get("roof_forms") or []) if rf in ROOF_TYPE_LABELS_SL]
+    pip_roof_pitch = pip_dict.get("roof_pitch_deg")
+
     for ckey in target_keys:
+        if allowed_typologies_m1 is not None and ckey not in allowed_typologies_m1:
+            inadmissible_concepts.append(ckey)
+            pnrp_lbl = str((eff_pip_rule or {}).get("pnrp_code") or "OPN")
+            eup_lbl = str((eff_pip_rule or {}).get("eup_code") or "")
+            al_str = ", ".join(sorted(allowed_typologies_m1)) if allowed_typologies_m1 else "nobena stanovanjska tipologija"
+            inadm_reason = (
+                f"Zasnova {ckey} ({CONCEPT_SPECS[ckey]['short_sl']}) na območju PNRP **{pnrp_lbl}**"
+                f"{f' (EUP {eup_lbl})' if eup_lbl else ''} po aktivnih prostorskih pogojih (PIP) **ni dopustna** "
+                f"(dopustne tipologije: {al_str})."
+            )
+            concepts[ckey] = {
+                "key": ckey,
+                "spec": _effective_building_spec(ckey, p),
+                "is_permissible": False,
+                "status_sl": "Nedopustna",
+                "inadmissible_reason_sl": inadm_reason,
+                "proposed_buildings": [],
+                "proposed_roads": [],
+                "proposed_parking": [],
+                "proposed_green_spaces": [
+                    {"poly_d96": site_poly, "polygon_wgs84": site_ring_wgs, "area_m2": round(site_area_m2, 1)}
+                ],
+                "road_length_m": 0.0,
+                "road_area_m2": 0.0,
+                "parking_area_m2": 0.0,
+                "surface_parking_area_m2": 0.0,
+                "total_parking_spaces": 0,
+                "underground_parking_spaces": 0,
+                "green_area_m2": round(site_area_m2, 1),
+                "site_area_m2": round(site_area_m2, 1),
+                "orientation_deg": round(rot_deg, 1),
+                "target_units": int(p.target_units),
+                "achieved_units": 0,
+                "target_met": False,
+                "limiting_factor": "Nedopustna tipologija po OPN / PIP",
+                "earthwork_balance": {"cut_m3": 0.0, "fill_m3": 0.0, "net_balance_m3": 0.0},
+                "site_poly_d96": site_poly,
+            }
+            continue
+
+        permissible_concepts.append(ckey)
         placed = _place_concept_buildings(
             site_poly,
             ckey,
@@ -1135,6 +1480,12 @@ def generate_settlement_concepts(
         roads_d96 = placed["roads_d96"]
         parking_d96 = placed["parking_d96"]
 
+        eff_park_ratio = (
+            max(float(p.parking_per_unit), float(pip_dict["parking_per_unit"]))
+            if (eff_mode == "compliant" and p.enforce_pip_limits and pip_dict.get("parking_per_unit") is not None)
+            else float(p.parking_per_unit)
+        )
+
         proposed_buildings: list[dict[str, Any]] = []
         for idx, bp in enumerate(bldgs_d96, start=1):
             bc = bp.centroid
@@ -1142,7 +1493,7 @@ def generate_settlement_concepts(
             slp = round(_sample_raster_at_en(slope_arr, mg, bc.x, bc.y, 2.5), 2)
             sol = round(_sample_raster_at_en(solar_arr, mg, bc.x, bc.y, 75.0), 1)
             units_b = int(spec["units_per_bldg"])
-            park_b = int(math.ceil(units_b * float(p.parking_per_unit)))
+            park_b = int(math.ceil(units_b * eff_park_ratio))
 
             if ckey == "A":
                 roof_t = "gable" if (idx % 2 == 1) else "hip"
@@ -1150,6 +1501,10 @@ def generate_settlement_concepts(
                 roof_t = "gable"
             else:
                 roof_t = "flat_parapet"
+
+            # Enforce PIP allowed roof form in Mode 1 when specified
+            if eff_mode == "compliant" and p.enforce_pip_limits and pip_roof_forms and roof_t not in pip_roof_forms:
+                roof_t = pip_roof_forms[0]
 
             proposed_buildings.append(
                 {
@@ -1159,6 +1514,8 @@ def generate_settlement_concepts(
                     "row_angle_deg": round(rot_deg, 1),
                     "roof_type": roof_t,
                     "roof_type_sl": ROOF_TYPE_LABELS_SL[roof_t],
+                    "pip_roof_pitch_deg": pip_roof_pitch if (eff_mode == "compliant" and p.enforce_pip_limits) else None,
+                    "pip_max_ridge_m": spec.get("pip_max_ridge_m"),
                     "poly_d96": bp,
                     "polygon_wgs84": _poly_to_wgs84_ring(bp, to_wgs),
                     "centroid_d96": (round(float(bc.x), 2), round(float(bc.y), 2)),
@@ -1233,6 +1590,9 @@ def generate_settlement_concepts(
         concepts[ckey] = {
             "key": ckey,
             "spec": spec,
+            "is_permissible": True,
+            "status_sl": "Dopustna" if not is_hypothetical_mode2 else "Hipotetična (Način 2)",
+            "inadmissible_reason_sl": "",
             "proposed_buildings": proposed_buildings,
             "proposed_roads": proposed_roads,
             "proposed_parking": proposed_parking,
@@ -1256,6 +1616,12 @@ def generate_settlement_concepts(
 
     return {
         "concepts": concepts,
+        "permissible_concepts": permissible_concepts,
+        "inadmissible_concepts": inadmissible_concepts,
+        "app_mode": eff_mode,
+        "pip_rule": eff_pip_rule,
+        "is_hypothetical_mode2": is_hypothetical_mode2,
+        "mode2_warning_sl": HYPOTHETICAL_MODE2_WARNING_SL if is_hypothetical_mode2 else "",
         "design_params": p.to_dict(),
         "site_poly_d96": site_poly,
         "site_ring_wgs84": site_ring_wgs,
@@ -1507,11 +1873,12 @@ def evaluate_settlement_concepts(
 
     for ckey in [k for k in ("A", "B", "C") if k in gen_bundle["concepts"]]:
         concept = gen_bundle["concepts"][ckey]
+        is_perm = bool(concept.get("is_permissible", True))
         bldgs = concept["proposed_buildings"]
         n_b = len(bldgs)
         n_units = sum(int(b["units"]) for b in bldgs)
         target_units = int(concept.get("target_units", n_units))
-        target_met = bool(concept.get("target_met", n_units >= target_units))
+        target_met = bool(concept.get("target_met", n_units >= target_units)) and is_perm
         limiting_factor = str(concept.get("limiting_factor", "Cilj dosežen"))
         total_parking_spaces = int(concept.get("total_parking_spaces", math.ceil(n_units * 1.5)))
         parking_area_m2 = float(concept.get("parking_area_m2", total_parking_spaces * 25.0))
@@ -1541,9 +1908,9 @@ def evaluate_settlement_concepts(
 
         # Hourly astronomical solar insolation (neighbor shadows + DEM horizon)
         solar_res = compute_hourly_solar_insolation(bldgs, existing_ctx, spatial_bundle, season=season)
-        daily_sun_h = float(solar_res["daily_sun_hours"])
+        daily_sun_h = float(solar_res["daily_sun_hours"]) if is_perm and n_b > 0 else 0.0
         max_poss_sun_h = float(solar_res["max_possible_sun_hours"])
-        daily_unsh_pct = float(solar_res["daily_unshaded_pct"])
+        daily_unsh_pct = float(solar_res["daily_unshaded_pct"]) if is_perm and n_b > 0 else 0.0
         hourly_profile = solar_res["hourly_profile"]
 
         # Display shadow polygons at requested (season, hour) for PyDeck 3D map
@@ -1554,19 +1921,28 @@ def evaluate_settlement_concepts(
                 disp_shadows_wgs.append({"polygon": _poly_to_wgs84_ring(sh, to_wgs)})
 
         # Normalized sub-scores (0–100) for composite comparison
-        solar_score = float(np.clip(0.70 * daily_unsh_pct + 0.30 * mean_terrain_solar, 0.0, 100.0))
-        relief_score = float(np.clip(100.0 - mean_slope * 3.5 - min(40.0, cf_per_unit * 0.35), 15.0, 100.0))
-        green_score = float(np.clip((fzp_pct / 75.0) * 100.0, 20.0, 100.0))
-        target_ratio = min(1.0, float(n_units) / max(1.0, float(target_units)))
-        density_score = float(np.clip(30.0 + 40.0 * target_ratio + min(30.0, density_u_ha * 0.9), 30.0, 100.0))
-        landuse_score = float(np.clip(0.55 * green_score + 0.45 * density_score - road_area_pct * 0.3, 15.0, 100.0))
-
-        composite_score = round(0.35 * solar_score + 0.30 * relief_score + 0.35 * landuse_score, 1)
+        if not is_perm or n_b == 0:
+            solar_score = 0.0
+            relief_score = 0.0
+            green_score = 0.0
+            landuse_score = 0.0
+            composite_score = 0.0
+        else:
+            solar_score = float(np.clip(0.70 * daily_unsh_pct + 0.30 * mean_terrain_solar, 0.0, 100.0))
+            relief_score = float(np.clip(100.0 - mean_slope * 3.5 - min(40.0, cf_per_unit * 0.35), 15.0, 100.0))
+            green_score = float(np.clip((fzp_pct / 75.0) * 100.0, 20.0, 100.0))
+            target_ratio = min(1.0, float(n_units) / max(1.0, float(target_units)))
+            density_score = float(np.clip(30.0 + 40.0 * target_ratio + min(30.0, density_u_ha * 0.9), 30.0, 100.0))
+            landuse_score = float(np.clip(0.55 * green_score + 0.45 * density_score - road_area_pct * 0.3, 15.0, 100.0))
+            composite_score = round(0.35 * solar_score + 0.30 * relief_score + 0.35 * landuse_score, 1)
 
         ev = {
             "key": ckey,
             "name_sl": concept["spec"]["name_sl"],
             "short_sl": concept["spec"]["short_sl"],
+            "is_permissible": is_perm,
+            "status_sl": str(concept.get("status_sl", "Dopustna" if is_perm else "Nedopustna")),
+            "inadmissible_reason_sl": str(concept.get("inadmissible_reason_sl", "")),
             "n_buildings": n_b,
             "n_units": n_units,
             "target_units": target_units,
@@ -1614,37 +1990,50 @@ def evaluate_settlement_concepts(
         evaluations[ckey] = ev
         rows.append(
             {
-                "Zasnova": concept["spec"]["short_sl"],
-                "Stanovanja (doseženo / cilj)": f"{n_units} / {target_units}",
+                "Zasnova": concept["spec"]["short_sl"] if is_perm else f"❌ {concept['spec']['short_sl']} (Nedopustna)",
+                "Pravna dopustnost": ev["status_sl"],
+                "Stanovanja (doseženo / cilj)": f"{n_units} / {target_units}" if is_perm else "— (Nedopustna)",
                 "Stavbe": n_b,
                 "Parkirišča [PM]": total_parking_spaces,
                 "BTP [m²]": int(round(total_btp)),
                 "FZ": ev["fz"],
                 "FI": ev["fi"],
                 "FZP [%]": ev["fzp_pct"],
-                "Dnevno sonce": f"{daily_sun_h:.1f} h ({daily_unsh_pct:.0f} %)",
+                "Dnevno sonce": f"{daily_sun_h:.1f} h ({daily_unsh_pct:.0f} %)" if (is_perm and n_b > 0) else "—",
                 "Izkop [m³]": int(round(cut_m3)),
                 "Nasip [m³]": int(round(fill_m3)),
                 "Bilanca [m³]": f"{net_balance_m3:+.0f}",
                 "Status cilja": limiting_factor,
-                "Skupna ocena": composite_score,
+                "Skupna ocena": composite_score if is_perm else None,
             }
         )
 
-    best_key = max(evaluations.keys(), key=lambda k: evaluations[k]["composite_score"])
+    perm_keys = [k for k in evaluations if evaluations[k]["is_permissible"] and evaluations[k]["n_buildings"] > 0]
+    if not perm_keys:
+        perm_keys = [k for k in evaluations if evaluations[k]["is_permissible"]]
+    best_key = max(perm_keys, key=lambda k: evaluations[k]["composite_score"]) if perm_keys else next(iter(evaluations.keys()))
     best_ev = evaluations[best_key]
-    reason_sl = (
-        f"Na podlagi urne analize osončenosti ({best_ev['daily_sun_hours']:.1f} h/dan oz. {best_ev['daily_unshaded_pct']:.0f} % "
-        f"nezasenčenih fasad), bilance zemeljskih del (izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³) "
-        f"in deleža zelenih površin ({best_ev['fzp_pct']:.1f} % FZP) dosega najvišjo skupno oceno "
-        f"**{best_ev['name_sl']}** ({best_ev['composite_score']:.1f} / 100)."
-    )
+    if best_ev["is_permissible"] and best_ev["n_buildings"] > 0:
+        reason_sl = (
+            f"Na podlagi urne analize osončenosti ({best_ev['daily_sun_hours']:.1f} h/dan oz. {best_ev['daily_unshaded_pct']:.0f} % "
+            f"nezasenčenih fasad), bilance zemeljskih del (izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³) "
+            f"in deleža zelenih površin ({best_ev['fzp_pct']:.1f} % FZP) dosega najvišjo skupno oceno "
+            f"**{best_ev['name_sl']}** ({best_ev['composite_score']:.1f} / 100)."
+        )
+    else:
+        reason_sl = (
+            "Na izbranem območju nobena izmed ocenjevanih urbanističnih zasnov ni omogočila skladne postavitve stavb "
+            "glede na aktivne prostorske izvedbene pogoje (PIP) in obliko območja."
+        )
 
+    is_hyp_m2 = bool(gen_bundle.get("is_hypothetical_mode2"))
     return {
         "evaluations": evaluations,
         "comparison_df": pd.DataFrame(rows),
         "recommended_key": best_key,
         "recommended_reason_sl": reason_sl,
+        "is_hypothetical_mode2": is_hyp_m2,
+        "mode2_warning_sl": HYPOTHETICAL_MODE2_WARNING_SL if is_hyp_m2 else "",
         "season": season,
         "hour": float(hour),
         "sun_alt_deg": disp_alt,
@@ -2049,6 +2438,575 @@ def run_topological_validation(
         "issues_by_building": issues_by_building,
         "rule_summary": rule_summary,
         "issues_table": issues_table,
+    }
+
+
+def run_compliance_audit(
+    concept: dict[str, Any],
+    site_info: dict[str, Any] | None,
+    spatial_bundle: dict[str, Any],
+    params: SettlementDesignParams | dict[str, Any] | None = None,
+    *,
+    pip_rule: dict[str, Any] | None = None,
+    polygon_intersection: dict[str, Any] | None = None,
+    topology_report: dict[str, Any] | None = None,
+    app_mode: str = "compliant",
+) -> dict[str, Any]:
+    """Run an exact post-generation geometric & regulatory compliance audit across all buildings and site layout.
+
+    Returns a structured 6-column table:
+      ``Preverjeni pogoj | Predpisana vrednost | Modelirana vrednost | Rezultat preverjanja | Pravni vir | Morebitno odstopanje``
+    with allowed statuses strictly in:
+      ``Izpolnjeno``, ``Neizpolnjeno``, ``Pogojno``, ``Ni bilo mogoče preveriti``.
+    """
+    p = coerce_design_params(params)
+    eff_mode = "evaluate_opn" if str(app_mode or p.app_mode) == "evaluate_opn" else "compliant"
+    rule = pip_rule if isinstance(pip_rule, dict) else (p.pip_rule if isinstance(p.pip_rule, dict) else None)
+    pip = (rule.get("pip") or {}) if isinstance(rule, dict) else {}
+    has_official_opn = bool((rule or {}).get("has_official_opn", False)) if isinstance(rule, dict) else False
+    pip_verified = bool((rule or {}).get("verified", False)) if isinstance(rule, dict) else False
+
+    pnrp_code = str((rule or {}).get("pnrp_code") or "Ni podatka")
+    eup_code = str((rule or {}).get("eup_code") or "—")
+    act_type = str((rule or {}).get("act_type") or "OPN")
+    article_ref = str((rule or {}).get("article_ref") or "").strip()
+    source_url = str((rule or {}).get("source_url") or "").strip()
+    valid_date = str((rule or {}).get("valid_from_date") or "").strip()
+
+    if has_official_opn and article_ref:
+        base_legal_src = f"{act_type} ({pnrp_code}, EUP {eup_code}) — {article_ref}"
+        if not pip_verified:
+            base_legal_src += " [nepreverjen občinski PIP]"
+    elif article_ref:
+        base_legal_src = f"{article_ref} [splošna pravila PNRP; uradni PIP ni verificiran]"
+    else:
+        base_legal_src = "Uradni občinski OPN/PIP ni naložen (geometrijska kontrola D96/TM)"
+    if valid_date:
+        base_legal_src += f" (velj./prenos: {valid_date})"
+
+    ckey = str(concept.get("key", "A")).upper()
+    is_perm_concept = bool(concept.get("is_permissible", True))
+    bldgs = concept.get("proposed_buildings") or []
+    roads = concept.get("proposed_roads") or []
+    parkings = concept.get("proposed_parking") or []
+    n_b = len(bldgs)
+    n_units = sum(int(b.get("units", 1)) for b in bldgs)
+
+    site_poly: Polygon | None = concept.get("site_poly_d96")
+    if site_poly is None:
+        site_poly = _extract_site_polygon_d96(site_info, spatial_bundle["master_grid"])
+    site_area_m2 = max(1.0, float(site_poly.area))
+    total_fp = sum(float(b.get("footprint_m2", 0.0)) for b in bldgs)
+    total_btp = sum(float(b.get("btp_m2", 0.0)) for b in bldgs)
+    fz = total_fp / site_area_m2
+    fi = total_btp / site_area_m2
+    fzp_pct = (float(concept.get("green_area_m2", 0.0)) / site_area_m2) * 100.0
+    total_pm = int(concept.get("total_parking_spaces", 0))
+    modeled_pm_per_unit = (float(total_pm) / float(n_units)) if n_units > 0 else 0.0
+
+    rows: list[dict[str, str]] = []
+
+    def _add(
+        pogoj: str,
+        predpis: str,
+        modelirano: str,
+        rezultat: str,
+        vir: str,
+        odstopanje: str = "Brez odstopanja",
+    ) -> None:
+        if rezultat not in COMPLIANCE_STATUS_SPECS:
+            rezultat = "Ni bilo mogoče preveriti"
+        rows.append(
+            {
+                "Preverjeni pogoj": pogoj,
+                "Predpisana vrednost": predpis,
+                "Modelirana vrednost": modelirano,
+                "Rezultat preverjanja": rezultat,
+                "Pravni vir": vir.strip() or base_legal_src,
+                "Morebitno odstopanje": odstopanje,
+            }
+        )
+
+    # 1. Allowed building typology (A / B / C)
+    allowed_t = [str(t).upper() for t in ((rule or {}).get("allowed_typologies") or [])] if isinstance(rule, dict) else []
+    if not has_official_opn:
+        _add(
+            "Dopustnost tipologije stavb (A / B / C)",
+            "Zahteva uradni OPN / EUP",
+            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Uradni OPN ni naložen — dopustnost tipologije ni potrjena.",
+        )
+    elif not is_perm_concept or (allowed_t and ckey not in allowed_t) or not allowed_t:
+        _add(
+            "Dopustnost tipologije stavb (A / B / C)",
+            f"Dopustno: {', '.join(allowed_t) if allowed_t else 'Brez (nedopustno)'}",
+            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            "Neizpolnjeno",
+            base_legal_src,
+            f"Tipologija {ckey} na območju PNRP {pnrp_code} ni dopustna.",
+        )
+    else:
+        _add(
+            "Dopustnost tipologije stavb (A / B / C)",
+            f"Dopustno: {', '.join(allowed_t)}",
+            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            "Izpolnjeno" if pip_verified else "Pogojno",
+            base_legal_src,
+            "Brez odstopanja" if pip_verified else "Skladno s splošno PNRP klasifikacijo; potreben vpogled v občinski tekst PIP.",
+        )
+
+    # 2. Vector boundary containment (all buildings, roads, parking strictly inside permissible vector boundary)
+    check_bound = site_poly
+    bound_src = "Vektorska geometrijska kontrola v D96/TM (EPSG:3794)"
+    if eff_mode == "compliant" and isinstance(polygon_intersection, dict) and polygon_intersection.get("zelena_geom_d96") is not None:
+        check_bound = polygon_intersection["zelena_geom_d96"]
+        bound_src = f"Vektorski presek ZELENE dopustnosti v EPSG:3794 · {base_legal_src}"
+    bound_tol = check_bound.buffer(0.25)
+    out_bldgs = [b["id"] for b in bldgs if b.get("poly_d96") is not None and not bound_tol.contains(b["poly_d96"])]
+    out_infra = sum(
+        1 for it in (roads + parkings) if it.get("poly_d96") is not None and not bound_tol.contains(it["poly_d96"])
+    )
+    if n_b == 0:
+        _add(
+            "Znotraj dopustne vektorske meje območja",
+            "100 % objektov in infrastrukture znotraj meje",
+            "0 postavljenih stavb",
+            "Neizpolnjeno" if not is_perm_concept else "Pogojno",
+            bound_src,
+            concept.get("limiting_factor", "Nobena stavba ni bila umeščena."),
+        )
+    elif out_bldgs or out_infra > 0:
+        _add(
+            "Znotraj dopustne vektorske meje območja",
+            "100 % objektov znotraj dopustne meje",
+            f"{n_b - len(out_bldgs)}/{n_b} stavb znotraj (izven infra: {out_infra})",
+            "Neizpolnjeno",
+            bound_src,
+            f"Stavbe izven meje: {', '.join(out_bldgs[:5])}" if out_bldgs else f"{out_infra} infrastrukturnih elementov sega čez mejo.",
+        )
+    else:
+        _add(
+            "Znotraj dopustne vektorske meje območja",
+            "100 % objektov znotraj dopustne meje",
+            f"{n_b}/{n_b} stavb, {len(roads)} cest, {len(parkings)} parkirišč znotraj",
+            "Izpolnjeno",
+            bound_src,
+        )
+
+    # 3. Max floors
+    max_fl_pip = pip.get("max_floors")
+    mod_max_fl = max((int(b.get("floors", 1)) for b in bldgs), default=int(concept["spec"]["floors"]))
+    if max_fl_pip is None:
+        _add(
+            "Etažnost objektov",
+            "Ni evidentiranega PIP podatka",
+            f"{_format_floors_sl(mod_max_fl)} ({mod_max_fl} et.)",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Omejitev etažnosti v PIP ni podana.",
+        )
+    elif mod_max_fl > int(max_fl_pip):
+        _add(
+            "Etažnost objektov",
+            f"≤ {_format_floors_sl(int(max_fl_pip))} ({int(max_fl_pip)} et.)",
+            f"{_format_floors_sl(mod_max_fl)} ({mod_max_fl} et.)",
+            "Neizpolnjeno",
+            base_legal_src,
+            f"Preseženo za +{mod_max_fl - int(max_fl_pip)} etažo/i.",
+        )
+    else:
+        _add(
+            "Etažnost objektov",
+            f"≤ {_format_floors_sl(int(max_fl_pip))} ({int(max_fl_pip)} et.)",
+            f"{_format_floors_sl(mod_max_fl)} ({mod_max_fl} et.)",
+            "Izpolnjeno" if pip_verified else "Pogojno",
+            base_legal_src,
+            "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 4. Max building height (ridge height)
+    max_h_pip = pip.get("max_height_m")
+    mod_max_h = max((float(b.get("ridge_height_m", b.get("height_m", 0.0))) for b in bldgs), default=float(concept["spec"]["height_m"]))
+    if max_h_pip is None:
+        _add(
+            "Največja višina objektov (do slemena)",
+            "Ni evidentiranega PIP podatka",
+            f"{mod_max_h:.1f} m",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Največja dopustna višina v PIP ni podana.",
+        )
+    elif mod_max_h > float(max_h_pip) + 0.05:
+        _add(
+            "Največja višina objektov (do slemena)",
+            f"≤ {float(max_h_pip):.1f} m",
+            f"{mod_max_h:.1f} m",
+            "Neizpolnjeno",
+            base_legal_src,
+            f"Višina slemena presega limit za +{mod_max_h - float(max_h_pip):.2f} m.",
+        )
+    else:
+        _add(
+            "Največja višina objektov (do slemena)",
+            f"≤ {float(max_h_pip):.1f} m",
+            f"{mod_max_h:.1f} m",
+            "Izpolnjeno" if pip_verified else "Pogojno",
+            base_legal_src,
+            "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 5. Max FZ (Faktor zazidanosti)
+    max_fz_pip = pip.get("max_fz")
+    if max_fz_pip is None:
+        _add(
+            "Faktor zazidanosti (FZ)",
+            "Ni evidentiranega PIP podatka",
+            f"{fz:.3f}",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Največji FZ v PIP ni podan.",
+        )
+    elif fz > float(max_fz_pip) + 1e-4:
+        _add(
+            "Faktor zazidanosti (FZ)",
+            f"≤ {float(max_fz_pip):.2f}",
+            f"{fz:.3f}",
+            "Neizpolnjeno",
+            base_legal_src,
+            f"Modelirani FZ presega mejo za +{fz - float(max_fz_pip):.3f}.",
+        )
+    else:
+        _add(
+            "Faktor zazidanosti (FZ)",
+            f"≤ {float(max_fz_pip):.2f}",
+            f"{fz:.3f}",
+            "Izpolnjeno" if pip_verified else "Pogojno",
+            base_legal_src,
+            "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 6. Max FI (Faktor izrabe)
+    max_fi_pip = pip.get("max_fi")
+    if max_fi_pip is None:
+        _add(
+            "Faktor izrabe (FI)",
+            "Ni evidentiranega PIP podatka",
+            f"{fi:.2f}",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Največji FI v PIP ni podan.",
+        )
+    elif fi > float(max_fi_pip) + 1e-3:
+        _add(
+            "Faktor izrabe (FI)",
+            f"≤ {float(max_fi_pip):.2f}",
+            f"{fi:.2f}",
+            "Neizpolnjeno",
+            base_legal_src,
+            f"Modelirani FI presega mejo za +{fi - float(max_fi_pip):.2f}.",
+        )
+    else:
+        _add(
+            "Faktor izrabe (FI)",
+            f"≤ {float(max_fi_pip):.2f}",
+            f"{fi:.2f}",
+            "Izpolnjeno" if pip_verified else "Pogojno",
+            base_legal_src,
+            "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 7. Min green space share (FZP %)
+    min_gr_req = float(pip["min_green_pct"]) if pip.get("min_green_pct") is not None else float(p.min_green_pct)
+    gr_src = base_legal_src if pip.get("min_green_pct") is not None else "Uporabniški urbanistični kriterij (FZP)"
+    if fzp_pct < min_gr_req - 0.1:
+        _add(
+            "Delež zelenih površin (FZP)",
+            f"≥ {min_gr_req:.0f} %",
+            f"{fzp_pct:.1f} %",
+            "Neizpolnjeno",
+            gr_src,
+            f"Delež zelenih površin je prenizek za -{min_gr_req - fzp_pct:.1f} o.t.",
+        )
+    else:
+        _add(
+            "Delež zelenih površin (FZP)",
+            f"≥ {min_gr_req:.0f} %",
+            f"{fzp_pct:.1f} %",
+            "Izpolnjeno" if (pip_verified or pip.get("min_green_pct") is None) else "Pogojno",
+            gr_src,
+            "Brez odstopanja" if (pip_verified or pip.get("min_green_pct") is None) else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 8. Min setback from boundary (exact Shapely exterior distance)
+    min_sb_req = float(pip["min_setback_m"]) if pip.get("min_setback_m") is not None else float(p.min_boundary_setback_m)
+    sb_src = base_legal_src if pip.get("min_setback_m") is not None else "Uporabniški parameter odmika (D96/TM)"
+    if n_b > 0:
+        min_sb_mod = min(float(b["poly_d96"].distance(site_poly.exterior)) for b in bldgs)
+        if min_sb_mod < min_sb_req - 0.15:
+            _add(
+                "Odmik objektov od meje območja / parcel",
+                f"≥ {min_sb_req:.1f} m",
+                f"min. {min_sb_mod:.2f} m",
+                "Neizpolnjeno",
+                sb_src,
+                f"Najmanjši odmik od meje je premajhen za -{min_sb_req - min_sb_mod:.2f} m.",
+            )
+        else:
+            _add(
+                "Odmik objektov od meje območja / parcel",
+                f"≥ {min_sb_req:.1f} m",
+                f"min. {min_sb_mod:.2f} m",
+                "Izpolnjeno" if (pip_verified or pip.get("min_setback_m") is None) else "Pogojno",
+                sb_src,
+                "Brez odstopanja" if (pip_verified or pip.get("min_setback_m") is None) else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+            )
+    else:
+        _add("Odmik objektov od meje območja / parcel", f"≥ {min_sb_req:.1f} m", "0 stavb", "Ni bilo mogoče preveriti", sb_src, "Ni postavljenih stavb.")
+
+    # 9. Min inter-building spacing
+    min_sp_req = float(pip["min_spacing_m"]) if pip.get("min_spacing_m") is not None else float(p.min_building_spacing_m)
+    sp_src = base_legal_src if pip.get("min_spacing_m") is not None else "Uporabniški parameter razmika (D96/TM)"
+    if n_b >= 2:
+        dists: list[float] = []
+        for i in range(n_b):
+            for j in range(i + 1, n_b):
+                d_ij = float(bldgs[i]["poly_d96"].distance(bldgs[j]["poly_d96"]))
+                # Skip shared party walls between adjacent terraced units in Concept B
+                if ckey == "B" and d_ij < 0.2:
+                    continue
+                dists.append(d_ij)
+        if dists:
+            min_sp_mod = min(dists)
+            if min_sp_mod < min_sp_req - 0.15:
+                _add(
+                    "Medsebojni odmik med stavbami",
+                    f"≥ {min_sp_req:.1f} m",
+                    f"min. {min_sp_mod:.2f} m",
+                    "Neizpolnjeno",
+                    sp_src,
+                    f"Najmanjši medsebojni odmik je premajhen za -{min_sp_req - min_sp_mod:.2f} m.",
+                )
+            else:
+                _add(
+                    "Medsebojni odmik med stavbami",
+                    f"≥ {min_sp_req:.1f} m",
+                    f"min. {min_sp_mod:.2f} m",
+                    "Izpolnjeno" if (pip_verified or pip.get("min_spacing_m") is None) else "Pogojno",
+                    sp_src,
+                    "Brez odstopanja" if (pip_verified or pip.get("min_spacing_m") is None) else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+                )
+        else:
+            _add("Medsebojni odmik med stavbami", f"≥ {min_sp_req:.1f} m", "Vrstni niz (skupni zidovi)", "Izpolnjeno", sp_src)
+    else:
+        _add("Medsebojni odmik med stavbami", f"≥ {min_sp_req:.1f} m", f"{n_b} stavba (ni parov)", "Izpolnjeno" if n_b == 1 else "Ni bilo mogoče preveriti", sp_src)
+
+    # 10. Roof form & pitch
+    pip_rforms = pip.get("roof_forms") or []
+    pip_rpitch = pip.get("roof_pitch_deg")
+    if not pip_rforms and not pip_rpitch:
+        mod_r_str = ", ".join(sorted({str(b.get("roof_type_sl", "—")) for b in bldgs})) if bldgs else "—"
+        _add(
+            "Oblika in naklon strehe",
+            "Ni evidentiranega PIP podatka",
+            mod_r_str,
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Pogoji za oblikovanje streh v PIP niso navedeni.",
+        )
+    elif n_b == 0:
+        _add("Oblika in naklon strehe", ", ".join(ROOF_TYPE_LABELS_SL.get(r, r) for r in pip_rforms), "0 stavb", "Ni bilo mogoče preveriti", base_legal_src, "Ni postavljenih stavb.")
+    else:
+        bad_forms = [b["id"] for b in bldgs if pip_rforms and b.get("roof_type") not in pip_rforms]
+        bad_pitch = []
+        if isinstance(pip_rpitch, (list, tuple)) and len(pip_rpitch) == 2:
+            p_lo, p_hi = float(pip_rpitch[0]), float(pip_rpitch[1])
+            for b in bldgs:
+                bp_deg = float(b.get("roof_pitch_deg", 30.0))
+                if bp_deg < p_lo - 0.5 or bp_deg > p_hi + 0.5:
+                    bad_pitch.append(b["id"])
+        req_r_str = ", ".join(ROOF_TYPE_LABELS_SL.get(r, r) for r in pip_rforms) if pip_rforms else "poljubna"
+        if isinstance(pip_rpitch, (list, tuple)) and len(pip_rpitch) == 2:
+            req_r_str += f" ({pip_rpitch[0]}°–{pip_rpitch[1]}°)"
+        mod_forms_s = ", ".join(sorted({str(b.get("roof_type_sl", "—")) for b in bldgs}))
+        mod_pitches = [float(b.get("roof_pitch_deg", 0.0)) for b in bldgs]
+        mod_r_str = f"{mod_forms_s} ({min(mod_pitches):.0f}°–{max(mod_pitches):.0f}°)"
+        if bad_forms or bad_pitch:
+            _add(
+                "Oblika in naklon strehe",
+                req_r_str,
+                mod_r_str,
+                "Neizpolnjeno",
+                base_legal_src,
+                f"Neskladna streha pri {len(set(bad_forms + bad_pitch))} stavbah.",
+            )
+        else:
+            _add(
+                "Oblika in naklon strehe",
+                req_r_str,
+                mod_r_str,
+                "Izpolnjeno" if pip_verified else "Pogojno",
+                base_legal_src,
+                "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+            )
+
+    # 11. Minimum building plot size (min_parcel_m2)
+    min_parc = pip.get("min_parcel_m2")
+    if min_parc is None:
+        _add(
+            "Minimalna velikost gradbene parcele",
+            "Ni evidentiranega PIP podatka",
+            f"{site_area_m2 / max(1, n_b):.0f} m²/obj." if n_b > 0 else f"{site_area_m2:.0f} m²",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Minimalna velikost gradbene parcele v PIP ni navedena.",
+        )
+    else:
+        eff_parc = (site_area_m2 / float(max(1, n_b))) if ckey in ("A", "B") else site_area_m2
+        if eff_parc < float(min_parc) - 1.0:
+            _add(
+                "Minimalna velikost gradbene parcele",
+                f"≥ {float(min_parc):.0f} m²",
+                f"{eff_parc:.0f} m²",
+                "Neizpolnjeno",
+                base_legal_src,
+                f"Povprečna parcela na objekt je premajhna za -{float(min_parc) - eff_parc:.0f} m².",
+            )
+        else:
+            _add(
+                "Minimalna velikost gradbene parcele",
+                f"≥ {float(min_parc):.0f} m²",
+                f"{eff_parc:.0f} m²",
+                "Izpolnjeno" if pip_verified else "Pogojno",
+                base_legal_src,
+                "Brez odstopanja" if pip_verified else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+            )
+
+    # 12. Parking ratio (PM / unit)
+    min_pm_req = float(pip["parking_per_unit"]) if pip.get("parking_per_unit") is not None else float(p.parking_per_unit)
+    pm_src = base_legal_src if pip.get("parking_per_unit") is not None else "Uporabniški parkirni normativ"
+    if n_units == 0:
+        _add("Parkirni normativ (PM / stanovanje)", f"≥ {min_pm_req:.1f} PM/stan.", "0 stanovanj", "Ni bilo mogoče preveriti", pm_src, "Ni stanovanj.")
+    elif modeled_pm_per_unit < min_pm_req - 0.05:
+        _add(
+            "Parkirni normativ (PM / stanovanje)",
+            f"≥ {min_pm_req:.1f} PM/stan.",
+            f"{modeled_pm_per_unit:.2f} PM/stan. ({total_pm} PM)",
+            "Neizpolnjeno",
+            pm_src,
+            f"Manjka {max(1, int(math.ceil(n_units * min_pm_req)) - total_pm)} parkirnih mest.",
+        )
+    else:
+        _add(
+            "Parkirni normativ (PM / stanovanje)",
+            f"≥ {min_pm_req:.1f} PM/stan.",
+            f"{modeled_pm_per_unit:.2f} PM/stan. ({total_pm} PM)",
+            "Izpolnjeno" if (pip_verified or pip.get("parking_per_unit") is None) else "Pogojno",
+            pm_src,
+            "Brez odstopanja" if (pip_verified or pip.get("parking_per_unit") is None) else "Izpolnjuje splošni PNRP okvir; občinski PIP ni verificiran.",
+        )
+
+    # 13. Public road access
+    rasters = spatial_bundle.get("rasters") or {}
+    c_pt = site_poly.centroid
+    dist_road = (
+        _sample_raster_at_en(np.asarray(rasters["dist_roads_m"].values, dtype=np.float32), spatial_bundle["master_grid"], c_pt.x, c_pt.y, 999.0)
+        if "dist_roads_m" in rasters
+        else None
+    )
+    has_internal_road = len(roads) > 0
+    road_access_src = "OpenStreetMap cestno omrežje + interna dovozna cesta (GZ-1 / OPN)"
+    if dist_road is None:
+        _add("Dostop do javne ceste", "Urejen dostop in priključek na javno cesto", "Ni podatka o cestnem omrežju", "Ni bilo mogoče preveriti", road_access_src, "Sloj cest ni bil naložen.")
+    elif not has_internal_road and n_b > 0:
+        _add("Dostop do javne ceste", "Interna dovozna cesta + bližina javne ceste", f"Brez interne ceste (javna cesta: {dist_road:.0f} m)", "Neizpolnjeno", road_access_src, "V zasnovi ni bila umeščena interna dovozna cesta.")
+    elif dist_road <= 150.0:
+        _add("Dostop do javne ceste", "Priključek na javno cesto (≤ 150 m)", f"Interna cesta ({concept.get('road_length_m', 0):.0f} m), javna cesta {dist_road:.0f} m", "Pogojno", road_access_src, "Priključek na javno cesto zahteva projektne pogoje in soglasje upravljavca ceste.")
+    else:
+        _add("Dostop do javne ceste", "Priključek na javno cesto (≤ 150 m)", f"Javna cesta oddaljena {dist_road:.0f} m", "Pogojno", road_access_src, f"Potrebna gradnja novega dostopnega priključka (~{dist_road:.0f} m) in ureditev služnosti.")
+
+    # 14. Utility readiness (honest GJI check)
+    dist_built = (
+        _sample_raster_at_en(np.asarray(rasters["dist_builtup_m"].values, dtype=np.float32), spatial_bundle["master_grid"], c_pt.x, c_pt.y, 999.0)
+        if "dist_builtup_m" in rasters
+        else None
+    )
+    util_src = "Zbirni kataster gospodarske javne infrastrukture (GJI) — NI naložen (ocena po bližini pozidave)"
+    if dist_built is None:
+        _add("Komunalna opremljenost (GJI)", "Priključitev na vodovod, kanalizacijo, EE", "Podatki GJI niso naloženi", "Ni bilo mogoče preveriti", util_src, "Potrebna preveritev pri lokalnem komunalnem podjetju.")
+    else:
+        _add(
+            "Komunalna opremljenost (GJI)",
+            "Minimalna komunalna oskrba (GZ-1)",
+            f"Bližina obstoječe pozidave: {dist_built:.0f} m (GJI ni naložen)",
+            "Ni bilo mogoče preveriti",
+            util_src,
+            "Dejanskih kapacitet vodovoda, kanalizacije in elektrike brez uradnega GJI ni mogoče potrditi.",
+        )
+
+    # 15. Special PIP conditions & overlapping legal regimes
+    spec_cond = str((rule or {}).get("special_conditions") or "").strip()
+    rumena_ha = float((polygon_intersection or {}).get("rumena_area_m2", 0.0)) / 10000.0
+    if spec_cond or rumena_ha > 0.0:
+        note_parts = []
+        if spec_cond:
+            note_parts.append(spec_cond)
+        if rumena_ha > 0.0:
+            note_parts.append(f"Del izvirnega poligona ({rumena_ha:.2f} ha) leži v pogojnih območjih (RUMENA — potrebna soglasja).")
+        _add(
+            "Posebni pogoji PIP in varstveni režimi",
+            "Skladnost s posebnimi pogoji EUP / NUP",
+            "Evidentirani posebni pogoji" if spec_cond else "Delno prekrivanje s pogojnimi režimi",
+            "Pogojno",
+            base_legal_src,
+            " ".join(note_parts)[:260],
+        )
+    else:
+        _add(
+            "Posebni pogoji PIP in varstveni režimi",
+            "Skladnost s posebnimi pogoji EUP / NUP",
+            "Brez posebnih tekstualnih pogojev v bazi",
+            "Ni bilo mogoče preveriti",
+            base_legal_src,
+            "Občinsko specifični tekstualni pogoji EUP niso verificirani.",
+        )
+
+    # Aggregate verdict (NEVER claim compliant if ANY condition is Neizpolnjeno or Mode 2 hypothetical!)
+    fail_count = sum(1 for r in rows if r["Rezultat preverjanja"] == "Neizpolnjeno")
+    cond_count = sum(1 for r in rows if r["Rezultat preverjanja"] == "Pogojno")
+    unverif_count = sum(1 for r in rows if r["Rezultat preverjanja"] == "Ni bilo mogoče preveriti")
+    pass_count = sum(1 for r in rows if r["Rezultat preverjanja"] == "Izpolnjeno")
+
+    if eff_mode == "evaluate_opn":
+        is_compliant = False
+        overall_status = "Hipotetični scenarij (Način 2 — ni pravna potrditev)"
+    elif fail_count > 0:
+        is_compliant = False
+        overall_status = "Neizpolnjeno"
+    elif cond_count > 0 or unverif_count > 0 or not pip_verified:
+        is_compliant = False
+        overall_status = "Pogojno / delno preverjeno"
+    else:
+        is_compliant = True
+        overall_status = "Izpolnjeno"
+
+    return {
+        "rows": rows,
+        "audit_df": pd.DataFrame(rows),
+        "is_compliant": is_compliant,
+        "overall_status": overall_status,
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "conditional_count": cond_count,
+        "unverified_count": unverif_count,
+        "total_checks": len(rows),
+        "pip_verified": pip_verified,
+        "has_official_opn": has_official_opn,
+        "app_mode": eff_mode,
+        "mode2_warning_sl": HYPOTHETICAL_MODE2_WARNING_SL if eff_mode == "evaluate_opn" else "",
+        "disclaimer_sl": COMPLIANCE_DISCLAIMER_SL,
+        "source_url": source_url,
     }
 
 
@@ -3673,23 +4631,37 @@ def build_full_technical_report_md(
     topology_report: dict[str, Any] | None = None,
     benchmark_result: dict[str, Any] | None = None,
     cityjson_validation: dict[str, Any] | None = None,
+    compliance_audit: dict[str, Any] | None = None,
+    app_mode: str | None = None,
     lod_level: str = "LoD 2",
 ) -> str:
     """Synthesize all Geoinformatics II modules into a complete, report-ready Slovenian Markdown document."""
     mg = spatial_bundle["master_grid"]
     st = spatial_bundle.get("stats") or {}
     prov = spatial_bundle.get("data_provenance") or {}
+    eff_mode = app_mode or ((model_3d_gen or {}).get("app_mode")) or "compliant"
+    mode_lbl = (
+        "Način 2 — Vrednotenje smiselnosti OPN (raziskovalni scenarij)"
+        if eff_mode == "evaluate_opn"
+        else "Način 1 — Načrtovanje v skladu s prostorskimi akti"
+    )
     lines = [
         f"# GeoNaselje 3D — Celovito tehnično poročilo ({mg['municipality_label']})",
-        f"*Datum izdelave: {date.today().isoformat()} · Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {mg['resolution_m']:.0f} m*",
+        f"*Datum izdelave: {date.today().isoformat()} · Način: {mode_lbl} · Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {mg['resolution_m']:.0f} m*",
         "",
-        "## 1. Območje analize in izvor prostorskih podatkov",
-        f"- **Občina / lokacija:** {mg['municipality_label']} ({mg['mode_label_sl']})",
-        f"- **Površina območja:** {st.get('area_ha', 0):.1f} ha",
-        f"- **Model reliefa (DMR):** {spatial_bundle.get('dem_source')}",
-        f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
-        f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
     ]
+    if eff_mode == "evaluate_opn" or (model_3d_gen and model_3d_gen.get("is_hypothetical_mode2")):
+        lines.extend([f"> ⚠️ **OPOZORILO:** {HYPOTHETICAL_MODE2_WARNING_SL}", ""])
+    lines.extend(
+        [
+            "## 1. Območje analize in izvor prostorskih podatkov",
+            f"- **Občina / lokacija:** {mg['municipality_label']} ({mg['mode_label_sl']})",
+            f"- **Površina območja:** {st.get('area_ha', 0):.1f} ha",
+            f"- **Model reliefa (DMR):** {spatial_bundle.get('dem_source')}",
+            f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
+            f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
+        ]
+    )
     if prov:
         lines.append("")
         lines.append("### Pregled zanesljivosti slojev (Uradni vs. Približek)")
@@ -3825,6 +4797,25 @@ def build_full_technical_report_md(
                 "",
             ]
         )
+
+    if compliance_audit and compliance_audit.get("rows"):
+        lines.extend(
+            [
+                "## 7. Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)",
+                f"- **Skupna presoja:** {compliance_audit.get('overall_status', '—')} "
+                f"(Izpolnjeno: {compliance_audit.get('pass_count', 0)}, Pogojno: {compliance_audit.get('conditional_count', 0)}, "
+                f"Neizpolnjeno: {compliance_audit.get('fail_count', 0)}, Ni bilo mogoče preveriti: {compliance_audit.get('unverified_count', 0)})",
+                "",
+                "| Preverjeni pogoj | Predpisana vrednost | Modelirana vrednost | Rezultat preverjanja | Pravni vir | Morebitno odstopanje |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for row in compliance_audit["rows"]:
+            lines.append(
+                f"| {row['Preverjeni pogoj']} | {row['Predpisana vrednost']} | {row['Modelirana vrednost']} | "
+                f"{row['Rezultat preverjanja']} | {row['Pravni vir']} | {row['Morebitno odstopanje']} |"
+            )
+        lines.extend(["", f"*{compliance_audit.get('disclaimer_sl', COMPLIANCE_DISCLAIMER_SL)}*", ""])
 
     return "\n".join(lines)
 
@@ -4453,6 +5444,12 @@ def export_settlement_to_cityjson(
     muni_slug = str(mg.get("municipality_key") or "slovenija")
     concept_name = str(concept["spec"]["name_sl"])
     iso_today = date.today().isoformat()
+    is_hyp_cj = "hipotet" in str(concept.get("status_sl", "")).lower()
+    cj_title = (
+        f"GeoNaselje 3D — [HIPOTETIČNI SCENARIJ — NI POTRDITEV DOPUSTNOSTI] {muni_lbl} ({concept_name}, {lod_level})"
+        if is_hyp_cj
+        else f"GeoNaselje 3D — {muni_lbl} ({concept_name}, {lod_level})"
+    )
 
     cj_dict: dict[str, Any] = {
         "type": "CityJSON",
@@ -4462,7 +5459,7 @@ def export_settlement_to_cityjson(
             "translate": translate,
         },
         "metadata": {
-            "title": f"GeoNaselje 3D — {muni_lbl} ({concept_name}, {lod_level})",
+            "title": cj_title,
             "identifier": f"geonaselje3d-{muni_slug}-{concept.get('key', 'A')}-lod{lod_digit}-{iso_today}",
             "referenceDate": iso_today,
             "referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/3794",

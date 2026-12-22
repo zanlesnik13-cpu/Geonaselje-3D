@@ -58,8 +58,11 @@ from mcda_primernost import (
     run_mcda_sensitivity_analysis,
 )
 from model_3d import (
+    COMPLIANCE_DISCLAIMER_SL,
+    COMPLIANCE_STATUS_SPECS,
     CONCEPT_SPECS,
     FLOORS_OVERRIDE_SPECS,
+    HYPOTHETICAL_MODE2_WARNING_SL,
     LOD_LEVEL_SPECS,
     PAD_STRATEGY_SPECS,
     SEASON_SPECS,
@@ -77,11 +80,13 @@ from model_3d import (
     build_pydeck_3d_scene,
     build_site_info_from_polygon,
     build_terrain_cross_section_figure,
+    check_pip_parameter_conflicts,
     evaluate_settlement_concepts,
     export_concept_geojson,
     export_settlement_to_cityjson,
     generate_settlement_concepts,
     get_building_semantic_record,
+    run_compliance_audit,
     run_topological_validation,
 )
 from opn_primerjava import (
@@ -96,9 +101,11 @@ from opn_primerjava import (
     evaluate_permissibility_map,
     export_clipped_opn_gpkg_bytes,
     fetch_github_release_opn_path,
+    intersect_polygon_with_permissibility,
     load_opn_for_aoi,
     load_pip_rules,
     render_geonaselje_print_map,
+    resolve_site_pip_rule,
     run_opn_comparison,
 )
 from prostorski_podatki import (
@@ -2329,9 +2336,19 @@ def _render_3d_viewer_core(
     design_params: SettlementDesignParams | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """Core Interactive 3D Viewer: Concept A/B/C + LoD 0/1/2 + PyDeck/Plotly 3D + Location Context + Sun/Shadow."""
-    c_keys = ["A", "B", "C"]
-    c_labels = {k: CONCEPT_SPECS[k]["short_sl"] for k in c_keys}
+    c_keys = [k for k in ("A", "B", "C") if k in gen_b["concepts"]] or ["A", "B", "C"]
+    c_labels = {
+        k: (
+            CONCEPT_SPECS[k]["short_sl"]
+            if gen_b["concepts"][k].get("is_permissible", True)
+            else f"❌ {CONCEPT_SPECS[k]['short_sl']} (Nedopustna)"
+        )
+        for k in c_keys
+    }
     lod_keys = ["LoD 0", "LoD 1", "LoD 2"]
+
+    if gen_b.get("is_hypothetical_mode2"):
+        st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
 
     if not compact:
         r1_c1, r1_c2, r1_c3 = st.columns([1.4, 1.2, 1.2])
@@ -2339,7 +2356,7 @@ def _render_3d_viewer_core(
             concept_key = st.pills(
                 "Urbanistična zasnova",
                 options=c_keys,
-                default=default_concept if default_concept in c_keys else "A",
+                default=default_concept if default_concept in c_keys else c_keys[0],
                 format_func=lambda k: c_labels[k],
                 key=f"{widget_prefix}_concept_{run_id}",
             ) or default_concept
@@ -2366,7 +2383,7 @@ def _render_3d_viewer_core(
             concept_key = st.pills(
                 "Urbanistična zasnova",
                 options=c_keys,
-                default=default_concept if default_concept in c_keys else "A",
+                default=default_concept if default_concept in c_keys else c_keys[0],
                 format_func=lambda k: c_labels[k],
                 key=f"{widget_prefix}_concept_{run_id}",
             ) or default_concept
@@ -2381,6 +2398,19 @@ def _render_3d_viewer_core(
         active_lod = lod_level or "LoD 2"
 
     cur_eval = eval_b
+
+    # Guard: if selected concept is legally Nedopustna in Mode 1, display explanation instead of fake buildings
+    sel_concept_obj = gen_b["concepts"][concept_key]
+    if not sel_concept_obj.get("is_permissible", True):
+        st.error(
+            f"🚫 **Zasnova {concept_key} je označena kot Nedopustna:** "
+            f"{sel_concept_obj.get('inadmissible_reason_sl') or 'Tipologija po aktivnih prostorskih aktih ni dopustna.'}"
+        )
+        perm_opts = gen_b.get("permissible_concepts") or []
+        if perm_opts:
+            st.info(f"Izberite eno od dopustnih zasnov za to območje: **{', '.join(perm_opts)}**.")
+        return concept_key, cur_eval, active_lod
+
     if not compact:
         s_col, h_col, x_col = st.columns([1.4, 1.2, 1.2])
         with s_col:
@@ -2824,19 +2854,138 @@ def _render_ws5_upload_parcel_panel() -> dict[str, Any] | None:
     return site_info
 
 
+def _render_polygon_intersection_panel(isect: dict[str, Any], app_mode: str) -> None:
+    """Render mutually exclusive 4-category vector intersection breakdown bar + table (0% double-counting)."""
+    st.markdown("#### 📐 Vektorski presek izbranega območja z dopustnostjo (EPSG:3794)")
+    st.caption(
+        f"Celotna površina izbranega območja: **{isect['total_area_m2']:,.1f} m²** "
+        f"(**{isect['total_area_ha']:.3f} ha**) · Medsebojno izključujoča razdelitev (vsota = 100 %)."
+    )
+    bar_segs = []
+    for row in isect["breakdown_rows"]:
+        pct = float(row["Delež [%]"])
+        if pct >= 0.4:
+            bar_segs.append(
+                f'<div style="width:{pct:.2f}%;background:{row["hex"]};height:14px;" '
+                f'title="{row["Kategorija"]}: {row["Površina [ha]"]:.3f} ha ({pct:.1f} %)"></div>'
+            )
+    st.markdown(
+        '<div style="display:flex;width:100%;border-radius:999px;overflow:hidden;border:1px solid #CBD5E1;margin-bottom:0.55rem;">'
+        + "".join(bar_segs)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+    disp_df = pd.DataFrame(
+        [
+            {
+                "Kategorija": r["Kategorija"],
+                "Površina [m²]": r["Površina [m²]"],
+                "Površina [ha]": r["Površina [ha]"],
+                "Delež [%]": r["Delež [%]"],
+                "Razlog / opis": r["Razlog / opis"],
+            }
+            for r in isect["breakdown_rows"]
+        ]
+    )
+    st.dataframe(disp_df, use_container_width=True, hide_index=True)
+    if app_mode == "compliant" and isect.get("is_partial_zelena"):
+        st.info(
+            f"🎯 **Vektorski izrez (Način 1):** 3D naselje se generira **izključno** znotraj dopustnega (ZELENEGA) dela "
+            f"območja (**{isect['buildable_zelena_area_m2']:,.0f} m² / {isect['buildable_zelena_area_ha']:.3f} ha**, "
+            f"tj. {isect['zelena_pct']:.1f} % izvirnega poligona)."
+        )
+    if isect.get("small_or_awkward_warning_sl"):
+        st.warning(f"⚠️ {isect['small_or_awkward_warning_sl']}")
+
+
+def _render_active_pip_panel(pip_rule: dict[str, Any] | None, app_mode: str) -> None:
+    """Render concise card showing active EUP/OPN spatial implementation conditions (PIP)."""
+    if not isinstance(pip_rule, dict):
+        return
+    pip = pip_rule.get("pip") or {}
+    verified = bool(pip_rule.get("verified"))
+    has_opn = bool(pip_rule.get("has_official_opn"))
+    pnrp = str(pip_rule.get("pnrp_code") or "Ni podatka")
+    eup = str(pip_rule.get("eup_code") or "—")
+    act_t = str(pip_rule.get("act_type") or "OPN")
+    al_t = ", ".join(pip_rule.get("allowed_typologies") or []) or "Brez (nedopustno)"
+    ver_pill = (
+        '<span style="padding:2px 8px;border-radius:999px;background:#ECFDF5;color:#065F46;border:1px solid #A7F3D0;font-size:11.5px;font-weight:700;">🟢 Verificiran občinski PIP</span>'
+        if verified
+        else (
+            '<span style="padding:2px 8px;border-radius:999px;background:#FEFCE8;color:#854D0E;border:1px solid #FDE68A;font-size:11.5px;font-weight:700;">🟡 Splošna pravila PNRP (občinski PIP nepreverjen)</span>'
+            if has_opn
+            else '<span style="padding:2px 8px;border-radius:999px;background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;font-size:11.5px;font-weight:700;">⚪ Uradni OPN ni naložen</span>'
+        )
+    )
+    items = []
+    if pip.get("max_floors") is not None:
+        items.append(f"<b>Max etaže:</b> {pip['max_floors']}")
+    if pip.get("max_height_m") is not None:
+        items.append(f"<b>Max višina:</b> {pip['max_height_m']} m")
+    if pip.get("max_fz") is not None:
+        items.append(f"<b>Max FZ:</b> {pip['max_fz']}")
+    if pip.get("max_fi") is not None:
+        items.append(f"<b>Max FI:</b> {pip['max_fi']}")
+    if pip.get("min_green_pct") is not None:
+        items.append(f"<b>Min FZP:</b> {pip['min_green_pct']:.0f} %")
+    if pip.get("min_setback_m") is not None:
+        items.append(f"<b>Odmik meja:</b> ≥{pip['min_setback_m']} m")
+    if pip.get("min_spacing_m") is not None:
+        items.append(f"<b>Razmik stavb:</b> ≥{pip['min_spacing_m']} m")
+    if pip.get("min_parcel_m2") is not None:
+        items.append(f"<b>Min parcela:</b> {pip['min_parcel_m2']:.0f} m²")
+    if pip.get("parking_per_unit") is not None:
+        items.append(f"<b>Parkirišča:</b> ≥{pip['parking_per_unit']} PM/stan.")
+    pip_line = " · ".join(items) if items else "Ni evidentiranih številčnih PIP omejitev."
+    mode_txt = "V Načinu 1 se PIP meje samodejno upoštevajo (uporabnik lahko določi le strožje pogoje)." if app_mode == "compliant" else "V Načinu 2 so PIP prikazani le informativno (raziskovalni scenarij)."
+    st.markdown(
+        f'<div style="padding:0.65rem 0.9rem;border-radius:10px;background:#F8FAFC;border:1px solid #CBD5E1;margin:0.4rem 0 0.65rem 0;font-size:0.84rem;color:#334155;">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:4px;">'
+        f'<div><b>📜 Aktivni prostorski izvedbeni pogoji (PIP):</b> {act_t} · PNRP <code>{pnrp}</code> · EUP <code>{eup}</code> · Dopustne tipologije: <b>{al_t}</b></div>'
+        f'{ver_pill}</div>'
+        f'<div style="margin-bottom:3px;">{pip_line}</div>'
+        f'<div style="font-size:0.78rem;color:#64748B;">{mode_txt} Vir: {pip_rule.get("article_ref") or "—"}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
 @st.fragment
 def _render_workspace_5_studio(
     bundle: dict[str, Any],
     mcda_res: dict[str, Any] | None,
     opn_res: dict[str, Any] | None,
 ) -> None:
-    """Full Interactive Workspace 5: 3-Mode Site Picker + Parametric Settlement Controls + 3D Studio + Cross-Section & Solar Curve."""
+    """Full Interactive Workspace 5: 3-Mode Site Picker + Vector Intersection + PIP Enforcement + 3D Studio + Compliance Audit."""
     _cur_mode_ws5 = st.session_state.get("app_mode", "compliant")
     _render_active_mode_badge(
-        "Avtomatska izbira območja uporablja samo pravno dopustne (ZELENE) MCDA kandidate."
+        "Avtomatska izbira in narisani poligoni se vektorsko sekajo z dopustnostjo (ZELENA) in PIP pogoji."
         if _cur_mode_ws5 == "compliant"
-        else "Raziskovalna 3D zasnova na izbranem območju (neodvisno od OPN)."
+        else "Raziskovalna hipotetična 3D zasnova (tudi izven veljavnega OPN)."
     )
+    if _cur_mode_ws5 == "evaluate_opn":
+        st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
+
+    # Apply pending 1-click PIP adaptation BEFORE rendering parameter widgets
+    if "_adapt_ws5_to_pip" in st.session_state:
+        _ad = st.session_state.pop("_adapt_ws5_to_pip") or {}
+        if "floors_override" in _ad:
+            st.session_state["ws5_floors_override"] = _ad["floors_override"]
+            st.session_state["ws5_floors_sel"] = _ad["floors_override"]
+        if "min_building_spacing_m" in _ad:
+            st.session_state["ws5_min_spacing_m"] = float(_ad["min_building_spacing_m"])
+            st.session_state["ws5_spacing_sl"] = float(_ad["min_building_spacing_m"])
+        if "min_boundary_setback_m" in _ad:
+            st.session_state["ws5_min_setback_m"] = float(_ad["min_boundary_setback_m"])
+            st.session_state["ws5_setback_sl"] = float(_ad["min_boundary_setback_m"])
+        if "parking_per_unit" in _ad:
+            st.session_state["ws5_parking_per_unit"] = float(_ad["parking_per_unit"])
+            st.session_state["ws5_park_sl"] = float(_ad["parking_per_unit"])
+        if "min_green_pct" in _ad:
+            st.session_state["ws5_min_green_pct"] = int(round(float(_ad["min_green_pct"])))
+            st.session_state["ws5_green_sl"] = int(round(float(_ad["min_green_pct"])))
+
     mode_labels = {
         "mcda": "🎯 Avtomatsko MCDA območje (Top 5)",
         "draw": "✏️ Ročno nariši območje na karti",
@@ -2856,6 +3005,8 @@ def _render_workspace_5_studio(
     site_info: dict[str, Any] | None = None
     is_custom_poly = False
     site_sig = "center"
+    poly_isect: dict[str, Any] | None = None
+    active_pip_rule: dict[str, Any] | None = None
 
     if site_mode == "mcda":
         cands = (mcda_res or {}).get("candidate_sites") or []
@@ -2903,6 +3054,57 @@ def _render_workspace_5_studio(
         if site_info is None:
             return
         site_sig = f"up_{site_info['area_m2']:.0f}_{site_info['centroid_d96'][0]:.0f}_{site_info['centroid_d96'][1]:.0f}"
+
+    # EXACT VECTOR INTERSECTION for drawn polygons & imported cadastral parcels (EPSG:3794)
+    if is_custom_poly and site_info is not None and site_info.get("polygon_d96") is not None:
+        _active_typo_ws5 = str(st.session_state.get("building_typology", "A"))
+        if _cur_mode_ws5 == "compliant":
+            _t_pick = st.pills(
+                "Tipologija za presojo dopustnosti izbranega poligona (Način 1)",
+                options=["A", "B", "C"],
+                default=_active_typo_ws5 if _active_typo_ws5 in ("A", "B", "C") else "A",
+                format_func=lambda k: BUILDING_TYPOLOGY_SPECS[k]["label_sl"],
+                key="ws5_custom_poly_typo_pills",
+            )
+            if _t_pick is not None:
+                _active_typo_ws5 = _t_pick
+                st.session_state["building_typology"] = _t_pick
+
+        poly_isect = intersect_polygon_with_permissibility(
+            site_info["polygon_d96"],
+            bundle,
+            building_typology=_active_typo_ws5,
+            opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+            min_setback_m=float(st.session_state.get("ws5_min_setback_m", 4.0)),
+        )
+        active_pip_rule = poly_isect.get("active_pip_rule")
+        _render_polygon_intersection_panel(poly_isect, _cur_mode_ws5)
+
+        if _cur_mode_ws5 == "compliant":
+            if not poly_isect["can_generate_mode1"]:
+                st.error(f"🚫 {poly_isect['block_reason_sl']}")
+                return
+            # Clip 3D generation STRICTLY to the exact ZELENA intersection polygon!
+            zelena_site = build_site_info_from_polygon(
+                poly_isect["buildable_zelena_poly_d96"],
+                label=f"{site_info.get('label', 'Območje')} (ZELENI vektorski presek)",
+                is_d96=True,
+                rank=int(site_info.get("rank", 0)),
+            )
+            if zelena_site is None:
+                st.error(f"🚫 {poly_isect['block_reason_sl'] or 'Preostali ZELENI del območja ni primeren za gradnjo.'}")
+                return
+            site_info = zelena_site
+            site_sig = f"{site_sig}_zel_{site_info['area_m2']:.0f}_{_active_typo_ws5}"
+
+    # Resolve active EUP/OPN PIP rule for MCDA candidate sites (if not already resolved from vector intersection)
+    if active_pip_rule is None and site_info is not None and site_info.get("polygon_d96") is not None:
+        active_pip_rule = resolve_site_pip_rule(
+            site_info["polygon_d96"],
+            bundle,
+            opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+        )
+    _render_active_pip_panel(active_pip_rule, _cur_mode_ws5)
 
     # Parametric Urban Design Controls Panel
     with st.expander("⚙️ Parametri zasnove naselja (stanovanja, etažnost, odmiki, parkirišča, FZP)", expanded=True):
@@ -2952,7 +3154,7 @@ def _render_workspace_5_studio(
                 st.session_state["ws5_core_area_ha"] = float(max_site_area_ha)
             else:
                 max_site_area_ha = float(site_info.get("area_ha", 2.5))
-                st.metric("Površina izbrane parcele", f"{max_site_area_ha:.2f} ha", help="Uporabljen je natančen narisan/uvožen poligon.")
+                st.metric("Površina dopustne parcele", f"{max_site_area_ha:.2f} ha", help="Uporabljen je natančen vektorski poligon.")
 
         q1, q2, q3, q4 = st.columns(4)
         with q1:
@@ -3014,10 +3216,38 @@ def _render_workspace_5_studio(
         min_green_pct=float(min_green_pct),
         pad_strategy=str(pad_strategy),
         is_custom_polygon=bool(is_custom_poly),
+        app_mode=_cur_mode_ws5,
+        pip_rule=active_pip_rule,
+        enforce_pip_limits=(_cur_mode_ws5 == "compliant"),
     )
 
+    # Check user parameters against active PIP limits & offer 1-click adaptation button in Mode 1
+    pip_check = check_pip_parameter_conflicts(design_params, active_pip_rule, app_mode=_cur_mode_ws5)
+    if pip_check["has_conflicts"]:
+        conf_lines = "\n".join(f"- **{c['label_sl']}:** {c['message_sl']}" for c in pip_check["conflicts"])
+        if _cur_mode_ws5 == "compliant":
+            st.warning(
+                f"⚠️ **Opozorilo glede prostorskih izvedbenih pogojev (PIP):**\n{conf_lines}\n\n"
+                "V **Načinu 1** 3D model samodejno upošteva najvišje dovoljene PIP omejitve (uporabnik lahko določi le strožje pogoje)."
+            )
+            if st.button("🔧 Prilagodi parametre dovoljenim PIP mejam", type="secondary", key=f"ws5_adapt_pip_{site_sig}"):
+                ad_p = pip_check["adapted_params"]
+                st.session_state["_adapt_ws5_to_pip"] = {
+                    "floors_override": ad_p.floors_override,
+                    "min_building_spacing_m": ad_p.min_building_spacing_m,
+                    "min_boundary_setback_m": ad_p.min_boundary_setback_m,
+                    "parking_per_unit": ad_p.parking_per_unit,
+                    "min_green_pct": ad_p.min_green_pct,
+                }
+                st.rerun(scope="fragment")
+        else:
+            st.info(
+                f"ℹ️ **Odstopanje od evidentiranih PIP (dovoljeno v Načinu 2 — raziskovalni scenarij):**\n{conf_lines}"
+            )
+
+    _pip_sig = f"{(active_pip_rule or {}).get('pnrp_code', 'none')}_{int(bool((active_pip_rule or {}).get('verified')))}"
     params_sig = (
-        f"u{design_params.target_units}_a{design_params.max_site_area_ha:.1f}_fl{design_params.floors_override}_"
+        f"m{_cur_mode_ws5}_p{_pip_sig}_u{design_params.target_units}_a{design_params.max_site_area_ha:.1f}_fl{design_params.floors_override}_"
         f"sp{design_params.min_building_spacing_m:.1f}_sb{design_params.min_boundary_setback_m:.1f}_"
         f"pk{design_params.parking_per_unit:.1f}_ug{int(design_params.underground_parking_for_blocks)}_"
         f"gr{design_params.min_green_pct:.0f}_ps{design_params.pad_strategy}"
@@ -3033,6 +3263,8 @@ def _render_workspace_5_studio(
             bundle,
             params=design_params,
             mcda_result=mcda_res,
+            app_mode=_cur_mode_ws5,
+            pip_rule=active_pip_rule,
         )
         eval_b = evaluate_settlement_concepts(gen_b, bundle, season="winter", hour=12.0)
         # Keep cache bounded so RAM stays tiny on Streamlit Cloud
@@ -3136,6 +3368,70 @@ def _render_workspace_5_studio(
         if active_topo["issues_table"]:
             st.markdown("##### Tabela topoloških napak")
             st.dataframe(pd.DataFrame(active_topo["issues_table"]), use_container_width=True, hide_index=True)
+
+    # -----------------------------------------------------------------------
+    # Post-Generation Regulatory & Geometric Compliance Audit Table
+    # -----------------------------------------------------------------------
+    st.markdown("#### 📋 Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)")
+    comp_audit = run_compliance_audit(
+        concept_obj,
+        site_info,
+        bundle,
+        design_params,
+        pip_rule=active_pip_rule,
+        polygon_intersection=poly_isect,
+        topology_report=active_topo,
+        app_mode=_cur_mode_ws5,
+    )
+    if _cur_mode_ws5 == "evaluate_opn":
+        st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
+    elif comp_audit["fail_count"] > 0:
+        st.error(
+            f"🔴 **Zasnova NI skladna ({comp_audit['fail_count']} neizpolnjenih pogojev)** · "
+            f"Izpolnjeno: {comp_audit['pass_count']} · Pogojno: {comp_audit['conditional_count']} · "
+            f"Ni bilo mogoče preveriti: {comp_audit['unverified_count']}."
+        )
+    elif comp_audit["is_compliant"]:
+        st.success(
+            f"🟢 **Vsi preverjeni pogoji so izpolnjeni ({comp_audit['pass_count']}/{comp_audit['total_checks']})** "
+            f"(informativna prostorska preveritev)."
+        )
+    else:
+        st.warning(
+            f"🟡 **{comp_audit['overall_status']}** · "
+            f"Izpolnjeno: {comp_audit['pass_count']} · Pogojno: {comp_audit['conditional_count']} · "
+            f"Ni bilo mogoče preveriti: {comp_audit['unverified_count']} · Neizpolnjeno: {comp_audit['fail_count']}."
+        )
+
+    def _style_compliance_status(val: Any) -> str:
+        sp = COMPLIANCE_STATUS_SPECS.get(str(val))
+        if sp:
+            return f"background-color: {sp['bg']}; color: {sp['fg']}; font-weight: 700;"
+        return ""
+
+    audit_df = comp_audit["audit_df"]
+    try:
+        st.dataframe(
+            audit_df.style.map(_style_compliance_status, subset=["Rezultat preverjanja"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+    except Exception:
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+
+    _slug_ca = bundle["master_grid"]["municipality_key"] or "slovenija"
+    ca_c1, ca_c2 = st.columns([1.4, 2.6])
+    with ca_c1:
+        st.download_button(
+            "💾 Prenesi tabelo skladnosti (.csv)",
+            data=audit_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"geonaselje_skladnost_{active_concept}_{_slug_ca}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key=f"ws5_dl_compliance_csv_{topo_key}",
+        )
+    with ca_c2:
+        st.caption(f"ℹ️ {comp_audit['disclaimer_sl']}")
 
     # -----------------------------------------------------------------------
     # Interactive Semantic Building Inspector (Click Footprint + Selectbox)
@@ -3360,6 +3656,8 @@ def _render_workspace_5_studio(
     # Complete Seminar / Thesis Export Bar + Validated CityJSON v2.0 (EPSG:3794)
     # -----------------------------------------------------------------------
     st.markdown("#### 💾 Izvoz 3D modela (CityJSON v2.0, GeoJSON) in celovitega tehničnega poročila")
+    if _cur_mode_ws5 == "evaluate_opn":
+        st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
     slug = bundle["master_grid"]["municipality_key"] or "slovenija"
 
     # Build & structurally validate CityJSON v2.0 for active concept + active LoD
@@ -3437,6 +3735,8 @@ def _render_workspace_5_studio(
             topology_report=active_topo,
             benchmark_result=bench_res if len(cands_for_bench) >= 2 else None,
             cityjson_validation=cj_val,
+            compliance_audit=comp_audit,
+            app_mode=_cur_mode_ws5,
             lod_level=active_lod,
         ).encode("utf-8")
         st.download_button(
@@ -3551,7 +3851,7 @@ with st.sidebar:
     if sb_mode_sel is not None and sb_mode_sel != st.session_state.get("app_mode"):
         _switch_app_mode(sb_mode_sel)
     _sb_ms = APP_MODE_SPECS[st.session_state.get("app_mode", "compliant")]
-    st.caption(_sb_ms["description_sl"])
+    st.caption(_sb_ms["desc_sl"])
     st.divider()
 
     # ONE clean, unambiguous 2-mode selector: Municipality Polygon vs. Place Radius
@@ -3874,7 +4174,7 @@ with _mode_col2:
     st.markdown(
         f"<div style='padding:6px 12px;border-radius:10px;background:{_cur_ms['badge_bg']};"
         f"border:1px solid {_cur_ms['badge_border']};color:{_cur_ms['badge_fg']};"
-        f"font-size:12.5px;line-height:1.4;'><strong>{_cur_ms['short_sl']}:</strong> {_cur_ms['description_sl']}</div>",
+        f"font-size:12.5px;line-height:1.4;'><strong>{_cur_ms['short_sl']}:</strong> {_cur_ms['desc_sl']}</div>",
         unsafe_allow_html=True,
     )
 

@@ -38,10 +38,10 @@ import pyogrio
 import requests
 import xarray as xr
 from pyproj import CRS, Transformer
-from rasterio.features import rasterize
+from rasterio.features import rasterize, shapes as rasterio_shapes
 from scipy.ndimage import label as ndimage_label
-from shapely.geometry import mapping
-from shapely.ops import transform as shapely_transform
+from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape
+from shapely.ops import transform as shapely_transform, unary_union
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
 from mcda_primernost import SUITABILITY_CLASSES
@@ -1652,6 +1652,770 @@ def build_permissibility_map(
 
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     return fmap
+
+
+# ---------------------------------------------------------------------------
+# Exact Vector Polygon Intersection (EPSG:3794) for Drawn Polygons & Parcels
+# ---------------------------------------------------------------------------
+def _clean_polygonal(geom: Any) -> Polygon | MultiPolygon | None:
+    """Return a valid Polygon/MultiPolygon with area > 1e-3 m², or None."""
+    if geom is None or getattr(geom, "is_empty", True):
+        return None
+    try:
+        g = geom if geom.is_valid else geom.buffer(0)
+        if g is None or g.is_empty:
+            return None
+        if g.geom_type == "GeometryCollection":
+            polys = [p for p in g.geoms if p.geom_type in ("Polygon", "MultiPolygon") and not p.is_empty]
+            if not polys:
+                return None
+            g = unary_union(polys)
+            if not g.is_valid:
+                g = g.buffer(0)
+        if g.geom_type not in ("Polygon", "MultiPolygon") or float(g.area) < 1e-3:
+            return None
+        return g
+    except Exception:
+        return None
+
+
+def _union_clipped(geoms: list[Any], clip_poly: Polygon | MultiPolygon) -> Polygon | MultiPolygon | None:
+    """Union a list of geometries and clip strictly to ``clip_poly`` in EPSG:3794."""
+    cleaned = []
+    for g in geoms:
+        cg = _clean_polygonal(g)
+        if cg is not None and cg.intersects(clip_poly):
+            try:
+                inter = _clean_polygonal(cg.intersection(clip_poly))
+                if inter is not None:
+                    cleaned.append(inter)
+            except Exception:
+                continue
+    if not cleaned:
+        return None
+    try:
+        return _clean_polygonal(unary_union(cleaned))
+    except Exception:
+        return cleaned[0]
+
+
+def _polygonize_mask_clipped(
+    mask: np.ndarray,
+    transform: Any,
+    clip_poly: Polygon | MultiPolygon,
+) -> Polygon | MultiPolygon | None:
+    """Polygonize a boolean raster mask in EPSG:3794 and clip strictly to ``clip_poly``."""
+    if mask is None or not np.any(mask):
+        return None
+    try:
+        u8 = np.asarray(mask, dtype=np.uint8)
+        polys = []
+        for gj, val in rasterio_shapes(u8, mask=(u8 > 0), transform=transform):
+            if int(val) > 0:
+                p = _clean_polygonal(shape(gj))
+                if p is not None and p.intersects(clip_poly):
+                    inter = _clean_polygonal(p.intersection(clip_poly))
+                    if inter is not None:
+                        polys.append(inter)
+        if not polys:
+            return None
+        return _clean_polygonal(unary_union(polys))
+    except Exception:
+        return None
+
+
+def _collect_vector_constraint_geoms(
+    user_poly_d96: Polygon | MultiPolygon,
+    spatial_bundle: dict[str, Any],
+) -> tuple[Polygon | MultiPolygon | None, Polygon | MultiPolygon | None, list[str], list[str]]:
+    """Extract exact vector (or clipped-raster fallback) prohibition and conditional constraint geometries in EPSG:3794.
+
+    Uses exact vector geometries (OSM buildings, roads/railways with category-dependent protection corridors)
+    whenever available so coarse 10–20 m raster pixels do NOT let buildings spill across forbidden lines.
+    """
+    mg = spatial_bundle["master_grid"]
+    tf = mg["transform"]
+    rasters = spatial_bundle.get("rasters") or {}
+    vectors = spatial_bundle.get("vectors") or {}
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+    search_box = user_poly_d96.buffer(60.0)
+
+    prohib_geoms: list[Any] = []
+    cond_geoms: list[Any] = []
+    prohib_reasons: list[str] = []
+    cond_reasons: list[str] = []
+
+    # 1. Existing buildings — prefer exact OSM vector footprints over raster pixels
+    osm_bldgs = vectors.get("buildings") or []
+    vec_bldg_hits: list[Any] = []
+    for b in osm_bldgs:
+        ring = b.get("polygon_wgs84")
+        if not ring or len(ring) < 3:
+            continue
+        try:
+            bp = Polygon([to_d96(float(pt[0]), float(pt[1])) for pt in ring])
+            bp = _clean_polygonal(bp)
+            if bp is not None and bp.intersects(user_poly_d96):
+                vec_bldg_hits.append(bp.buffer(0.5))
+        except Exception:
+            continue
+    if vec_bldg_hits:
+        u_bldg = _union_clipped(vec_bldg_hits, user_poly_d96)
+        if u_bldg is not None:
+            prohib_geoms.append(u_bldg)
+            prohib_reasons.append(f"Obstoječe stavbe (vektorski OSM, {len(vec_bldg_hits)} obj.)")
+    else:
+        b_da = rasters.get("existing_buildings_mask")
+        if b_da is None:
+            b_da = rasters.get("builtup_mask")
+        if b_da is not None:
+            b_poly = _polygonize_mask_clipped(np.asarray(b_da.values) > 0.5, tf, user_poly_d96)
+            if b_poly is not None:
+                prohib_geoms.append(b_poly)
+                prohib_reasons.append("Obstoječa pozidava (rastrski sloj)")
+
+    # 2. Roads & railways — exact vector carriageway + category-dependent protection corridor
+    _corr_widths = {
+        "motorway": (6.0, 40.0),
+        "motorway_link": (5.0, 35.0),
+        "trunk": (5.5, 35.0),
+        "trunk_link": (4.5, 25.0),
+        "primary": (4.5, 25.0),
+        "primary_link": (4.0, 20.0),
+        "secondary": (4.0, 15.0),
+        "secondary_link": (3.5, 12.0),
+        "tertiary": (3.5, 10.0),
+        "residential": (3.0, 5.0),
+        "unclassified": (3.0, 5.0),
+        "rail": (4.0, 15.0),
+        "railway": (4.0, 15.0),
+    }
+    osm_roads = vectors.get("roads") or []
+    vec_cw_hits: list[Any] = []
+    vec_corr_hits: list[Any] = []
+    for rd in osm_roads:
+        coords = rd.get("coords_wgs84") or rd.get("coords") or []
+        if len(coords) < 2:
+            continue
+        try:
+            pts_d96 = [to_d96(float(pt[0]), float(pt[1])) for pt in coords]
+            ls = LineString(pts_d96)
+            if ls.is_empty or not ls.intersects(search_box):
+                continue
+            hw = str(rd.get("highway") or rd.get("railway") or "residential").lower()
+            cw_w, cor_w = _corr_widths.get(hw, (3.0, 5.0))
+            cw_g = ls.buffer(cw_w)
+            if cw_g.intersects(user_poly_d96):
+                vec_cw_hits.append(cw_g)
+            cor_g = ls.buffer(cor_w)
+            if cor_g.intersects(user_poly_d96):
+                vec_corr_hits.append(cor_g)
+        except Exception:
+            continue
+    if vec_cw_hits:
+        u_cw = _union_clipped(vec_cw_hits, user_poly_d96)
+        if u_cw is not None:
+            prohib_geoms.append(u_cw)
+            prohib_reasons.append("Vozišča cest / železniški tir")
+    elif "roads_carriageway_mask" in rasters:
+        cw_p = _polygonize_mask_clipped(np.asarray(rasters["roads_carriageway_mask"].values) > 0.5, tf, user_poly_d96)
+        if cw_p is not None:
+            prohib_geoms.append(cw_p)
+            prohib_reasons.append("Vozišča cest / železniški tir")
+
+    if vec_corr_hits:
+        u_cor = _union_clipped(vec_corr_hits, user_poly_d96)
+        if u_cor is not None:
+            cond_geoms.append(u_cor)
+            cond_reasons.append("Kategorizirani varovalni pas cest / železnic (potrebno soglasje upravljavca)")
+    elif "transport_corridor_mask" in rasters:
+        cor_p = _polygonize_mask_clipped(np.asarray(rasters["transport_corridor_mask"].values) > 0.5, tf, user_poly_d96)
+        if cor_p is not None:
+            cond_geoms.append(cor_p)
+            cond_reasons.append("Kategorizirani varovalni pas cest / železnic")
+
+    # 3. Waterbodies (prohibition) & informative riparian belt (conditional)
+    if "water_mask" in rasters:
+        w_poly = _polygonize_mask_clipped(np.asarray(rasters["water_mask"].values) > 0.5, tf, user_poly_d96)
+        if w_poly is not None:
+            prohib_geoms.append(w_poly)
+            prohib_reasons.append("Vodne površine / vodotoki")
+    if "dist_water_m" in rasters:
+        dw = np.asarray(rasters["dist_water_m"].values, dtype=np.float32)
+        wm = np.asarray(rasters["water_mask"].values) > 0.5 if "water_mask" in rasters else np.zeros_like(dw, dtype=bool)
+        rip_m = (~wm) & np.isfinite(dw) & (dw <= 15.0)
+        rip_poly = _polygonize_mask_clipped(rip_m, tf, user_poly_d96)
+        if rip_poly is not None:
+            cond_geoms.append(rip_poly)
+            cond_reasons.append("Priobalni pas ob vodotoku (orientacijski pregled; potrebno vodno soglasje DRSV)")
+
+    # 4. Flood & Landslide hazards (official = hard prohibition on high; informative proxy = conditional)
+    flood_is_off = bool(spatial_bundle.get("flood_is_official")) or (
+        "uradni" in str(spatial_bundle.get("flood_provenance") or "").lower()
+    )
+    if "flood_hazard_score" in rasters:
+        fl = np.asarray(rasters["flood_hazard_score"].values, dtype=np.float32)
+        if fl.size and float(np.nanmax(np.nan_to_num(fl, nan=0.0))) <= 1.05:
+            fl = fl * 100.0
+        fl_hi = np.nan_to_num(fl, nan=0.0) >= 65.0
+        fl_med = (np.nan_to_num(fl, nan=0.0) >= 35.0) & (~fl_hi)
+        if flood_is_off:
+            p_fl = _polygonize_mask_clipped(fl_hi, tf, user_poly_d96)
+            if p_fl is not None:
+                prohib_geoms.append(p_fl)
+                prohib_reasons.append("Visoka poplavna ogroženost (uradni DRSV)")
+            p_flm = _polygonize_mask_clipped(fl_med, tf, user_poly_d96)
+            if p_flm is not None:
+                cond_geoms.append(p_flm)
+                cond_reasons.append("Srednja/nizka poplavna ogroženost (uradni DRSV — potrebni omilitveni ukrepi)")
+        else:
+            p_fl_p = _polygonize_mask_clipped(fl_hi | fl_med, tf, user_poly_d96)
+            if p_fl_p is not None:
+                cond_geoms.append(p_fl_p)
+                cond_reasons.append("Informativno poplavno tveganje (model DEM + vodotoki; uradni DRSV ni naložen)")
+
+    land_is_off = bool(spatial_bundle.get("landslide_is_official")) or (
+        "uradni" in str(spatial_bundle.get("landslide_provenance") or "").lower()
+    )
+    if "landslide_hazard_score" in rasters:
+        ls = np.asarray(rasters["landslide_hazard_score"].values, dtype=np.float32)
+        if ls.size and float(np.nanmax(np.nan_to_num(ls, nan=0.0))) <= 1.05:
+            ls = ls * 100.0
+        ls_hi = np.nan_to_num(ls, nan=0.0) >= 65.0
+        ls_med = (np.nan_to_num(ls, nan=0.0) >= 35.0) & (~ls_hi)
+        if land_is_off:
+            p_ls = _polygonize_mask_clipped(ls_hi, tf, user_poly_d96)
+            if p_ls is not None:
+                prohib_geoms.append(p_ls)
+                prohib_reasons.append("Visoka plazljivost (uradni GeoZS)")
+            p_lsm = _polygonize_mask_clipped(ls_med, tf, user_poly_d96)
+            if p_lsm is not None:
+                cond_geoms.append(p_lsm)
+                cond_reasons.append("Srednja plazljivost (uradni GeoZS — potrebna geotehnična presoja)")
+        else:
+            p_ls_p = _polygonize_mask_clipped(ls_hi, tf, user_poly_d96)
+            if p_ls_p is not None:
+                cond_geoms.append(p_ls_p)
+                cond_reasons.append("Strmo pobočje / modelna plazljivost (uradni GeoZS ni naložen)")
+
+    # 5. Optional official legal regime layers (DPN = prohib; VVO/Natura2000/Culture/Utilities = cond)
+    lr_dict = spatial_bundle.get("legal_regimes") or {}
+    _lr_labels = {
+        "dpn": ("Območje DPN (državni prostorski načrt)", True),
+        "vvo": ("Vodovarstveno območje (VVO — potrebni pogoji/soglasje)", False),
+        "natura2000": ("Natura 2000 (potrebna presoja sprejemljivosti ZRSVN)", False),
+        "nature_protected": ("Zavarovano območje / naravna vrednota (soglasje ZRSVN)", False),
+        "cultural_heritage": ("Kulturna dediščina (pogoji in soglasje ZVKDS)", False),
+        "utility_corridors": ("Varovalni koridorji energetskih/komunalnih vodov", False),
+        "other_regimes": ("Drugi evidentirani pravni režimi", False),
+    }
+    for lr_key, (lr_lbl, is_prohib) in _lr_labels.items():
+        ent = lr_dict.get(lr_key) or {}
+        if ent.get("available") and ent.get("mask") is not None:
+            lr_poly = _polygonize_mask_clipped(np.asarray(ent["mask"], dtype=bool), tf, user_poly_d96)
+            if lr_poly is not None:
+                if is_prohib:
+                    prohib_geoms.append(lr_poly)
+                    prohib_reasons.append(lr_lbl)
+                else:
+                    cond_geoms.append(lr_poly)
+                    cond_reasons.append(lr_lbl)
+
+    return (
+        _union_clipped(prohib_geoms, user_poly_d96),
+        _union_clipped(cond_geoms, user_poly_d96),
+        prohib_reasons,
+        cond_reasons,
+    )
+
+
+def resolve_site_pip_rule(
+    site_poly_d96: Polygon | MultiPolygon,
+    spatial_bundle: dict[str, Any],
+    *,
+    opn_gdf: gpd.GeoDataFrame | None = None,
+    pip_rules: list[dict[str, Any]] | None = None,
+    include_mixed_cu: bool = True,
+) -> dict[str, Any]:
+    """Resolve the dominant official EUP/PNRP PIP rule for any EPSG:3794 site polygon (MCDA candidate or custom parcel)."""
+    mg = spatial_bundle["master_grid"]
+    muni_name = str(mg.get("municipality_label") or "")
+    rules_db = pip_rules if pip_rules is not None else load_pip_rules()
+    eff_opn_gdf, opn_prov = _resolve_official_opn_only(spatial_bundle, opn_gdf=opn_gdf)
+
+    if eff_opn_gdf is None or eff_opn_gdf.empty:
+        return {
+            "has_official_opn": False,
+            "municipality": muni_name or "*",
+            "act_type": "OPN",
+            "act_name": "Uradni OPN ni naložen",
+            "eup_code": None,
+            "pnrp_code": "NEZNANO",
+            "allowed_typologies": [],
+            "oppn_required": False,
+            "conditions_before_oppn": None,
+            "pip": {},
+            "special_conditions": "Uradni občinski OPN ni naložen — veljavnih prostorskih izvedbenih pogojev (PIP) ni bilo mogoče preveriti.",
+            "source_url": "https://pis.eprostor.gov.si/pis/prenos-podatkov",
+            "article_ref": "Manjkajoči uradni OPN",
+            "valid_from_date": None,
+            "verified": False,
+            "opn_provenance": opn_prov,
+        }
+
+    work = eff_opn_gdf.copy()
+    if work.crs is None:
+        work = work.set_crs(EPSG_D96TM)
+    elif str(work.crs).upper() != EPSG_D96TM:
+        work = work.to_crs(EPSG_D96TM)
+    work = work[work.geometry.notnull() & (~work.geometry.is_empty)].copy()
+
+    nrp_col = _detect_nrp_column(work)
+    eup_col = _detect_optional_col(work, EUP_COLUMN_CANDIDATES)
+    oppn_col = _detect_optional_col(work, OPPN_COLUMN_CANDIDATES)
+
+    best_area = -1.0
+    best_rule: dict[str, Any] | None = None
+    best_res_area = -1.0
+    best_res_rule: dict[str, Any] | None = None
+    allowed_union: set[str] = set()
+
+    for _, row in work.iterrows():
+        g = _clean_polygonal(row.geometry)
+        if g is None or not g.intersects(site_poly_d96):
+            continue
+        inter = _clean_polygonal(g.intersection(site_poly_d96))
+        if inter is None:
+            continue
+        ia = float(inter.area)
+        raw_code = row[nrp_col] if nrp_col else ""
+        clean_code, grp = classify_nrp_code(raw_code, include_mixed_cu=include_mixed_cu)
+        eup_val = (
+            str(row[eup_col]).strip()
+            if (eup_col and row[eup_col] is not None and str(row[eup_col]).strip().lower() not in ("", "nan", "none"))
+            else None
+        )
+        act_val = (
+            str(row[oppn_col]).strip()
+            if (oppn_col and row[oppn_col] is not None and str(row[oppn_col]).strip().lower() not in ("", "nan", "none"))
+            else None
+        )
+        rule = resolve_pip_rule(
+            clean_code,
+            municipality=muni_name,
+            eup_code=eup_val,
+            act_hint=act_val,
+            rules=rules_db,
+        )
+        rule["has_official_opn"] = True
+        rule["pnrp_code"] = clean_code
+        rule["eup_code"] = eup_val or rule.get("eup_code")
+        rule["opn_provenance"] = opn_prov
+        rule["overlap_area_m2"] = round(ia, 1)
+
+        al_t = [str(t).upper() for t in (rule.get("allowed_typologies") or [])]
+        if al_t and not rule.get("oppn_required"):
+            allowed_union.update(al_t)
+            if ia > best_res_area:
+                best_res_area = ia
+                best_res_rule = rule
+        if ia > best_area:
+            best_area = ia
+            best_rule = rule
+
+    chosen = best_res_rule or best_rule
+    if chosen is None:
+        return {
+            "has_official_opn": True,
+            "municipality": muni_name or "*",
+            "act_type": "OPN",
+            "act_name": "Brez prekrivanja z OPN poligoni",
+            "eup_code": None,
+            "pnrp_code": "NI_POKRITO",
+            "allowed_typologies": [],
+            "oppn_required": False,
+            "conditions_before_oppn": None,
+            "pip": {},
+            "special_conditions": "Izbrano območje ne prekriva nobenega poligona v naloženem sloju OPN.",
+            "source_url": opn_prov.get("source_url", "https://pis.eprostor.gov.si/pis/prenos-podatkov"),
+            "article_ref": "Ni prekrivanja s slojem OPN",
+            "valid_from_date": opn_prov.get("downloaded_date"),
+            "verified": False,
+            "opn_provenance": opn_prov,
+        }
+    chosen["allowed_typologies_union"] = sorted(allowed_union)
+    return chosen
+
+
+def intersect_polygon_with_permissibility(
+    user_poly_d96: Polygon | MultiPolygon,
+    spatial_bundle: dict[str, Any],
+    *,
+    building_typology: str = "A",
+    opn_gdf: gpd.GeoDataFrame | None = None,
+    include_mixed_cu: bool = True,
+    pip_rules: list[dict[str, Any]] | None = None,
+    min_setback_m: float = 4.0,
+) -> dict[str, Any]:
+    """Compute exact EPSG:3794 vector intersection between a user-drawn/uploaded polygon and all legal/spatial constraints.
+
+    Partitions ``user_poly_d96`` into 4 STRICTLY MUTUALLY EXCLUSIVE vector categories (0% double-counting,
+    sum == 100.00% of total polygon area):
+      1. ``RDEČA`` (Izključena / prepovedana)
+      2. ``SIVA``  (Nepreverjeni podatki / manjkajoči OPN / nepreverjen OPPN)
+      3. ``RUMENA`` (Pogojno primerna / potrebna soglasja)
+      4. ``ZELENA`` (Primerna za nadaljnje načrtovanje — edini del, dovoljen za 3D generiranje v Načinu 1)
+    """
+    poly = _clean_polygonal(user_poly_d96)
+    if poly is None:
+        raise ValueError("Poligon v EPSG:3794 ni veljaven ali je prazen.")
+
+    total_m2 = float(poly.area)
+    total_ha = total_m2 / 10000.0
+    mg = spatial_bundle["master_grid"]
+    muni_name = str(mg.get("municipality_label") or "")
+    typo = str(building_typology or "A").strip().upper()
+    if typo not in ("A", "B", "C"):
+        typo = "A"
+
+    rules_db = pip_rules if pip_rules is not None else load_pip_rules()
+    eff_opn_gdf, opn_prov = _resolve_official_opn_only(spatial_bundle, opn_gdf=opn_gdf)
+    has_official_opn = eff_opn_gdf is not None and not eff_opn_gdf.empty
+
+    opn_allowed_list: list[Any] = []
+    opn_cond_list: list[Any] = []
+    opn_prohib_list: list[Any] = []
+    opn_unverif_list: list[Any] = []
+    opn_all_clips: list[Any] = []
+    opn_prohib_reasons: list[str] = []
+    opn_cond_reasons: list[str] = []
+    opn_unverif_reasons: list[str] = []
+    overlapping_zones: list[dict[str, Any]] = []
+    dominant_allowed_rule: dict[str, Any] | None = None
+    dominant_allowed_area = -1.0
+    dominant_any_rule: dict[str, Any] | None = None
+    dominant_any_area = -1.0
+    allowed_typologies_union: set[str] = set()
+
+    if has_official_opn and eff_opn_gdf is not None:
+        work = eff_opn_gdf.copy()
+        if work.crs is None:
+            work = work.set_crs(EPSG_D96TM)
+        elif str(work.crs).upper() != EPSG_D96TM:
+            work = work.to_crs(EPSG_D96TM)
+        work = work[work.geometry.notnull() & (~work.geometry.is_empty)].copy()
+
+        nrp_col = _detect_nrp_column(work)
+        eup_col = _detect_optional_col(work, EUP_COLUMN_CANDIDATES)
+        oppn_col = _detect_optional_col(work, OPPN_COLUMN_CANDIDATES)
+
+        for _, row in work.iterrows():
+            g = _clean_polygonal(row.geometry)
+            if g is None or not g.intersects(poly):
+                continue
+            inter = _clean_polygonal(g.intersection(poly))
+            if inter is None:
+                continue
+            ia = float(inter.area)
+            opn_all_clips.append(inter)
+
+            raw_code = row[nrp_col] if nrp_col else ""
+            clean_code, _grp = classify_nrp_code(raw_code, include_mixed_cu=include_mixed_cu)
+            eup_val = (
+                str(row[eup_col]).strip()
+                if (eup_col and row[eup_col] is not None and str(row[eup_col]).strip().lower() not in ("", "nan", "none"))
+                else None
+            )
+            act_val = (
+                str(row[oppn_col]).strip()
+                if (oppn_col and row[oppn_col] is not None and str(row[oppn_col]).strip().lower() not in ("", "nan", "none"))
+                else None
+            )
+            rule = resolve_pip_rule(
+                clean_code,
+                municipality=muni_name,
+                eup_code=eup_val,
+                act_hint=act_val,
+                rules=rules_db,
+            )
+            rule["has_official_opn"] = True
+            rule["pnrp_code"] = clean_code
+            rule["eup_code"] = eup_val or rule.get("eup_code")
+            rule["opn_provenance"] = opn_prov
+            allowed_t = [str(t).upper() for t in (rule.get("allowed_typologies") or [])]
+            oppn_req = bool(rule.get("oppn_required"))
+            cond_before = rule.get("conditions_before_oppn")
+            act_type = str(rule.get("act_type") or "OPN")
+
+            if ia > dominant_any_area:
+                dominant_any_area = ia
+                dominant_any_rule = rule
+
+            if act_type.upper() == "DPN":
+                z_cat = "RDEČA"
+                opn_prohib_list.append(inter)
+                opn_prohib_reasons.append(f"DPN ({clean_code})")
+            elif oppn_req:
+                if cond_before and any(tok in str(cond_before).lower() for tok in ("ni dopust", "prepoved", "ne dopušča")):
+                    z_cat = "RDEČA"
+                    opn_prohib_list.append(inter)
+                    opn_prohib_reasons.append(f"Predviden OPPN ({eup_val or clean_code}) — gradnja pred sprejetjem ni dopustna")
+                elif not cond_before:
+                    z_cat = "SIVA"
+                    opn_unverif_list.append(inter)
+                    opn_unverif_reasons.append(f"Predviden OPPN ({eup_val or clean_code}) — pogoji pred sprejetjem niso preverjeni")
+                else:
+                    z_cat = "RUMENA"
+                    opn_cond_list.append(inter)
+                    opn_cond_reasons.append(f"Predviden OPPN ({eup_val or clean_code}): {cond_before}")
+            elif not allowed_t:
+                z_cat = "RDEČA"
+                opn_prohib_list.append(inter)
+                opn_prohib_reasons.append(f"Nedopustna PNRP ({clean_code})")
+            elif typo not in allowed_t:
+                z_cat = "RDEČA"
+                opn_prohib_list.append(inter)
+                opn_prohib_reasons.append(f"PNRP {clean_code} ne dopušča tipa {typo} (dopustno: {', '.join(allowed_t)})")
+            elif clean_code.startswith("CU") and not include_mixed_cu:
+                z_cat = "RDEČA"
+                opn_prohib_list.append(inter)
+                opn_prohib_reasons.append("CU izključeno iz stanovanjske rabe")
+            elif clean_code.startswith("CU"):
+                z_cat = "RUMENA"
+                opn_cond_list.append(inter)
+                opn_cond_reasons.append("CU — mešana raba (potrebna preveritev deleža centralnih dejavnosti)")
+                allowed_typologies_union.update(allowed_t)
+            else:
+                z_cat = "ZELENA"
+                opn_allowed_list.append(inter)
+                allowed_typologies_union.update(allowed_t)
+                if ia > dominant_allowed_area:
+                    dominant_allowed_area = ia
+                    dominant_allowed_rule = rule
+
+            overlapping_zones.append(
+                {
+                    "pnrp": clean_code,
+                    "eup": eup_val or "Ni podatka",
+                    "act_type": act_type,
+                    "category": z_cat,
+                    "area_m2": round(ia, 1),
+                    "area_ha": round(ia / 10000.0, 3),
+                    "pct_polygon": round((ia / max(1e-6, total_m2)) * 100.0, 1),
+                    "allowed_typologies": allowed_t,
+                    "verified": bool(rule.get("verified")),
+                    "article_ref": str(rule.get("article_ref") or ""),
+                }
+            )
+
+    opn_prohib_u = _union_clipped(opn_prohib_list, poly)
+    opn_cond_u = _union_clipped(opn_cond_list, poly)
+    opn_unverif_u = _union_clipped(opn_unverif_list, poly)
+    opn_covered_u = _union_clipped(opn_all_clips, poly)
+    opn_missing_u = _clean_polygonal(poly.difference(opn_covered_u)) if opn_covered_u is not None else poly
+
+    # Exact vector spatial/legal constraints clipped to user polygon
+    c_prohib_u, c_cond_u, c_prohib_reasons, c_cond_reasons = _collect_vector_constraint_geoms(poly, spatial_bundle)
+
+    # STRICTLY MUTUALLY EXCLUSIVE 4-WAY PARTITION (Precedence: RDEČA > SIVA > RUMENA > ZELENA)
+    all_prohib_parts = [g for g in (opn_prohib_u, c_prohib_u) if g is not None]
+    geom_rdeca = _union_clipped(all_prohib_parts, poly)
+    rem_1 = _clean_polygonal(poly.difference(geom_rdeca)) if geom_rdeca is not None else poly
+
+    all_siva_parts = [g for g in (opn_missing_u, opn_unverif_u) if g is not None]
+    siva_raw = _union_clipped(all_siva_parts, poly)
+    geom_siva = _clean_polygonal(rem_1.intersection(siva_raw)) if (rem_1 is not None and siva_raw is not None) else None
+    rem_2 = _clean_polygonal(rem_1.difference(geom_siva)) if (rem_1 is not None and geom_siva is not None) else rem_1
+
+    all_cond_parts = [g for g in (opn_cond_u, c_cond_u) if g is not None]
+    cond_raw = _union_clipped(all_cond_parts, poly)
+    geom_rumena = _clean_polygonal(rem_2.intersection(cond_raw)) if (rem_2 is not None and cond_raw is not None) else None
+    geom_zelena = _clean_polygonal(rem_2.difference(geom_rumena)) if (rem_2 is not None and geom_rumena is not None) else rem_2
+
+    area_zelena_m2 = float(geom_zelena.area) if geom_zelena is not None else 0.0
+    area_rumena_m2 = float(geom_rumena.area) if geom_rumena is not None else 0.0
+    area_rdeca_m2 = float(geom_rdeca.area) if geom_rdeca is not None else 0.0
+    area_siva_m2 = float(geom_siva.area) if geom_siva is not None else 0.0
+
+    # Extract buildable contiguous ZELENA polygon (largest part >= 150 m²)
+    buildable_zelena_poly: Polygon | None = None
+    if geom_zelena is not None:
+        if geom_zelena.geom_type == "Polygon":
+            if float(geom_zelena.area) >= 150.0:
+                buildable_zelena_poly = geom_zelena
+        elif geom_zelena.geom_type == "MultiPolygon":
+            valid_parts = [p for p in geom_zelena.geoms if float(p.area) >= 150.0]
+            if valid_parts:
+                buildable_zelena_poly = max(valid_parts, key=lambda p: float(p.area))
+
+    # Build human-readable reasons per category (deduplicated)
+    def _dedup(items: list[str]) -> str:
+        seen: list[str] = []
+        for it in items:
+            if it and it not in seen:
+                seen.append(it)
+        return "; ".join(seen[:5]) if seen else "—"
+
+    rdeca_desc = _dedup(opn_prohib_reasons + c_prohib_reasons)
+    rumena_desc = _dedup(opn_cond_reasons + c_cond_reasons)
+    siva_desc = (
+        "Uradni OPN ni naložen (proxy se v Načinu 1 NE uporablja kot pravna presoja)"
+        if not has_official_opn
+        else _dedup(
+            (["Del območja ni pokrit s slojem OPN"] if opn_missing_u is not None else [])
+            + opn_unverif_reasons
+        )
+    )
+    zelena_desc = (
+        f"Dopustna stanovanjska raba za Tip {typo} brez ugotovljenih prepovedi"
+        if area_zelena_m2 > 0
+        else "Brez dopustne površine za izbrano tipologijo"
+    )
+
+    pct_z = (area_zelena_m2 / total_m2) * 100.0
+    pct_ru = (area_rumena_m2 / total_m2) * 100.0
+    pct_rd = (area_rdeca_m2 / total_m2) * 100.0
+    pct_si = (area_siva_m2 / total_m2) * 100.0
+
+    breakdown_rows = [
+        {
+            "code": "ZELENA",
+            "hex": DOPUSTNOST_CLASSES[1]["hex"],
+            "Kategorija": "🟢 Primerna za nadaljnje načrtovanje (ZELENA)",
+            "Površina [m²]": round(area_zelena_m2, 1),
+            "Površina [ha]": round(area_zelena_m2 / 10000.0, 3),
+            "Delež [%]": round(pct_z, 2),
+            "Razlog / opis": zelena_desc,
+        },
+        {
+            "code": "RUMENA",
+            "hex": DOPUSTNOST_CLASSES[2]["hex"],
+            "Kategorija": "🟡 Pogojno primerna / potrebna soglasja (RUMENA)",
+            "Površina [m²]": round(area_rumena_m2, 1),
+            "Površina [ha]": round(area_rumena_m2 / 10000.0, 3),
+            "Delež [%]": round(pct_ru, 2),
+            "Razlog / opis": rumena_desc,
+        },
+        {
+            "code": "RDEČA",
+            "hex": DOPUSTNOST_CLASSES[3]["hex"],
+            "Kategorija": "🔴 Izključena / prepovedana (RDEČA)",
+            "Površina [m²]": round(area_rdeca_m2, 1),
+            "Površina [ha]": round(area_rdeca_m2 / 10000.0, 3),
+            "Delež [%]": round(pct_rd, 2),
+            "Razlog / opis": rdeca_desc,
+        },
+        {
+            "code": "SIVA",
+            "hex": DOPUSTNOST_CLASSES[4]["hex"],
+            "Kategorija": "⚪ Nepreverjeni podatki (SIVA)",
+            "Površina [m²]": round(area_siva_m2, 1),
+            "Površina [ha]": round(area_siva_m2 / 10000.0, 3),
+            "Delež [%]": round(pct_si, 2),
+            "Razlog / opis": siva_desc,
+        },
+    ]
+
+    can_generate_mode1 = buildable_zelena_poly is not None and float(buildable_zelena_poly.area) >= 150.0
+    block_reason_sl = ""
+    if not can_generate_mode1:
+        if not has_official_opn:
+            block_reason_sl = (
+                "3D generiranje v Načinu 1 je blokirano: uradni občinski OPN ni naložen, zato je celotno "
+                "narisano/uvoženo območje označeno kot SIVO (nepreverjeni podatki). Naložite uradni OPN "
+                "ali preklopite v Način 2 (Vrednotenje smiselnosti OPN) za raziskovalni scenarij."
+            )
+        elif area_zelena_m2 < 1e-2:
+            block_reason_sl = (
+                f"3D generiranje v Načinu 1 je blokirano: noben del izbranega območja ({total_ha:.2f} ha) ni v kategoriji "
+                f"ZELENA za tipologijo {typo}. Glavni razlogi: "
+                f"{rdeca_desc if area_rdeca_m2 > 0 else (rumena_desc if area_rumena_m2 > 0 else siva_desc)}."
+            )
+        else:
+            block_reason_sl = (
+                f"3D generiranje v Načinu 1 je blokirano: preostali ZELENI del območja ({area_zelena_m2:.0f} m²) "
+                f"je premajhen za postavitev stanovanjske gradnje (< 150 m² povezanega zemljišča)."
+            )
+
+    small_or_awkward_warning_sl = ""
+    if can_generate_mode1 and buildable_zelena_poly is not None:
+        inner_buf = _clean_polygonal(buildable_zelena_poly.buffer(-max(2.0, float(min_setback_m))))
+        if float(buildable_zelena_poly.area) < 800.0 or inner_buf is None or float(inner_buf.area) < 120.0:
+            small_or_awkward_warning_sl = (
+                f"Opozorilo: preostali dopustni (ZELENI) del območja je majhen ali neugodne oblike "
+                f"({buildable_zelena_poly.area:.0f} m² / {buildable_zelena_poly.area / 10000.0:.2f} ha), "
+                f"zato ob upoštevanju obveznih odmikov ({min_setback_m:.1f} m) morda ne bo mogoče umestiti vseh želenih stanovanj."
+            )
+
+    # Convert partitioned polygons to WGS84 GeoJSON for optional map display
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+
+    def _to_wgs_gj(g: Any) -> dict[str, Any] | None:
+        if g is None:
+            return None
+        try:
+            return mapping(shapely_transform(to_wgs, g))
+        except Exception:
+            return None
+
+    active_pip_rule = dominant_allowed_rule or dominant_any_rule or {
+        "has_official_opn": has_official_opn,
+        "municipality": muni_name or "*",
+        "act_type": "OPN",
+        "act_name": "Uradni OPN ni naložen" if not has_official_opn else "Ni prekrivanja s slojem OPN",
+        "eup_code": None,
+        "pnrp_code": "NEZNANO",
+        "allowed_typologies": [],
+        "oppn_required": False,
+        "conditions_before_oppn": None,
+        "pip": {},
+        "special_conditions": siva_desc,
+        "source_url": opn_prov.get("source_url", "https://pis.eprostor.gov.si/pis/prenos-podatkov"),
+        "article_ref": "Ni podatka (uradni OPN ni pokrit)",
+        "valid_from_date": opn_prov.get("downloaded_date"),
+        "verified": False,
+        "opn_provenance": opn_prov,
+    }
+    if dominant_allowed_rule is not None:
+        active_pip_rule = dict(dominant_allowed_rule)
+        active_pip_rule["allowed_typologies_union"] = sorted(allowed_typologies_union)
+    else:
+        active_pip_rule = dict(active_pip_rule)
+        active_pip_rule["allowed_typologies_union"] = sorted(allowed_typologies_union)
+
+    return {
+        "total_area_m2": round(total_m2, 1),
+        "total_area_ha": round(total_ha, 3),
+        "zelena_area_m2": round(area_zelena_m2, 1),
+        "rumena_area_m2": round(area_rumena_m2, 1),
+        "rdeca_area_m2": round(area_rdeca_m2, 1),
+        "siva_area_m2": round(area_siva_m2, 1),
+        "zelena_pct": round(pct_z, 2),
+        "rumena_pct": round(pct_ru, 2),
+        "rdeca_pct": round(pct_rd, 2),
+        "siva_pct": round(pct_si, 2),
+        "zelena_geom_d96": geom_zelena,
+        "rumena_geom_d96": geom_rumena,
+        "rdeca_geom_d96": geom_rdeca,
+        "siva_geom_d96": geom_siva,
+        "zelena_geojson_wgs84": _to_wgs_gj(geom_zelena),
+        "rumena_geojson_wgs84": _to_wgs_gj(geom_rumena),
+        "rdeca_geojson_wgs84": _to_wgs_gj(geom_rdeca),
+        "siva_geojson_wgs84": _to_wgs_gj(geom_siva),
+        "buildable_zelena_poly_d96": buildable_zelena_poly,
+        "buildable_zelena_area_m2": round(float(buildable_zelena_poly.area), 1) if buildable_zelena_poly is not None else 0.0,
+        "buildable_zelena_area_ha": round(float(buildable_zelena_poly.area) / 10000.0, 3) if buildable_zelena_poly is not None else 0.0,
+        "is_partial_zelena": bool(can_generate_mode1 and pct_z < 99.5),
+        "has_official_opn": has_official_opn,
+        "can_generate_mode1": can_generate_mode1,
+        "block_reason_sl": block_reason_sl,
+        "small_or_awkward_warning_sl": small_or_awkward_warning_sl,
+        "building_typology": typo,
+        "breakdown_rows": breakdown_rows,
+        "overlapping_zones": sorted(overlapping_zones, key=lambda z: z["area_m2"], reverse=True),
+        "active_pip_rule": active_pip_rule,
+        "opn_provenance": opn_prov,
+    }
 
 
 def run_opn_comparison(
