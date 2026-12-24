@@ -805,8 +805,12 @@ def _route_geonaselje_local(
     m_cand = re.search(r"(?:kandidat|obmocj|lokacij)[^0-9]{0,8}#?([1-5])\b", norm)
     candidate_rank = int(m_cand.group(1)) if m_cand else 1
 
-    m_units = re.search(r"(\d{1,3})\s*(?:stanovan|enot|units)", norm)
-    target_units: int | None = int(m_units.group(1)) if m_units and 6 <= int(m_units.group(1)) <= 250 else None
+    m_units = re.search(
+        r"\b(\d{1,3})\s*(?:stanovan\w*|enot\w*|units|vrstn\w*\s+his\w*|enodruzin\w*\s+his\w*|"
+        r"prostostojec\w*\s+his\w*|individualn\w*\s+his\w*|his\w*|vila\s*blok\w*|vecstanovan\w*|blok\w*)",
+        norm,
+    )
+    target_units: int | None = int(m_units.group(1)) if m_units and 4 <= int(m_units.group(1)) <= 250 else None
 
     floors_override = "auto"
     if "p+3" in norm or "4 etaz" in norm:
@@ -826,13 +830,22 @@ def _route_geonaselje_local(
     elif "lod 2" in norm or "lod2" in norm:
         lod_level = "LoD 2"
 
-    preferred_concept: str | None = None
-    if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstne" not in norm):
-        preferred_concept = "C"
-    elif "zasnova b" in norm or ("vrstne" in norm and "zasnova a" not in norm and "vila blok" not in norm):
-        preferred_concept = "B"
-    elif "zasnova a" in norm:
-        preferred_concept = "A"
+    building_typology: str | None = None
+    if any(k in norm for k in ("vrstn", "zasnova b", "tip b", "tipologija b")):
+        building_typology = "B"
+    elif any(k in norm for k in ("vila blok", "vecstanovan", "blok", "zasnova c", "tip c", "tipologija c")):
+        building_typology = "C"
+    elif any(k in norm for k in ("enodruzin", "prostostojec", "individualn", "zasnova a", "tip a", "tipologija a")):
+        building_typology = "A"
+
+    preferred_concept: str | None = building_typology
+    if preferred_concept is None:
+        if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstne" not in norm):
+            preferred_concept = "C"
+        elif "zasnova b" in norm or ("vrstne" in norm and "zasnova a" not in norm and "vila blok" not in norm):
+            preferred_concept = "B"
+        elif "zasnova a" in norm:
+            preferred_concept = "A"
 
     season = "winter"
     if any(k in norm for k in ("polet", "junij", "summer")):
@@ -860,6 +873,7 @@ def _route_geonaselje_local(
         "suitability_threshold": suitability_threshold,
         "include_mixed_cu": include_mixed_cu,
         "candidate_rank": candidate_rank,
+        "building_typology": building_typology,
         "preferred_concept": preferred_concept,
         "target_units": target_units,
         "floors_override": floors_override,
@@ -986,7 +1000,11 @@ def route_geonaselje_message(
             "suitability_threshold": local_route["suitability_threshold"],
             "include_mixed_cu": local_route["include_mixed_cu"],
             "candidate_rank": local_route["candidate_rank"],
+            "building_typology": local_route.get("building_typology"),
             "preferred_concept": local_route["preferred_concept"],
+            "target_units": local_route.get("target_units"),
+            "floors_override": local_route.get("floors_override", "auto"),
+            "lod_level": local_route.get("lod_level"),
             "season": local_route["season"],
             "full_municipality": local_route.get("full_municipality", False),
             "map_type": local_route.get("map_type", "mcda"),
@@ -1132,13 +1150,16 @@ def execute_geonaselje_plan(
             p.floors_override = str(route["floors_override"])
         return p.sanitized()
 
+    eff_typology = str(route.get("building_typology") or building_typology or "A").strip().upper()
+    if eff_typology not in ("A", "B", "C"):
+        eff_typology = "A"
     eff_lod = str(route.get("lod_level") or active_lod_level or "LoD 2")
 
     if action in {"run_mcda", "sensitivity_mcda", "compare_opn", "model_3d", "topological_check", "benchmark_top5_3d", "export_cityjson"} and bundle is not None:
         if action == "run_mcda" or mcda_result is None:
             if progress_cb is not None:
                 try:
-                    progress_cb(0.84, "Izvajam večkriterijsko analizo primernosti (MCDA) in iskanje kandidatnih območij...")
+                    progress_cb(0.84, f"Izvajam večkriterijsko analizo primernosti (MCDA, Tip {eff_typology}) in iskanje kandidatnih območij...")
                 except Exception:
                     pass
             preset_key = route.get("preset_name") or "balanced"
@@ -1162,7 +1183,7 @@ def execute_geonaselje_plan(
                 top_n=5,
                 preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
                 mode=app_mode,
-                building_typology=building_typology,
+                building_typology=eff_typology,
                 opn_gdf=opn_gdf,
             )
             ran_mcda = True
@@ -1374,7 +1395,7 @@ def execute_geonaselje_plan(
             mcda_result = run_mcda_analysis(
                 bundle,
                 mode=app_mode,
-                building_typology=building_typology,
+                building_typology=eff_typology,
                 opn_gdf=opn_gdf,
             )
             ran_mcda = True
@@ -1427,6 +1448,8 @@ def execute_geonaselje_plan(
         "ran_benchmark": ran_benchmark,
         "blocked_by_mode1": blocked_by_mode1,
         "app_mode": app_mode,
+        "building_typology": eff_typology,
+        "target_units": route.get("target_units"),
         "action": action,
         "focus_layer": route.get("focus_layer", "solar_index"),
         "module_note": module_note,
@@ -2017,6 +2040,26 @@ def _generate_local_geonaselje_reply(
     return "\n".join(lines)
 
 
+_TYPOLOGY_DISPLAY_SL: dict[str, str] = {
+    "A": "Tip A — Enodružinske / prostostoječe hiše",
+    "B": "Tip B — Vrstne hiše",
+    "C": "Tip C — Vila bloki / manjši večstanovanjski objekti",
+}
+
+
+def _is_narrative_incomplete(text: str) -> bool:
+    """Detect empty, overly short (< 180 chars), or mid-sentence truncated Gemini narratives."""
+    s = (text or "").strip()
+    if len(s) < 180:
+        return True
+    tail = s.rstrip(" \t\r\n*_`")
+    if not tail:
+        return True
+    if tail[-1] not in ".!?»\"')":
+        return True
+    return False
+
+
 def generate_geonaselje_reply(
     message: str,
     route: dict[str, Any],
@@ -2099,6 +2142,22 @@ def generate_geonaselje_reply(
         if app_mode == "evaluate_opn"
         else "AKTIVNI NAČIN DELOVANJA: Način 1 — Načrtovanje v skladu s prostorskimi akti (proxy OPN se NIKOLI ne sme obravnavati kot pravni dokaz; upoštevaj le preverjene uradne sloje in ZELENE površine)."
     )
+    eff_typo = str(
+        route.get("building_typology")
+        or (mcda_result or {}).get("building_typology")
+        or "A"
+    ).strip().upper()
+    typo_lbl = _TYPOLOGY_DISPLAY_SL.get(eff_typo, f"Tip {eff_typo}")
+    req_units = route.get("target_units")
+    typo_banner = f"OVREDNOTENA TIPOLOGIJA STAVB: {typo_lbl}"
+    if req_units is not None:
+        typo_banner += f" · Ciljno število enot: {int(req_units)} enot"
+    typo_banner += " (v poročilu izrecno navedi, da je bila analiza izvedena za točno to tipologijo"
+    if req_units is not None:
+        typo_banner += f" in cilj {int(req_units)} enot, ter predlagaj generiranje 3D zasnove na lokaciji #1)."
+    else:
+        typo_banner += ")."
+
     note_block = f"\nDodatna opomba sistema: {module_note}" if module_note else ""
     recent_hist = ""
     if history:
@@ -2108,11 +2167,12 @@ def generate_geonaselje_reply(
         )
 
     user_prompt = (
-        f"{mode_banner}\n\n"
+        f"{mode_banner}\n"
+        f"{typo_banner}\n\n"
         f"Vprašanje uporabnika: {message}\n\n"
         f"Izmerjeni prostorski podatki (D96/TM):\n{ctx_text}{note_block}\n\n"
         f"Nedavni pogovor:\n{recent_hist or 'Ni predhodnih sporočil.'}\n\n"
-        "Pripravi jedrnato, strokovno urbanistično-geodetsko poročilo."
+        "Pripravi celovito, jedrnato in zaključeno strokovno urbanistično-geodetsko poročilo v slovenščini."
     )
 
     payload = {
@@ -2120,7 +2180,7 @@ def generate_geonaselje_reply(
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.35,
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": 6144,
         },
     }
 
@@ -2132,8 +2192,60 @@ def generate_geonaselje_reply(
             model=model,
             timeout=35,
         )
+        reply_txt = str(res.get("text") or "").strip()
+        if _is_narrative_incomplete(reply_txt):
+            retry_payload = {
+                "systemInstruction": {"parts": [{"text": _GEONASELJE_NARRATIVE_PROMPT}]},
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": user_prompt
+                                + "\n\nPOMEMBNO: Prejšnji odgovor je bil prazen, prekratek ali prekinjen sredi stavka. "
+                                "Vrni celotno, jedrnato in stavčno zaključeno strokovno interpretacijo v slovenščini."
+                            }
+                        ],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.3,
+                    "maxOutputTokens": 8192,
+                },
+            }
+            try:
+                res2 = _call_gemini_with_failover(
+                    retry_payload,
+                    free_api_key=free_api_key,
+                    paid_api_key=paid_api_key,
+                    model=model,
+                    timeout=35,
+                )
+                cand_txt = str(res2.get("text") or "").strip()
+                if len(cand_txt) >= len(reply_txt):
+                    res = res2
+                    reply_txt = cand_txt
+            except Exception:
+                pass
+
+        if len(reply_txt) < 120:
+            reply_txt = _generate_local_geonaselje_reply(
+                route,
+                bundle,
+                mcda_result=mcda_result,
+                opn_result=opn_result,
+                model_3d_result=model_3d_result,
+                sensitivity_result=sensitivity_result,
+                benchmark_result=benchmark_result,
+                topology_result=topology_result,
+                cityjson_export=cityjson_export,
+                module_note=module_note,
+                app_mode=app_mode,
+                blocked_by_mode1=blocked_by_mode1,
+            )
+
         return {
-            "reply_md": res["text"].strip(),
+            "reply_md": reply_txt,
             "used_model": res["used_model"],
             "api_tier": res["api_tier"],
             "failover_note": res.get("failover_note_sl") or "",

@@ -1844,26 +1844,40 @@ def _fetch_osm06_map_json(
 
 @_cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def _query_overpass_cached(south: float, west: float, north: float, east: float) -> dict[str, Any]:
-    """Fetch OSM roads, buildings, services, and waterways via fast OSM 0.6 CGImap API with Overpass mirrors fallback."""
+    """Fetch OSM roads, buildings, services, and waterways via fast OSM 0.6 CGImap API with capped Overpass mirrors fallback."""
     headers = {"User-Agent": "GeoNaselje3D/1.0 (geodesy-research)", "Accept-Encoding": "gzip"}
     last_err = ""
+    t0 = time.monotonic()
 
-    # 1. Primary: Official OpenStreetMap 0.6 CGImap API (fast ~2 s, no Overpass worker queue)
-    try:
-        els = _fetch_osm06_map_json(south, west, north, east, headers)
-        if els:
-            return {
-                "ok": True,
-                "endpoint": "https://api.openstreetmap.org/api/0.6/map.json",
-                "elements": els,
-                "error": "",
-            }
-    except Exception as exc:
-        last_err = f"osm06: {type(exc).__name__}"
+    # Estimate bbox area in km² and deg² to fast-path large municipalities (> 200 km², e.g. Novo mesto / Kamnik)
+    dlat = max(0.0, float(north) - float(south))
+    dlon = max(0.0, float(east) - float(west))
+    mid_lat_rad = math.radians(0.5 * (float(south) + float(north)))
+    approx_km2 = (dlat * 111.32) * (dlon * 111.32 * max(0.2, math.cos(mid_lat_rad)))
+    is_large_aoi = approx_km2 > 200.0
 
-    # 2. Fallback: Overpass API mirrors with fast regex-light QL
+    # 1. Primary: Official OpenStreetMap 0.6 CGImap API (only for smaller bboxes < 0.20 deg²)
+    if (dlat * dlon) <= 0.20:
+        try:
+            els = _fetch_osm06_map_json(south, west, north, east, headers)
+            if els:
+                return {
+                    "ok": True,
+                    "endpoint": "https://api.openstreetmap.org/api/0.6/map.json",
+                    "elements": els,
+                    "error": "",
+                }
+        except Exception as exc:
+            last_err = f"osm06: {type(exc).__name__}"
+
+    # 2. Fallback: Overpass API mirrors with capped timeouts (never hang 45–60s on large municipalities)
+    ql_timeout = 15 if is_large_aoi else 18
+    http_timeout = 18 if is_large_aoi else 20
+    max_total_s = 24.0 if is_large_aoi else 36.0
+    endpoints = OVERPASS_ENDPOINTS[:2] if is_large_aoi else OVERPASS_ENDPOINTS[:3]
+
     bbox_str = f"{south:.5f},{west:.5f},{north:.5f},{east:.5f}"
-    ql = f"""[out:json][timeout:25];
+    ql = f"""[out:json][timeout:{ql_timeout}];
 (
   way["highway"]({bbox_str});
   way["building"]({bbox_str});
@@ -1877,13 +1891,16 @@ def _query_overpass_cached(south: float, west: float, north: float, east: float)
   node["railway"]({bbox_str});
 );
 out body geom;"""
-    for url in OVERPASS_ENDPOINTS:
+    for url in endpoints:
+        remaining = max_total_s - (time.monotonic() - t0)
+        if remaining < 5.0:
+            break
         try:
             resp = requests.post(
                 url,
                 data={"data": ql},
                 headers=headers,
-                timeout=22,
+                timeout=min(http_timeout, max(6.0, remaining)),
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -1892,7 +1909,7 @@ out body geom;"""
         except Exception as exc:
             last_err = f"{url}: {type(exc).__name__}"
             continue
-    return {"ok": False, "endpoint": "", "elements": [], "error": last_err}
+    return {"ok": False, "endpoint": "", "elements": [], "error": last_err or "overpass_timeout"}
 
 
 def _rasterize_geoms(geoms: list[Any], master_grid: dict[str, Any], *, all_touched: bool = True) -> np.ndarray:

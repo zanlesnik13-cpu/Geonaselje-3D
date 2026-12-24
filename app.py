@@ -4715,8 +4715,22 @@ if active_ws == WORKSPACES[0]:
                             st.session_state["pending_prompt"] = "Zdaj primerjaj te rezultate z OPN"
                             st.rerun()
                     with mc4:
-                        if st.button("🏙️ 3D za #1", key=f"mcda_3d_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
+                        _req_u = msg.get("requested_units")
+                        _req_t = msg.get("requested_typology")
+                        if _req_u and _req_t:
+                            _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot (Tip {_req_t}) na #1"
+                            _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot (Zasnova {_req_t}) na kandidatnem območju #1"
+                        elif _req_u:
+                            _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot na #1"
+                            _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot na kandidatnem območju #1"
+                        elif _req_t:
+                            _btn_3d_lbl = f"🏙️ 3D (Tip {_req_t}) na #1"
+                            _btn_3d_prompt = f"Izdelaj 3D zasnovo (Zasnova {_req_t}) na kandidatnem območju #1"
+                        else:
+                            _btn_3d_lbl = "🏙️ 3D za #1"
+                            _btn_3d_prompt = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
+                        if st.button(_btn_3d_lbl, key=f"mcda_3d_{m_idx}", use_container_width=True):
+                            st.session_state["pending_prompt"] = _btn_3d_prompt
                             st.rerun()
                     with mc5:
                         mcda_png = render_geonaselje_print_map(
@@ -4768,7 +4782,13 @@ if active_ws == WORKSPACES[0]:
                     paid_api_key=st.session_state["gemini_api_key_paid"] or None,
                     model=active_model_id,
                 )
-                status_box.write(f"🧭 Usmeritev: **{route['place_name']}** (`{route['action']}`)")
+                if route.get("building_typology") in ("A", "B", "C"):
+                    st.session_state["building_typology"] = str(route["building_typology"])
+                if route.get("target_units") is not None:
+                    st.session_state["ws5_target_units"] = int(route["target_units"])
+                _route_typo_note = f" · Tip {route['building_typology']}" if route.get("building_typology") else ""
+                _route_units_note = f" · {route['target_units']} enot" if route.get("target_units") else ""
+                status_box.write(f"🧭 Usmeritev: **{route['place_name']}** (`{route['action']}`{_route_typo_note}{_route_units_note})")
 
                 exec_res = execute_geonaselje_plan(
                     route,
@@ -4889,6 +4909,8 @@ if active_ws == WORKSPACES[0]:
                     "cityjson_export": exec_res.get("cityjson_export"),
                     "sensitivity_result": exec_res.get("sensitivity_result") if exec_res.get("ran_sensitivity") else None,
                     "benchmark_result": exec_res.get("benchmark_result") if exec_res.get("ran_benchmark") else None,
+                    "requested_typology": exec_res.get("building_typology") or route.get("building_typology"),
+                    "requested_units": exec_res.get("target_units") or route.get("target_units"),
                     "show_bundle": show_bundle,
                     "show_mcda": show_mcda,
                     "show_opn": show_opn,
