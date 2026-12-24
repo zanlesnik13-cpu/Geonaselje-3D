@@ -42,6 +42,7 @@ from ai_pomocnik import (
     route_geonaselje_message,
 )
 from geodezija_crs import export_to_geotiff_bytes
+from kartografija import build_full_elaborat_pdf
 from map_overlay import (
     GURS_KN_LAYERS,
     GURS_WMS_ENDPOINT,
@@ -298,7 +299,8 @@ section[data-testid="stSidebar"] {
 }
 
 /* Disable text caret, focus, and keyboard typing inside all st.selectbox dropdowns (dropdown remains clickable) */
-div[data-baseweb="select"] input {
+div[data-baseweb="select"] input,
+input[role="combobox"] {
     caret-color: transparent !important;
     pointer-events: none !important;
     user-select: none !important;
@@ -311,13 +313,16 @@ div[data-baseweb="select"] {
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
-# Global MutationObserver: hard-lock every Streamlit st.selectbox input (never touches st.text_input/number_input/chat_input)
+# Global MutationObserver + capture-phase focus/touchstart guard: hard-lock every Streamlit st.selectbox input
+# (strictly NEVER touches st.text_input, st.number_input, or st.chat_input)
 components.html(
     """
     <script>
     (function() {
+        var SEL = 'div[data-baseweb="select"] input, input[role="combobox"]';
         function lockOne(el) {
             if (!el) return;
+            try { el.readOnly = true; } catch (e) {}
             if (!el.hasAttribute('readonly')) el.setAttribute('readonly', 'readonly');
             if (el.getAttribute('inputmode') !== 'none') el.setAttribute('inputmode', 'none');
             if (el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1');
@@ -336,7 +341,7 @@ components.html(
         }
         function lockSelectInputs(root) {
             if (!root || !root.querySelectorAll) return;
-            var inputs = root.querySelectorAll('div[data-baseweb="select"] input');
+            var inputs = root.querySelectorAll(SEL);
             for (var i = 0; i < inputs.length; i++) {
                 lockOne(inputs[i]);
             }
@@ -345,6 +350,25 @@ components.html(
             var win = window.parent || window;
             var doc = win.document || document;
             lockSelectInputs(doc);
+            if (!win.__gnSelectCaptureBound) {
+                win.__gnSelectCaptureBound = true;
+                doc.addEventListener('focus', function(e) {
+                    try {
+                        if (e.target && e.target.matches && e.target.matches(SEL)) {
+                            lockOne(e.target);
+                            e.target.blur();
+                        }
+                    } catch (err) {}
+                }, true);
+                doc.addEventListener('touchstart', function(e) {
+                    try {
+                        if (e.target && e.target.matches && e.target.matches(SEL)) {
+                            lockOne(e.target);
+                            e.target.blur();
+                        }
+                    } catch (err) {}
+                }, true);
+            }
             if (win.__gnSelectReadonlyObserver) {
                 try { win.__gnSelectReadonlyObserver.disconnect(); } catch (e) {}
             }
@@ -524,8 +548,8 @@ def _render_switch_to_mode2_button(key_suffix: str) -> None:
         _switch_app_mode("evaluate_opn")
 
 
-def _build_session_elaborat_bytes(bundle: dict[str, Any]) -> tuple[bytes, bytes, str]:
-    """Assemble the complete academic elaborat (.md and print-ready .html) from all completed session results."""
+def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
+    """Assemble and cache the complete formatted PDF elaborat from all completed session results."""
     mg = bundle["master_grid"]
     slug = mg.get("municipality_key") or slugify_municipality_name(mg.get("municipality_label") or "slovenija") or "slovenija"
     m3d_res = st.session_state.get("model_3d_result")
@@ -534,27 +558,36 @@ def _build_session_elaborat_bytes(bundle: dict[str, Any]) -> tuple[bytes, bytes,
     bench_cache = st.session_state.get("_benchmark_top5_cache") or {}
     bench_latest = next(reversed(bench_cache.values()), None) if isinstance(bench_cache, dict) and bench_cache else None
     active_lod = str(st.session_state.get("ws5_lod_level") or "LoD 2")
+    eff_mode = str(st.session_state.get("app_mode", "compliant"))
 
-    md_text = build_full_technical_report_md(
-        bundle,
-        mcda_result=st.session_state.get("mcda_result"),
-        opn_result=st.session_state.get("opn_result"),
-        model_3d_gen=m3d_gen,
-        model_3d_eval=m3d_eval,
-        permissibility_result=st.session_state.get("permissibility_result"),
-        sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
-        topology_report=st.session_state.get("active_topology_report"),
-        benchmark_result=bench_latest,
-        cityjson_validation=st.session_state.get("active_cityjson_validation"),
-        compliance_audit=st.session_state.get("active_compliance_audit"),
-        app_mode=st.session_state.get("app_mode", "compliant"),
-        lod_level=active_lod,
+    pdf_sig = (
+        f"{st.session_state.get('bundle_id')}|{eff_mode}|"
+        f"{st.session_state.get('mcda_run_id')}|{st.session_state.get('opn_run_id')}|"
+        f"{st.session_state.get('model_3d_run_id')}|{active_lod}|"
+        f"{bool(st.session_state.get('permissibility_result'))}|"
+        f"{bool(st.session_state.get('mcda_sensitivity_result'))}|"
+        f"{bool(st.session_state.get('active_topology_report'))}|"
+        f"{bool(bench_latest)}|{bool(st.session_state.get('active_compliance_audit'))}"
     )
-    html_bytes = build_elaborat_html(
-        md_text,
-        title=f"GeoNaselje 3D — Elaborat ({mg.get('municipality_label', 'Slovenija')})",
-    )
-    return md_text.encode("utf-8"), html_bytes, slug
+    pdf_cache = st.session_state.setdefault("_elaborat_pdf_cache", {})
+    if pdf_sig not in pdf_cache:
+        pdf_cache.clear()
+        pdf_cache[pdf_sig] = build_full_elaborat_pdf(
+            bundle,
+            mcda_result=st.session_state.get("mcda_result"),
+            opn_result=st.session_state.get("opn_result"),
+            model_3d_gen=m3d_gen,
+            model_3d_eval=m3d_eval,
+            permissibility_result=st.session_state.get("permissibility_result"),
+            sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
+            topology_report=st.session_state.get("active_topology_report"),
+            benchmark_result=bench_latest,
+            cityjson_validation=st.session_state.get("active_cityjson_validation"),
+            compliance_audit=st.session_state.get("active_compliance_audit"),
+            app_mode=eff_mode,
+            lod_level=active_lod,
+        )
+    return pdf_cache[pdf_sig], slug
 
 
 def _render_active_mode_badge(inline_note: str = "") -> None:
@@ -609,11 +642,9 @@ if "_sync_app_mode_widgets" in st.session_state:
     _synced_mode = st.session_state.pop("_sync_app_mode_widgets")
     st.session_state["app_mode"] = _synced_mode
     st.session_state["top_app_mode_pills"] = _synced_mode
-    st.session_state["sidebar_app_mode_pills"] = _synced_mode
 else:
     _cur_app_mode = st.session_state.get("app_mode", "compliant")
     st.session_state.setdefault("top_app_mode_pills", _cur_app_mode)
-    st.session_state.setdefault("sidebar_app_mode_pills", _cur_app_mode)
 
 if "_jump_to_ws" in st.session_state:
     _target_ws = st.session_state.pop("_jump_to_ws")
@@ -3861,7 +3892,7 @@ def _render_workspace_5_studio(
     else:
         st.warning("CityJSON opozorilo: " + "; ".join(cj_val["errors"][:3]))
 
-    rep_md_str = build_full_technical_report_md(
+    rep_pdf_bytes = build_full_elaborat_pdf(
         bundle,
         mcda_result=mcda_res,
         opn_result=opn_res,
@@ -3876,13 +3907,8 @@ def _render_workspace_5_studio(
         app_mode=_cur_mode_ws5,
         lod_level=active_lod,
     )
-    rep_md_bytes = rep_md_str.encode("utf-8")
-    rep_html_bytes = build_elaborat_html(
-        rep_md_str,
-        title=f"GeoNaselje 3D — Elaborat ({bundle['master_grid']['municipality_label']})",
-    )
 
-    ex1, ex2, ex3, ex4 = st.columns(4)
+    ex1, ex2, ex3 = st.columns(3)
     with ex1:
         gj_bytes = export_concept_geojson(gen_b, concept_key=active_concept)
         st.download_button(
@@ -3903,18 +3929,10 @@ def _render_workspace_5_studio(
         )
     with ex3:
         st.download_button(
-            "📄 Prenesi celoten elaborat (.md)",
-            data=rep_md_bytes,
-            file_name=f"geonaselje_3d_elaborat_{slug}.md",
-            mime="text/markdown",
-            use_container_width=True,
-        )
-    with ex4:
-        st.download_button(
-            "🖨️ Elaborat za tisk (.html)",
-            data=rep_html_bytes,
-            file_name=f"geonaselje_3d_elaborat_{slug}.html",
-            mime="text/html",
+            "📄 Prenesi celoten elaborat (.pdf)",
+            data=rep_pdf_bytes,
+            file_name=f"geonaselje_3d_elaborat_{slug}.pdf",
+            mime="application/pdf",
             use_container_width=True,
         )
 
@@ -4011,18 +4029,7 @@ full_muni_query_to_load = ""
 
 with st.sidebar:
     st.markdown("### 🏘️ GeoNaselje 3D")
-    st.caption("Način delovanja · Celotna Slovenija (D96/TM)")
-
-    sb_mode_sel = st.pills(
-        "Način delovanja aplikacije",
-        options=["compliant", "evaluate_opn"],
-        format_func=lambda k: APP_MODE_SPECS[k]["label_sl"],
-        key="sidebar_app_mode_pills",
-    )
-    if sb_mode_sel is not None and sb_mode_sel != st.session_state.get("app_mode"):
-        _switch_app_mode(sb_mode_sel)
-    _sb_ms = APP_MODE_SPECS[st.session_state.get("app_mode", "compliant")]
-    st.caption(_sb_ms["desc_sl"])
+    st.caption("Celotna Slovenija · D96/TM (EPSG:3794)")
     st.divider()
 
     # ONE clean, unambiguous 2-mode selector: Municipality Polygon vs. Place Radius
@@ -4282,22 +4289,14 @@ with st.sidebar:
     if st.session_state.get("spatial_bundle") is not None:
         st.divider()
         st.markdown("##### 📄 Izvoz elaborata")
-        _sb_md_b, _sb_html_b, _sb_slug = _build_session_elaborat_bytes(st.session_state["spatial_bundle"])
+        _sb_pdf_b, _sb_slug = _build_session_elaborat_pdf(st.session_state["spatial_bundle"])
         st.download_button(
-            "📄 Prenesi celoten elaborat (.md)",
-            data=_sb_md_b,
-            file_name=f"geonaselje_3d_elaborat_{_sb_slug}.md",
-            mime="text/markdown",
+            "📄 Prenesi celoten elaborat (.pdf)",
+            data=_sb_pdf_b,
+            file_name=f"geonaselje_3d_elaborat_{_sb_slug}.pdf",
+            mime="application/pdf",
             use_container_width=True,
-            key="sidebar_dl_elaborat_md",
-        )
-        st.download_button(
-            "🖨️ Elaborat za tisk (.html)",
-            data=_sb_html_b,
-            file_name=f"geonaselje_3d_elaborat_{_sb_slug}.html",
-            mime="text/html",
-            use_container_width=True,
-            key="sidebar_dl_elaborat_html",
+            key="sidebar_dl_elaborat_pdf",
         )
 
     st.divider()

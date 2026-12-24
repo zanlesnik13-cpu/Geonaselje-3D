@@ -553,33 +553,147 @@ def load_opn_for_aoi(
 # ---------------------------------------------------------------------------
 # 1. Slovenian OPN / NRP Classifier & Rasterizer
 # ---------------------------------------------------------------------------
-def _detect_nrp_column(gdf: gpd.GeoDataFrame) -> str | None:
-    cols_upper = {str(c).upper(): str(c) for c in gdf.columns if str(c).lower() != "geometry"}
-    for cand in NRP_COLUMN_CANDIDATES:
-        if cand in cols_upper:
-            return cols_upper[cand]
-    # Substring fallback
-    for up, orig in cols_upper.items():
-        if any(tok in up for tok in ("NRP", "RABA", "OZNAKA", "KODA")):
-            return orig
+def map_numeric_pis_nrp_code(code: Any) -> str | None:
+    """Map official Slovenian PIS 4-digit numeric NRP codes (e.g. 1110, 1111, 1121, 3311) to letter codes.
+
+    Returns ``None`` if ``code`` is not a recognized 4-digit PIS numeric NRP code.
+    """
+    raw = re.sub(r"\s+", "", str(code or "").strip())
+    if not raw:
+        return None
+    # Handle float-formatted integers from GeoPandas (e.g. "1111.0")
+    if re.fullmatch(r"\d{4}\.0+", raw):
+        raw = raw.split(".", 1)[0]
+    if not re.fullmatch(r"\d{4}", raw):
+        return None
+
+    val = int(raw)
+    # 1110..1119 -> SS (stanovanjske površine)
+    if 1110 <= val <= 1119:
+        if val == 1111:
+            return "SSe"
+        if val == 1112:
+            return "SSs"
+        if val == 1113:
+            return "SSv"
+        return "SS"
+    # 1120..1129 -> SB (stanovanjske površine za posebne namene)
+    if 1120 <= val <= 1129:
+        return "SB"
+    # 1130..1139 -> SK (površine podeželskega naselja)
+    if 1130 <= val <= 1139:
+        return "SK"
+    # 1140..1149 -> SP (površine počitniških hiš)
+    if 1140 <= val <= 1149:
+        return "SP"
+    # 1200..1299 -> CU / CD (centralne dejavnosti)
+    if 1200 <= val <= 1299:
+        return "CU" if val <= 1219 else "CD"
+    # 1300..1399 -> IG / IP (proizvodne dejavnosti)
+    if 1300 <= val <= 1399:
+        return "IP" if val <= 1319 else "IG"
+    # 1400..1499 -> BC / BT (turizem / posebna območja)
+    if 1400 <= val <= 1499:
+        return "BT" if val <= 1419 else "BC"
+    # 1500..1599 -> ZK / ZS / ZP (zelene površine)
+    if 1500 <= val <= 1599:
+        if val <= 1519:
+            return "ZS"
+        if val <= 1529:
+            return "ZP"
+        return "ZK"
+    # 1600..1699 -> PC / PO / T (prometna in okoljska infrastruktura)
+    if 1600 <= val <= 1699:
+        if val <= 1619:
+            return "PC"
+        if val <= 1629:
+            return "PO"
+        return "T"
+    # 2100..2999 -> K1 / K2 (kmetijska zemljišča)
+    if 2100 <= val <= 2999:
+        return "K1" if val <= 2199 else "K2"
+    # 3100..3999 -> G (gozdna in druga nestavbna zemljišča)
+    if 3100 <= val <= 3999:
+        return "G"
+    # 4100..4999 -> V (vodna zemljišča)
+    if 4100 <= val <= 4999:
+        return "V"
     return None
 
 
+def _is_recognized_letter_nrp(raw: str) -> bool:
+    u = re.sub(r"\s+", "", str(raw or "").strip().upper())
+    if not u or u[0].isdigit():
+        return False
+    all_prefixes = RESIDENTIAL_PREFIXES + MIXED_CU_PREFIXES + OTHER_BUILDABLE_PREFIXES + NON_BUILDABLE_PREFIXES
+    return any(u.startswith(p) for p in all_prefixes)
+
+
+def _detect_nrp_column(gdf: gpd.GeoDataFrame) -> str | None:
+    """Auto-detect the best Slovenian NRP column, preferring letter-code columns over numeric ID columns."""
+    cols_upper = {str(c).upper(): str(c) for c in gdf.columns if str(c).lower() != "geometry"}
+    ordered_cands: list[str] = []
+    for cand in NRP_COLUMN_CANDIDATES:
+        if cand in cols_upper and cols_upper[cand] not in ordered_cands:
+            ordered_cands.append(cols_upper[cand])
+    for up, orig in cols_upper.items():
+        if orig not in ordered_cands and any(tok in up for tok in ("NRP", "RABA", "OZNAKA", "KODA", "NAMEN")):
+            ordered_cands.append(orig)
+    if not ordered_cands:
+        return None
+
+    best_col: str | None = None
+    best_score = -1.0
+    for idx, col in enumerate(ordered_cands):
+        try:
+            vals = gdf[col].dropna().astype(str).head(200).tolist()
+        except Exception:
+            vals = []
+        if not vals:
+            score = 1.0 - idx * 0.01
+        else:
+            n_letter = sum(1 for v in vals if _is_recognized_letter_nrp(v))
+            n_num_pis = sum(1 for v in vals if map_numeric_pis_nrp_code(v) is not None)
+            frac_letter = n_letter / len(vals)
+            frac_num = n_num_pis / len(vals)
+            if frac_letter >= 0.20:
+                # Strongly prefer text letter-code columns (SS, SB, SK, CU, K1, G, ...)
+                score = 100.0 + frac_letter * 20.0 - idx * 0.1
+            elif frac_num >= 0.20:
+                # Recognized 4-digit PIS numeric NRP codes (1110..4999)
+                score = 50.0 + frac_num * 20.0 - idx * 0.1
+            else:
+                score = 10.0 - idx * 0.1
+        if score > best_score:
+            best_score = score
+            best_col = col
+    return best_col
+
+
 def classify_nrp_code(code: Any, *, include_mixed_cu: bool = True) -> tuple[str, str]:
-    """Return ``(clean_code, group_key)`` for a Slovenian NRP zoning code."""
+    """Return ``(clean_code, group_key)`` for a Slovenian NRP zoning code (letter OR 4-digit PIS numeric)."""
     raw = re.sub(r"\s+", "", str(code or "").strip().upper())
     if not raw or raw in {"NONE", "NAN", "NULL"}:
         return "NEZNANO", "non_buildable"
 
+    # Translate official Slovenian PIS 4-digit numeric NRP codes (e.g. 1111 -> SSe, 1112 -> SSs, 1121 -> SB)
+    mapped = map_numeric_pis_nrp_code(raw)
+    if mapped is not None:
+        raw = mapped.upper()
+        # Preserve canonical casing for SSe / SSs / SSv so PIP rules match cleanly
+        clean_out = mapped
+    else:
+        clean_out = raw
+
     if any(raw.startswith(p) for p in RESIDENTIAL_PREFIXES):
-        return raw, "residential"
+        return clean_out, "residential"
     if any(raw.startswith(p) for p in MIXED_CU_PREFIXES):
-        return raw, ("residential" if include_mixed_cu else "other_buildable")
+        return clean_out, ("residential" if include_mixed_cu else "other_buildable")
     if any(raw.startswith(p) for p in OTHER_BUILDABLE_PREFIXES):
-        return raw, "other_buildable"
+        return clean_out, "other_buildable"
     if any(raw.startswith(p) for p in NON_BUILDABLE_PREFIXES):
-        return raw, "non_buildable"
-    return raw, "non_buildable"
+        return clean_out, "non_buildable"
+    return clean_out, "non_buildable"
 
 
 def classify_opn_gdf(
