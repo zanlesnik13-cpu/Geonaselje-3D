@@ -20,3 +20,5 @@ matplotlib>=3.9.0
 Pillow>=10.3.0
 requests>=2.32.0
 google-genai>=0.6.0
+streamlit-searchbox>=0.1.20
+

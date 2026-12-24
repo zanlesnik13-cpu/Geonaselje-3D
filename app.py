@@ -24,6 +24,13 @@ import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
+try:
+    from streamlit_searchbox import st_searchbox  # type: ignore[import-untyped]
+    _HAS_SEARCHBOX = True
+except Exception:
+    st_searchbox = None  # type: ignore[assignment]
+    _HAS_SEARCHBOX = False
+
 from ai_pomocnik import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODEL_OPTIONS,
@@ -309,35 +316,47 @@ components.html(
     """
     <script>
     (function() {
+        function lockOne(el) {
+            if (!el) return;
+            if (!el.hasAttribute('readonly')) el.setAttribute('readonly', 'readonly');
+            if (el.getAttribute('inputmode') !== 'none') el.setAttribute('inputmode', 'none');
+            if (el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1');
+            if (el.getAttribute('autocomplete') !== 'off') el.setAttribute('autocomplete', 'off');
+            if (!el.dataset.gnSelectLocked) {
+                el.dataset.gnSelectLocked = '1';
+                el.addEventListener('focus', function() { try { this.blur(); } catch (e) {} }, true);
+                el.addEventListener('keydown', function(ev) {
+                    if (ev.key !== 'Escape' && ev.key !== 'Tab' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Enter') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                    }
+                }, true);
+                el.addEventListener('touchstart', function() { try { this.blur(); } catch (e) {} }, { passive: true });
+            }
+        }
         function lockSelectInputs(root) {
-            if (!root) return;
+            if (!root || !root.querySelectorAll) return;
             var inputs = root.querySelectorAll('div[data-baseweb="select"] input');
             for (var i = 0; i < inputs.length; i++) {
-                var el = inputs[i];
-                if (!el.hasAttribute('readonly')) {
-                    el.setAttribute('readonly', 'readonly');
-                }
-                if (el.getAttribute('inputmode') !== 'none') {
-                    el.setAttribute('inputmode', 'none');
-                }
-                if (el.getAttribute('tabindex') !== '-1') {
-                    el.setAttribute('tabindex', '-1');
-                }
-                if (!el.dataset.gnBlurBound) {
-                    el.dataset.gnBlurBound = '1';
-                    el.addEventListener('focus', function() { try { this.blur(); } catch (e) {} });
-                }
+                lockOne(inputs[i]);
             }
         }
         try {
-            var doc = window.parent && window.parent.document ? window.parent.document : document;
+            var win = window.parent || window;
+            var doc = win.document || document;
             lockSelectInputs(doc);
-            if (!window.parent.__gnSelectReadonlyObserver) {
-                var obs = new MutationObserver(function() {
+            if (win.__gnSelectReadonlyObserver) {
+                try { win.__gnSelectReadonlyObserver.disconnect(); } catch (e) {}
+            }
+            var obs = new MutationObserver(function() {
+                lockSelectInputs(doc);
+            });
+            obs.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-expanded'] });
+            win.__gnSelectReadonlyObserver = obs;
+            if (!win.__gnSelectLockInterval) {
+                win.__gnSelectLockInterval = win.setInterval(function() {
                     lockSelectInputs(doc);
-                });
-                obs.observe(doc.body, { childList: true, subtree: true });
-                window.parent.__gnSelectReadonlyObserver = obs;
+                }, 800);
             }
         } catch (e) {}
     })();
@@ -2049,6 +2068,10 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
             "📂 Naloži uradni OPN (.geojson / .gpkg / .zip)",
             type=["geojson", "gpkg", "zip"],
             key="ws4_inline_opn_upload",
+        )
+        st.caption(
+            "ℹ️ Za celotno Slovenijo (~666 MB `nrp_nrp_pas.gpkg`) aplikacija samodejno uporabi objavo iz "
+            "GitHub Releases; tukaj lahko naložite samo manjši izrez posamezne občine (do 200 MB)."
         )
         if inline_opn is not None:
             up_sig = f"{inline_opn.name}:{getattr(inline_opn, 'size', 0)}:{cur_bundle_id}"
@@ -4076,23 +4099,43 @@ with st.sidebar:
             st.session_state["aoi_municipality_key"] = ent["slug"]
             _render_local_layer_caption(ent.get("region", "Slovenija"), ent["slug"])
 
-        muni_search_q = st.text_input(
-            "🔍 Poišči katerokoli slovensko občino",
-            placeholder="npr. Ljubljana, Ajdovščina, Maribor, Kranj, Bled...",
-            key="sidebar_muni_search_input",
-        )
-        if len(muni_search_q.strip()) >= 2:
-            _muni_sugs = suggest_slovenia_locations(muni_search_q.strip(), mode="municipality", limit=6)
-            if _muni_sugs:
-                st.caption("Predlogi občin (klikni za takojšnje nalaganje):")
-                for _idx, _sug in enumerate(_muni_sugs):
-                    if st.button(
-                        f"🏛️ {_sug['label']}",
-                        use_container_width=True,
-                        key=f"sb_muni_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
-                    ):
-                        load_full_muni_clicked = True
-                        full_muni_query_to_load = str(_sug["name"])
+        muni_search_q = ""
+        if _HAS_SEARCHBOX and st_searchbox is not None:
+            def _sb_search_municipalities(term: str) -> list[tuple[str, str]]:
+                sugs = suggest_slovenia_locations(term, mode="municipality", limit=6)
+                return [(s["label"], s["name"]) for s in sugs]
+
+            sb_muni_val = st_searchbox(
+                _sb_search_municipalities,
+                label="🔍 Poišči katerokoli slovensko občino",
+                placeholder="npr. Nova Gorica, Ljubljana, Ajdovščina, Bled...",
+                key="sidebar_muni_searchbox",
+                clear_on_submit=False,
+            )
+            if sb_muni_val:
+                muni_search_q = str(sb_muni_val)
+                if sb_muni_val != st.session_state.get("_last_sb_muni_val"):
+                    st.session_state["_last_sb_muni_val"] = sb_muni_val
+                    load_full_muni_clicked = True
+                    full_muni_query_to_load = str(sb_muni_val)
+        else:
+            muni_search_q = st.text_input(
+                "🔍 Poišči katerokoli slovensko občino",
+                placeholder="npr. Nova Gorica, Ljubljana, Ajdovščina, Bled...",
+                key="sidebar_muni_search_input",
+            )
+            if len(muni_search_q.strip()) >= 2:
+                _muni_sugs = suggest_slovenia_locations(muni_search_q.strip(), mode="municipality", limit=6)
+                if _muni_sugs:
+                    st.caption("Predlogi občin (klikni za takojšnje nalaganje):")
+                    for _idx, _sug in enumerate(_muni_sugs):
+                        if st.button(
+                            f"🏛️ {_sug['label']}",
+                            use_container_width=True,
+                            key=f"sb_muni_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
+                        ):
+                            load_full_muni_clicked = True
+                            full_muni_query_to_load = str(_sug["name"])
 
         if st.button("🏛️ Naloži celotno občino", use_container_width=True, key="sidebar_load_full_muni_btn"):
             target_q = muni_search_q.strip() or str(st.session_state["aoi_label"])
@@ -4130,47 +4173,79 @@ with st.sidebar:
                     st.session_state["aoi_municipality_key"] = None
                     break
 
-        search_q = st.text_input(
-            "🔍 Poišči kraj v Sloveniji",
-            placeholder="npr. Ajdovščina, Ptuj, Kamnik, Bled...",
-            key="sidebar_place_search_input",
-        )
         _place_sug_clicked = False
-        if len(search_q.strip()) >= 2:
-            _place_sugs = suggest_slovenia_locations(search_q.strip(), mode="radius", limit=6)
-            if _place_sugs:
-                st.caption("Predlogi krajev (klikni za takojšnje nalaganje):")
-                for _idx, _sug in enumerate(_place_sugs):
-                    if st.button(
-                        f"📍 {_sug['label']}",
-                        use_container_width=True,
-                        key=f"sb_place_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
-                    ):
-                        _lat_s, _lon_s = _sug.get("lat"), _sug.get("lon")
-                        _mkey_s = _sug.get("municipality_key")
-                        if _lat_s is None or _lon_s is None:
-                            _geo = geocode_slovenia_place(_sug["name"])
-                            if _geo:
-                                _lat_s, _lon_s = _geo["lat"], _geo["lon"]
-                                _mkey_s = _geo["municipality_key"]
-                        if _lat_s is not None and _lon_s is not None:
-                            st.session_state["aoi_lat"] = float(_lat_s)
-                            st.session_state["aoi_lon"] = float(_lon_s)
-                            st.session_state["aoi_label"] = str(_sug["name"])
-                            st.session_state["aoi_municipality_key"] = _mkey_s
-                            st.session_state["aoi_municipality_boundary"] = None
-                            _place_sug_clicked = True
+        search_q = ""
+        if _HAS_SEARCHBOX and st_searchbox is not None:
+            def _sb_search_places(term: str) -> list[tuple[str, dict[str, Any]]]:
+                sugs = suggest_slovenia_locations(term, mode="radius", limit=6)
+                return [(s["label"], s) for s in sugs]
 
-        if st.button("🔎 Poišči kraj", use_container_width=True, key="sidebar_place_search_btn") and search_q.strip():
-            found = geocode_slovenia_place(search_q.strip())
-            if found:
-                st.session_state["aoi_lat"] = found["lat"]
-                st.session_state["aoi_lon"] = found["lon"]
-                st.session_state["aoi_label"] = found["name"]
-                st.session_state["aoi_municipality_key"] = found["municipality_key"]
-                st.success(f"Najdeno: {found['name']} ({found['lat']:.4f}, {found['lon']:.4f})")
-            else:
-                st.warning("Kraja ni bilo mogoče najti. Poskusite drugo ime ali kliknite na zemljevid.")
+            sb_place_val = st_searchbox(
+                _sb_search_places,
+                label="🔍 Poišči kraj v Sloveniji",
+                placeholder="npr. Nova Gorica, Ajdovščina, Ptuj, Bled...",
+                key="sidebar_place_searchbox",
+                clear_on_submit=False,
+            )
+            if isinstance(sb_place_val, dict):
+                _p_sig = f"{sb_place_val.get('name')}:{sb_place_val.get('lat')}:{sb_place_val.get('lon')}"
+                if _p_sig != st.session_state.get("_last_sb_place_sig"):
+                    st.session_state["_last_sb_place_sig"] = _p_sig
+                    _lat_s, _lon_s = sb_place_val.get("lat"), sb_place_val.get("lon")
+                    _mkey_s = sb_place_val.get("municipality_key")
+                    if _lat_s is None or _lon_s is None:
+                        _geo = geocode_slovenia_place(str(sb_place_val.get("name") or ""))
+                        if _geo:
+                            _lat_s, _lon_s = _geo["lat"], _geo["lon"]
+                            _mkey_s = _geo["municipality_key"]
+                    if _lat_s is not None and _lon_s is not None:
+                        st.session_state["aoi_lat"] = float(_lat_s)
+                        st.session_state["aoi_lon"] = float(_lon_s)
+                        st.session_state["aoi_label"] = str(sb_place_val.get("name") or "")
+                        st.session_state["aoi_municipality_key"] = _mkey_s
+                        st.session_state["aoi_municipality_boundary"] = None
+                        _place_sug_clicked = True
+        else:
+            search_q = st.text_input(
+                "🔍 Poišči kraj v Sloveniji",
+                placeholder="npr. Nova Gorica, Ajdovščina, Ptuj, Bled...",
+                key="sidebar_place_search_input",
+            )
+            if len(search_q.strip()) >= 2:
+                _place_sugs = suggest_slovenia_locations(search_q.strip(), mode="radius", limit=6)
+                if _place_sugs:
+                    st.caption("Predlogi krajev (klikni za takojšnje nalaganje):")
+                    for _idx, _sug in enumerate(_place_sugs):
+                        if st.button(
+                            f"📍 {_sug['label']}",
+                            use_container_width=True,
+                            key=f"sb_place_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
+                        ):
+                            _lat_s, _lon_s = _sug.get("lat"), _sug.get("lon")
+                            _mkey_s = _sug.get("municipality_key")
+                            if _lat_s is None or _lon_s is None:
+                                _geo = geocode_slovenia_place(_sug["name"])
+                                if _geo:
+                                    _lat_s, _lon_s = _geo["lat"], _geo["lon"]
+                                    _mkey_s = _geo["municipality_key"]
+                            if _lat_s is not None and _lon_s is not None:
+                                st.session_state["aoi_lat"] = float(_lat_s)
+                                st.session_state["aoi_lon"] = float(_lon_s)
+                                st.session_state["aoi_label"] = str(_sug["name"])
+                                st.session_state["aoi_municipality_key"] = _mkey_s
+                                st.session_state["aoi_municipality_boundary"] = None
+                                _place_sug_clicked = True
+
+            if st.button("🔎 Poišči kraj", use_container_width=True, key="sidebar_place_search_btn") and search_q.strip():
+                found = geocode_slovenia_place(search_q.strip())
+                if found:
+                    st.session_state["aoi_lat"] = found["lat"]
+                    st.session_state["aoi_lon"] = found["lon"]
+                    st.session_state["aoi_label"] = found["name"]
+                    st.session_state["aoi_municipality_key"] = found["municipality_key"]
+                    st.success(f"Najdeno: {found['name']} ({found['lat']:.4f}, {found['lon']:.4f})")
+                else:
+                    st.warning("Kraja ni bilo mogoče najti. Poskusite drugo ime ali kliknite na zemljevid.")
 
         radius_m = st.slider(
             "Polmer območja [m]",

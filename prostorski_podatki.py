@@ -548,14 +548,21 @@ def suggest_slovenia_locations(
             }
         )
 
-    # 1) Built-in Slovenian municipalities (instant prefix first, then substring)
+    # 1) Built-in Slovenian municipalities (instant prefix first, then substring, then light stem match e.g. Nova -> Novo mesto)
     if eff_mode == "municipality":
         prefix_hits = [m for m in SLOVENIAN_MUNICIPALITIES if _norm_ascii(m).startswith(q_norm)]
         sub_hits = [
             m for m in SLOVENIAN_MUNICIPALITIES
             if q_norm in _norm_ascii(m) and m not in prefix_hits
         ]
-        for m in (prefix_hits + sub_hits)[:limit]:
+        stem_hits: list[str] = []
+        if len(q_norm) >= 4:
+            stem = q_norm[:-1]
+            stem_hits = [
+                m for m in SLOVENIAN_MUNICIPALITIES
+                if _norm_ascii(m).startswith(stem) and m not in prefix_hits and m not in sub_hits
+            ]
+        for m in (prefix_hits + sub_hits + stem_hits)[:limit]:
             prof = match_municipality_profile(m)
             preset = match_slovenia_preset(m) if prof is None else None
             _add_item(
@@ -621,10 +628,12 @@ def suggest_slovenia_locations(
         except Exception as exc:
             logger.debug("Photon autocomplete fallback for '%s': %s", raw, exc)
 
-    # 3) Fallback for radius mode if Photon was offline / returned fewer items
+    # 3) Fallback for radius mode (built-in towns + municipalities, including stem match)
     if eff_mode == "radius" and len(results) < limit:
+        stem = q_norm[:-1] if len(q_norm) >= 4 else ""
         for preset in SLOVENIA_PRESETS.values():
-            if q_norm in _norm_ascii(preset["name"]):
+            p_norm = _norm_ascii(preset["name"])
+            if q_norm in p_norm or (stem and p_norm.startswith(stem)):
                 _add_item(
                     name=preset["name"],
                     subtitle="Kraj (SI)",
@@ -636,7 +645,8 @@ def suggest_slovenia_locations(
         for m in SLOVENIAN_MUNICIPALITIES:
             if len(results) >= limit:
                 break
-            if q_norm in _norm_ascii(m):
+            m_norm = _norm_ascii(m)
+            if q_norm in m_norm or (stem and m_norm.startswith(stem)):
                 prof = match_municipality_profile(m)
                 _add_item(
                     name=m,
