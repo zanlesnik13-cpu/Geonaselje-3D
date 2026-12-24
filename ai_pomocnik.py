@@ -807,7 +807,8 @@ def _route_geonaselje_local(
 
     m_units = re.search(
         r"\b(\d{1,3})\s*(?:stanovan\w*|enot\w*|units|vrstn\w*\s+his\w*|enodruzin\w*\s+his\w*|"
-        r"prostostojec\w*\s+his\w*|individualn\w*\s+his\w*|his\w*|vila\s*blok\w*|vecstanovan\w*|blok\w*)",
+        r"prostostojec\w*\s+his\w*|individualn\w*\s+his\w*|his\w*|vila\s*blok\w*|vecstanovan\w*|blok\w*|"
+        r"row[\s-]+house\w*|terraced\s+house\w*|detached\s+house\w*|house\w*)",
         norm,
     )
     target_units: int | None = int(m_units.group(1)) if m_units and 4 <= int(m_units.group(1)) <= 250 else None
@@ -831,18 +832,18 @@ def _route_geonaselje_local(
         lod_level = "LoD 2"
 
     building_typology: str | None = None
-    if any(k in norm for k in ("vrstn", "zasnova b", "tip b", "tipologija b")):
+    if any(k in norm for k in ("vrstn", "row house", "row-house", "terraced", "zasnova b", "tip b", "tipologija b")):
         building_typology = "B"
-    elif any(k in norm for k in ("vila blok", "vecstanovan", "blok", "zasnova c", "tip c", "tipologija c")):
+    elif any(k in norm for k in ("vila blok", "vilablok", "vecstanovan", "apartment", "blok", "zasnova c", "tip c", "tipologija c")):
         building_typology = "C"
-    elif any(k in norm for k in ("enodruzin", "prostostojec", "individualn", "zasnova a", "tip a", "tipologija a")):
+    elif any(k in norm for k in ("enodruzin", "prostostojec", "individualn", "detached", "single-family", "zasnova a", "tip a", "tipologija a")):
         building_typology = "A"
 
     preferred_concept: str | None = building_typology
     if preferred_concept is None:
-        if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstne" not in norm):
+        if "zasnova c" in norm or ("vila blok" in norm and "zasnova a" not in norm and "vrstn" not in norm):
             preferred_concept = "C"
-        elif "zasnova b" in norm or ("vrstne" in norm and "zasnova a" not in norm and "vila blok" not in norm):
+        elif "zasnova b" in norm or ("vrstn" in norm and "zasnova a" not in norm and "vila blok" not in norm):
             preferred_concept = "B"
         elif "zasnova a" in norm:
             preferred_concept = "A"

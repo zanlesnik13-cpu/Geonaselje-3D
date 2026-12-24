@@ -1316,8 +1316,14 @@ def _render_mcda_map_fragment(
             )
         else:
             crit_k = sel_layer.replace("crit_", "")
+            crit_da = mcda_res["criteria"][crit_k]
+            aoi_m = bundle.get("aoi_mask")
+            if aoi_m is not None:
+                aoi_b = np.asarray(aoi_m, dtype=bool)
+                if aoi_b.shape == crit_da.shape:
+                    crit_da = crit_da.where(aoi_b)
             uri, bounds = raster_to_map_overlay_png(
-                mcda_res["criteria"][crit_k],
+                crit_da,
                 src_epsg="EPSG:3794",
                 is_rgb=False,
                 cmap_name="RdYlGn",

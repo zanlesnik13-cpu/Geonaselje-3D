@@ -3102,11 +3102,14 @@ def _build_full_elaborat_pdf_reportlab(
     story.append(Spacer(1, 6))
 
     roads_lbl, svc_lbl = _pdf_format_osm_distance_labels(spatial_bundle, stats)
+    elev_min_v = float(stats.get("elev_min_m") or 0.0)
+    elev_max_v = float(stats.get("elev_max_m") or 0.0)
+    elev_mean_v = float(stats.get("elev_mean_m") or 0.0)
     stat_rows = [
-        ["Nadmorska višina [m n.m.]", f"{float(stats.get('elev_min_m', 0)):.0f} – {float(stats.get('elev_max_m', 0)):.0f} m", f"Povprečje: {float(stats.get('elev_mean_m', 0)):.0f} m"],
-        ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg', 0)):.1f}°", "Izračun iz DMR (D96/TM)"],
-        ["Indeks osončenosti [0–100]", f"Povprečje: {float(stats.get('solar_mean', 0)):.1f} / 100", "Prilagojeno za ~46° N (J/JV/JZ)"],
-        ["Vegetacija (NDVI) in raba tal", f"NDVI: {float(stats.get('ndvi_mean', 0)):.2f}", f"Gozd: {float(stats.get('forest_pct', 0)):.1f} % · Pozidano: {float(stats.get('builtup_pct', 0)):.1f} %"],
+        ["Nadmorska višina [m n.m.]", f"{elev_min_v:.0f} \u2013 {elev_max_v:.0f} m", f"Povprečje: {elev_mean_v:.0f} m"],
+        ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg') or 0):.1f}°", "Izračun iz DMR (D96/TM)"],
+        ["Indeks osončenosti [0–100]", f"Povprečje: {float(stats.get('solar_mean') or 0):.1f} / 100", "Prilagojeno za ~46° N (J/JV/JZ)"],
+        ["Vegetacija (NDVI) in raba tal", f"NDVI: {float(stats.get('ndvi_mean') or 0):.2f}", f"Gozd: {float(stats.get('forest_pct') or 0):.1f} % · Pozidano: {float(stats.get('builtup_pct') or 0):.1f} %"],
         ["Prometna in storitvena dostopnost", roads_lbl, svc_lbl],
     ]
     story.append(Paragraph("2. Povzetek izračunanih prostorskih dejavnikov", sec_style))
@@ -3169,11 +3172,11 @@ def _build_full_elaborat_pdf_reportlab(
                 _rl_styled_table(
                     ["Kategorija / pravni režim", "Površina", "Status", "Vir / opomba"],
                     reg_rows,
-                    col_fracs=[0.30, 0.20, 0.22, 0.28],
+                    col_fracs=[0.28, 0.24, 0.20, 0.28],
                     available_width=available_width,
                     font_name=font_name,
                     font_bold=font_bold,
-                    font_size=7.6,
+                    font_size=7.5,
                 )
             )
             story.append(Spacer(1, 6))
@@ -3182,21 +3185,18 @@ def _build_full_elaborat_pdf_reportlab(
             s_mc = mcda_result.get("summary") or {}
             wpct = mcda_result.get("weights_pct") or {}
             w_txt = ", ".join(f"{k}: {v:.0f}%" for k, v in wpct.items())
-            sens_txt = ""
+            mcda_line = (
+                f"MCDA povzetek: Razred 5 = {float(s_mc.get('class5_ha', 0)):.1f} ha "
+                f"({float(s_mc.get('class5_pct', 0)):.1f} %) · "
+                f"Razred 4 = {float(s_mc.get('class4_ha', 0)):.1f} ha · "
+                f"Izključeno = {float(s_mc.get('excluded_ha', 0)):.1f} ha"
+            )
             if isinstance(sensitivity_result, dict) and sensitivity_result.get("n_scenarios"):
-                sens_txt = (
-                    f" · Občutljivost ({sensitivity_result.get('n_scenarios')} scen.): "
+                mcda_line += (
+                    f"<br/>Občutljivost ({sensitivity_result.get('n_scenarios')} scen.): "
                     f"stabilnost #1 = {float(sensitivity_result.get('top1_stability_pct', 0)):.1f} %"
                 )
-            story.append(
-                Paragraph(
-                    html.escape(
-                        f"MCDA povzetek: Razred 5 = {s_mc.get('class5_ha', 0):.1f} ha ({s_mc.get('class5_pct', 0):.1f} %) · "
-                        f"Razred 4 = {s_mc.get('class4_ha', 0):.1f} ha · Izključeno = {s_mc.get('excluded_ha', 0):.1f} ha{sens_txt}"
-                    ),
-                    body_bold_style,
-                )
-            )
+            story.append(Paragraph(mcda_line, body_bold_style))
             if w_txt:
                 story.append(Paragraph(html.escape(f"Uteži: {w_txt}"), muted_style))
 
@@ -3262,8 +3262,9 @@ def _build_full_elaborat_pdf_reportlab(
     if opn_result is not None:
         story.append(PageBreak())
         m_opn = opn_result.get("metrics") or {}
+        opn_src_clean = " ".join(str(opn_result.get("opn_source_label", "—")).split())
         opn_rows = [
-            ["Vir OPN", str(opn_result.get("opn_source_label", "—")), f"Stolpec: {opn_result.get('nrp_column', '—')}"],
+            ["Vir OPN", opn_src_clean, f"Stolpec: {opn_result.get('nrp_column', '—')}"],
             ["Skladno (OPN + Model)", f"{float(m_opn.get('concordant_ha', 0)):.1f} ha", f"Potrjenost OPN: {float(m_opn.get('opn_validated_pct', 0)):.1f} %"],
             ["Neizkoriščen potencial (zunaj OPN)", f"{float(m_opn.get('potential_ha', 0)):.1f} ha", "Primerna zemljišča izven stan. OPN"],
             ["Konflikt / odstopanje (v OPN)", f"{float(m_opn.get('conflict_ha', 0)):.1f} ha", "Omejitve ali nizka primernost"],
@@ -3274,11 +3275,11 @@ def _build_full_elaborat_pdf_reportlab(
             _rl_styled_table(
                 ["Kazalnik skladnosti z OPN", "Vrednost", "Pojasnilo"],
                 opn_rows,
-                col_fracs=[0.34, 0.28, 0.38],
+                col_fracs=[0.28, 0.42, 0.30],
                 available_width=available_width,
                 font_name=font_name,
                 font_bold=font_bold,
-                font_size=7.8,
+                font_size=7.6,
             )
         )
         story.append(Spacer(1, 8))
@@ -3286,7 +3287,7 @@ def _build_full_elaborat_pdf_reportlab(
         cgrid = opn_result.get("concordance_grid")
         if cgrid is not None:
             with plt.rc_context({"font.family": "DejaVu Sans"}):
-                fig_om, ax_om = plt.subplots(figsize=(6.8, 3.3), facecolor="#FFFFFF")
+                fig_om, ax_om = plt.subplots(figsize=(6.8, 3.2), facecolor="#FFFFFF")
                 try:
                     c_ds = _pdf_downsample_2d(np.asarray(cgrid, dtype=np.uint8))
                     cmap_c = mcolors.ListedColormap(["#F8FAFC", "#16A34A", "#2563EB", "#DC2626", "#E2E8F0"])
@@ -3311,16 +3312,17 @@ def _build_full_elaborat_pdf_reportlab(
         causes = [c for c in (opn_result.get("conflict_causes") or []) if float(c.get("area_ha", 0)) > 0][:6]
         if causes:
             with plt.rc_context({"font.family": "DejaVu Sans"}):
-                fig_cb, ax_cb = plt.subplots(figsize=(6.8, 2.1), facecolor="#FFFFFF")
+                fig_cb, ax_cb = plt.subplots(figsize=(6.8, 2.4), facecolor="#FFFFFF")
                 try:
-                    lbls = [textwrap.fill(str(c.get("vzrok", "—")), width=30) for c in causes][::-1]
+                    lbls = [textwrap.fill(str(c.get("vzrok", "—")), width=26) for c in causes][::-1]
                     vals = [float(c.get("area_ha", 0.0)) for c in causes][::-1]
-                    ax_cb.barh(lbls, vals, color="#DC2626", alpha=0.82)
-                    ax_cb.set_xlabel("Površina konflikta [ha]", fontsize=7.5)
-                    ax_cb.set_title("Glavni vzroki konfliktov znotraj stanovanjskih površin OPN", fontsize=8.5, fontweight="bold", loc="left")
-                    ax_cb.tick_params(labelsize=7.0)
+                    ax_cb.barh(lbls, vals, color="#DC2626", alpha=0.82, height=0.62)
+                    ax_cb.set_xlabel("Površina konflikta [ha]", fontsize=7.2)
+                    ax_cb.set_title("Glavni vzroki konfliktov znotraj stanovanjskih površin OPN", fontsize=8.3, fontweight="bold", loc="left")
+                    ax_cb.tick_params(axis="y", labelsize=6.3)
+                    ax_cb.tick_params(axis="x", labelsize=6.8)
                     ax_cb.grid(True, axis="x", linestyle="--", alpha=0.35)
-                    fig_cb.tight_layout()
+                    fig_cb.subplots_adjust(left=0.35, right=0.97, top=0.86, bottom=0.22)
                     story.append(_fig_to_rl_image(fig_cb, width_pt=available_width * 0.94, dpi=180))
                 finally:
                     plt.close(fig_cb)

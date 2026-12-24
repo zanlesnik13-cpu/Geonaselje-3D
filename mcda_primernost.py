@@ -400,14 +400,26 @@ def normalize_criteria(spatial_bundle: dict[str, Any]) -> dict[str, xr.DataArray
     landslide_100 = _hazard_to_0_100(_get_raster_array(spatial_bundle, "landslide_hazard_score", fill_value=0.0))
     hazards_score = np.clip(100.0 - np.maximum(flood_100, landslide_100), 0.0, 100.0).astype(np.float32)
 
+    aoi_mask_raw = spatial_bundle.get("aoi_mask")
+    aoi_mask = (
+        np.asarray(aoi_mask_raw, dtype=bool)
+        if aoi_mask_raw is not None and np.asarray(aoi_mask_raw).shape == slope.shape
+        else None
+    )
+
+    def _clip_aoi(arr: np.ndarray) -> np.ndarray:
+        if aoi_mask is None:
+            return arr.astype(np.float32)
+        return np.where(aoi_mask, arr, np.nan).astype(np.float32)
+
     return {
-        "slope": make_master_dataarray(slope_score, mg, name="crit_slope", units="0-100"),
-        "solar": make_master_dataarray(solar_score, mg, name="crit_solar", units="0-100"),
-        "roads": make_master_dataarray(roads_score, mg, name="crit_roads", units="0-100"),
-        "services": make_master_dataarray(services_score, mg, name="crit_services", units="0-100"),
-        "utilities": make_master_dataarray(utilities_score, mg, name="crit_utilities", units="0-100"),
-        "landcover": make_master_dataarray(landcover_score, mg, name="crit_landcover", units="0-100"),
-        "hazards": make_master_dataarray(hazards_score, mg, name="crit_hazards", units="0-100"),
+        "slope": make_master_dataarray(_clip_aoi(slope_score), mg, name="crit_slope", units="0-100"),
+        "solar": make_master_dataarray(_clip_aoi(solar_score), mg, name="crit_solar", units="0-100"),
+        "roads": make_master_dataarray(_clip_aoi(roads_score), mg, name="crit_roads", units="0-100"),
+        "services": make_master_dataarray(_clip_aoi(services_score), mg, name="crit_services", units="0-100"),
+        "utilities": make_master_dataarray(_clip_aoi(utilities_score), mg, name="crit_utilities", units="0-100"),
+        "landcover": make_master_dataarray(_clip_aoi(landcover_score), mg, name="crit_landcover", units="0-100"),
+        "hazards": make_master_dataarray(_clip_aoi(hazards_score), mg, name="crit_hazards", units="0-100"),
     }
 
 
