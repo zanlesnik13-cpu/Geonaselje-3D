@@ -1417,11 +1417,36 @@ def evaluate_permissibility_map(
             "legal_status": (
                 "conditional"
                 if (np.any(m_transport_corr) or np.any(m_carriageway))
-                else ("no_restriction" if has_corr_raster else "missing_data")
+                else (
+                    "no_restriction"
+                    if (
+                        has_corr_raster
+                        and spatial_bundle.get("osm_available") is not False
+                        and spatial_bundle.get("osm_ok") is not False
+                        and (spatial_bundle.get("stats") or {}).get("osm_roads", (spatial_bundle.get("stats") or {}).get("roads_count", 1)) > 0
+                    )
+                    else "missing_data"
+                )
             ),
             "area_ha": _ha(m_carriageway | m_transport_corr),
-            "source": "OpenStreetMap (kategorizirani pasovi po ZCes-2 / ZZelP: AC 40 m, G1 25 m, R 15 m, L 5–10 m, žel. 15 m)",
-            "note": "Vozišče/tir = prepoved; širina varovalnega pasu je odvisna od kategorije ceste/proge (ni enotna).",
+            "source": (
+                "OpenStreetMap (kategorizirani pasovi po ZCes-2 / ZZelP: AC 40 m, G1 25 m, R 15 m, L 5–10 m, žel. 15 m)"
+                if (
+                    spatial_bundle.get("osm_available") is not False
+                    and spatial_bundle.get("osm_ok") is not False
+                    and (spatial_bundle.get("stats") or {}).get("osm_roads", (spatial_bundle.get("stats") or {}).get("roads_count", 1)) > 0
+                )
+                else "OpenStreetMap (nedosegljiv — cestno omrežje ni bilo naloženo)"
+            ),
+            "note": (
+                "Vozišče/tir = prepoved; širina varovalnega pasu je odvisna od kategorije ceste/proge (ni enotna)."
+                if (
+                    spatial_bundle.get("osm_available") is not False
+                    and spatial_bundle.get("osm_ok") is not False
+                    and (spatial_bundle.get("stats") or {}).get("osm_roads", (spatial_bundle.get("stats") or {}).get("roads_count", 1)) > 0
+                )
+                else "OSM cestno omrežje ni bilo dosegljivo — varovalni pasovi cest in železnic niso preverjeni."
+            ),
         },
         {
             "key": "water_riparian",
@@ -1703,7 +1728,7 @@ def _build_zone_popup_html(props: dict[str, Any]) -> str:
         omejitve_html = "<span>Brez zaznanih omejitev</span>"
 
     return (
-        "<div style='min-width: 280px; max-width: 360px; max-height: 260px; overflow-y: auto; "
+        "<div style='min-width: 280px; max-width: 350px; max-height: 240px; overflow-y: auto; "
         "font-size: 12px; line-height: 1.4; padding: 4px 6px; "
         "font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0F172A;'>"
         "<div style='display:flex;align-items:center;gap:6px;margin-bottom:6px;"
@@ -1811,7 +1836,10 @@ def build_permissibility_map(
         popup = folium.GeoJsonPopup(
             fields=["popup_html"],
             labels=False,
-            max_width=380,
+            max_width=360,
+            auto_pan=True,
+            auto_pan_padding=[24, 24],
+            keep_in_view=True,
             style="background:transparent;border:none;box-shadow:none;padding:0;margin:0;",
         )
         folium.GeoJson(

@@ -23,6 +23,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
@@ -2441,6 +2442,21 @@ def run_topological_validation(
     }
 
 
+def _format_concept_typology_label(ckey: str, spec: dict[str, Any] | None) -> str:
+    """Format concept typology cleanly as 'Zasnova C — Vila bloki' without nested duplicated prefixes."""
+    ck = str(ckey or "A").strip().upper()
+    sp = spec if isinstance(spec, dict) else {}
+    raw = str(sp.get("short_sl") or sp.get("name_sl") or "").strip()
+    # Strip leading emoji/non-alphanumeric prefix and any leading "Zasnova X"
+    cleaned = re.sub(r"^[^A-Za-zČŠŽčšž0-9]+", "", raw).strip()
+    cleaned = re.sub(rf"^Zasnova\s+{re.escape(ck)}\b[\s—–\-:]*", "", cleaned, flags=re.IGNORECASE).strip()
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned:
+        return f"Zasnova {ck} — {cleaned}"
+    return f"Zasnova {ck}"
+
+
 def run_compliance_audit(
     concept: dict[str, Any],
     site_info: dict[str, Any] | None,
@@ -2463,6 +2479,9 @@ def run_compliance_audit(
     eff_mode = "evaluate_opn" if str(app_mode or p.app_mode) == "evaluate_opn" else "compliant"
     rule = pip_rule if isinstance(pip_rule, dict) else (p.pip_rule if isinstance(p.pip_rule, dict) else None)
     pip = (rule.get("pip") or {}) if isinstance(rule, dict) else {}
+    has_bundle_opn = bool(spatial_bundle.get("opn_is_official")) or (
+        spatial_bundle.get("opn_source_mode") == "official"
+    )
     has_official_opn = bool((rule or {}).get("has_official_opn", False)) if isinstance(rule, dict) else False
     pip_verified = bool((rule or {}).get("verified", False)) if isinstance(rule, dict) else False
 
@@ -2473,10 +2492,17 @@ def run_compliance_audit(
     source_url = str((rule or {}).get("source_url") or "").strip()
     valid_date = str((rule or {}).get("valid_from_date") or "").strip()
 
-    if has_official_opn and article_ref:
-        base_legal_src = f"{act_type} ({pnrp_code}, EUP {eup_code}) — {article_ref}"
-        if not pip_verified:
-            base_legal_src += " [nepreverjen občinski PIP]"
+    if (has_official_opn or has_bundle_opn) and pip_verified:
+        base_legal_src = (
+            f"{act_type} ({pnrp_code}, EUP {eup_code}) — {article_ref}"
+            if article_ref
+            else f"{act_type} ({pnrp_code}, EUP {eup_code})"
+        )
+    elif has_official_opn or has_bundle_opn:
+        if article_ref:
+            base_legal_src = f"{act_type} ({pnrp_code}, EUP {eup_code}) — {article_ref} · Grafični OPN je naložen; tekstualni PIP za to EUP niso verificirani"
+        else:
+            base_legal_src = "Grafični OPN je naložen; tekstualni PIP za to EUP niso verificirani"
     elif article_ref:
         base_legal_src = f"{article_ref} [splošna pravila PNRP; uradni PIP ni verificiran]"
     else:
@@ -2485,6 +2511,7 @@ def run_compliance_audit(
         base_legal_src += f" (velj./prenos: {valid_date})"
 
     ckey = str(concept.get("key", "A")).upper()
+    typology_lbl = _format_concept_typology_label(ckey, concept.get("spec"))
     is_perm_concept = bool(concept.get("is_permissible", True))
     bldgs = concept.get("proposed_buildings") or []
     roads = concept.get("proposed_roads") or []
@@ -2533,16 +2560,20 @@ def run_compliance_audit(
         _add(
             "Dopustnost tipologije stavb (A / B / C)",
             "Zahteva uradni OPN / EUP",
-            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            typology_lbl,
             "Ni bilo mogoče preveriti",
             base_legal_src,
-            "Uradni OPN ni naložen — dopustnost tipologije ni potrjena.",
+            (
+                "Grafični OPN je naložen, vendar tekstualni PIP za to EUP niso verificirani."
+                if has_bundle_opn
+                else "Uradni OPN ni naložen — dopustnost tipologije ni potrjena."
+            ),
         )
     elif not is_perm_concept or (allowed_t and ckey not in allowed_t) or not allowed_t:
         _add(
             "Dopustnost tipologije stavb (A / B / C)",
             f"Dopustno: {', '.join(allowed_t) if allowed_t else 'Brez (nedopustno)'}",
-            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            typology_lbl,
             "Neizpolnjeno",
             base_legal_src,
             f"Tipologija {ckey} na območju PNRP {pnrp_code} ni dopustna.",
@@ -2551,7 +2582,7 @@ def run_compliance_audit(
         _add(
             "Dopustnost tipologije stavb (A / B / C)",
             f"Dopustno: {', '.join(allowed_t)}",
-            f"Zasnova {ckey} ({concept['spec']['short_sl']})",
+            typology_lbl,
             "Izpolnjeno" if pip_verified else "Pogojno",
             base_legal_src,
             "Brez odstopanja" if pip_verified else "Skladno s splošno PNRP klasifikacijo; potreben vpogled v občinski tekst PIP.",
@@ -2909,16 +2940,31 @@ def run_compliance_audit(
 
     # 13. Public road access
     rasters = spatial_bundle.get("rasters") or {}
+    b_stats = spatial_bundle.get("stats") or {}
     c_pt = site_poly.centroid
+    osm_roads_ok = (
+        spatial_bundle.get("osm_available") is not False
+        and spatial_bundle.get("osm_ok") is not False
+        and b_stats.get("osm_roads", b_stats.get("roads_count", 1)) > 0
+    )
     dist_road = (
-        _sample_raster_at_en(np.asarray(rasters["dist_roads_m"].values, dtype=np.float32), spatial_bundle["master_grid"], c_pt.x, c_pt.y, 999.0)
-        if "dist_roads_m" in rasters
+        _sample_raster_at_en(np.asarray(rasters["dist_roads_m"].values, dtype=np.float32), spatial_bundle["master_grid"], c_pt.x, c_pt.y, float("nan"))
+        if (osm_roads_ok and "dist_roads_m" in rasters)
         else None
     )
+    if dist_road is not None and not np.isfinite(dist_road):
+        dist_road = None
     has_internal_road = len(roads) > 0
     road_access_src = "OpenStreetMap cestno omrežje + interna dovozna cesta (GZ-1 / OPN)"
-    if dist_road is None:
-        _add("Dostop do javne ceste", "Urejen dostop in priključek na javno cesto", "Ni podatka o cestnem omrežju", "Ni bilo mogoče preveriti", road_access_src, "Sloj cest ni bil naložen.")
+    if not osm_roads_ok or dist_road is None:
+        _add(
+            "Dostop do javne ceste",
+            "Urejen dostop in priključek na javno cesto",
+            "Ni podatka (OSM nedosegljiv)",
+            "Ni bilo mogoče preveriti",
+            "OpenStreetMap cestno omrežje (nedosegljivo) + interna dovozna cesta",
+            "OSM cestno omrežje ni bilo dosegljivo.",
+        )
     elif not has_internal_road and n_b > 0:
         _add("Dostop do javne ceste", "Interna dovozna cesta + bližina javne ceste", f"Brez interne ceste (javna cesta: {dist_road:.0f} m)", "Neizpolnjeno", road_access_src, "V zasnovi ni bila umeščena interna dovozna cesta.")
     elif dist_road <= 150.0:
@@ -4671,6 +4717,19 @@ def build_full_technical_report_md(
         if has_off_opn_rep
         else "⚪ **Uradni OPN:** MANJKAJOČI PODATKI (uradni OPN ni naložen; proxy se v Načinu 1 ne uporablja kot pravna presoja)"
     )
+    _osm_ok_rep = spatial_bundle.get("osm_available", spatial_bundle.get("osm_ok", True)) is not False
+    _rd_val = st.get("dist_roads_mean_m") if st.get("dist_roads_mean_m") is not None else st.get("dist_roads_median_m")
+    _sv_val = st.get("dist_services_mean_m") if st.get("dist_services_mean_m") is not None else st.get("dist_services_median_m")
+    _road_dist_str = (
+        f"{float(_rd_val):.0f} m"
+        if (_osm_ok_rep and (st.get("osm_roads", st.get("roads_count", 1)) > 0) and _rd_val is not None)
+        else "Ni podatka (OSM nedosegljiv)"
+    )
+    _svc_dist_str = (
+        f"{float(_sv_val):.0f} m"
+        if (_osm_ok_rep and (st.get("osm_services", st.get("services_count", 1)) > 0) and _sv_val is not None)
+        else "Ni podatka (OSM nedosegljiv)"
+    )
     lines.extend(
         [
             "## 1. Območje analize, dejavniki in izvor prostorskih podatkov",
@@ -4681,7 +4740,7 @@ def build_full_technical_report_md(
             f"- **Nadmorska višina:** {st.get('elev_min_m', 0):.0f} – {st.get('elev_max_m', 0):.0f} m n.m. (povp. {st.get('elev_mean_m', 0):.0f} m)",
             f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
             f"- **Povprečni NDVI:** {st.get('ndvi_mean', 0):.2f} · **Delež gozda:** {st.get('forest_pct', 0):.1f} % · **Pozidano:** {st.get('builtup_pct', 0):.1f} %",
-            f"- **Povp. oddaljenost od cest:** {st.get('dist_roads_mean_m', 0):.0f} m · **Od javnih storitev:** {st.get('dist_services_mean_m', 0):.0f} m",
+            f"- **Povp. oddaljenost od cest:** {_road_dist_str} · **Od javnih storitev:** {_svc_dist_str}",
             f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
             f"- {opn_line_rep}",
         ]

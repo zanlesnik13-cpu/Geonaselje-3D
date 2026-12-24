@@ -2580,8 +2580,12 @@ def _rl_styled_table(
         return Paragraph(txt, st_obj)
 
     data: list[list[Any]] = [[_p(lbl, hdr_style) for lbl in col_labels]]
+    n_cols = len(col_labels)
     for row in rows:
-        data.append([_p(v, cell_style) for v in row])
+        norm_row = list(row)[:n_cols]
+        while len(norm_row) < n_cols:
+            norm_row.append("—")
+        data.append([_p(v, cell_style) for v in norm_row])
 
     tbl = Table(data, colWidths=col_widths, repeatRows=1)
     style_cmds: list[tuple[Any, ...]] = [
@@ -2599,6 +2603,287 @@ def _rl_styled_table(
         style_cmds.append(("BACKGROUND", (0, r_idx), (-1, r_idx), bg))
     tbl.setStyle(TableStyle(style_cmds))
     return tbl
+
+
+def _pdf_format_osm_distance_labels(spatial_bundle: dict[str, Any], stats: dict[str, Any]) -> tuple[str, str]:
+    """Return honest road and service distance labels, never showing fake '0 m' when OSM is unavailable."""
+    osm_ok = spatial_bundle.get("osm_available", spatial_bundle.get("osm_ok", True))
+    roads_cnt = stats.get("osm_roads", stats.get("roads_count", None))
+    svc_cnt = stats.get("osm_services", stats.get("services_count", None))
+
+    roads_val = stats.get("dist_roads_mean_m")
+    if roads_val is None:
+        roads_val = stats.get("dist_roads_median_m")
+    svc_val = stats.get("dist_services_mean_m")
+    if svc_val is None:
+        svc_val = stats.get("dist_services_median_m")
+
+    roads_ok = (
+        osm_ok is not False
+        and (roads_cnt is None or int(roads_cnt) > 0)
+        and roads_val is not None
+        and np.isfinite(float(roads_val))
+    )
+    svc_ok = (
+        osm_ok is not False
+        and (svc_cnt is None or int(svc_cnt) > 0)
+        and svc_val is not None
+        and np.isfinite(float(svc_val))
+    )
+    roads_lbl = f"Ceste: {float(roads_val):.0f} m" if roads_ok else "Ceste: Ni podatka (OSM nedosegljiv)"
+    svc_lbl = f"Storitve: {float(svc_val):.0f} m" if svc_ok else "Storitve: Ni podatka (OSM nedosegljiv)"
+    return roads_lbl, svc_lbl
+
+
+def _build_table7_rows(
+    topology_report: dict[str, Any] | None,
+    cityjson_validation: dict[str, Any] | None,
+    lod_level: str,
+) -> list[list[str]]:
+    """Build strictly 1-to-1 [label, result] rows for Table 7 (Topology 5 rules + CityJSON v2.0)."""
+    tc_rows: list[list[str]] = []
+    if isinstance(topology_report, dict) and topology_report:
+        valid_c = int(topology_report.get("valid_count", 0))
+        total_b = int(topology_report.get("total_buildings", 0))
+        pass_pct = float(topology_report.get("pass_rate_pct", 0.0))
+        tc_rows.append(
+            [
+                "Topološka kontrola (skupno, 5 pravil)",
+                f"{valid_c} / {total_b} stavb ({pass_pct:.1f} %)",
+            ]
+        )
+        rule_summary = topology_report.get("rule_summary") or {}
+        if isinstance(rule_summary, dict):
+            for rkey, rinfo in rule_summary.items():
+                if not isinstance(rinfo, dict):
+                    continue
+                lbl = str(rinfo.get("label_sl") or rkey).strip()
+                if rinfo.get("passed"):
+                    st_t = "Skladno"
+                else:
+                    st_t = f"Napake: {int(rinfo.get('fail_count', 0))}"
+                tc_rows.append([lbl, st_t])
+    if isinstance(cityjson_validation, dict) and cityjson_validation:
+        cj_st = "Veljaven CityJSON v2.0" if cityjson_validation.get("is_valid") else "Opozorila pri validaciji"
+        tc_rows.append(
+            [
+                "CityJSON v2.0 (EPSG:3794)",
+                (
+                    f"{cj_st} · {int(cityjson_validation.get('n_buildings', 0))} stavb · "
+                    f"{int(cityjson_validation.get('n_vertices', 0))} oglišč · "
+                    f"{int(cityjson_validation.get('n_semantic_surfaces', 0))} ploskev "
+                    f"(LoD {cityjson_validation.get('lod', lod_level)})"
+                ),
+            ]
+        )
+    if not tc_rows:
+        tc_rows.append(["Topologija / CityJSON", "Ni bilo pognano v tej seji."])
+    return [[str(r[0]).strip(), str(r[1]).strip()] for r in tc_rows]
+
+
+def _render_pdf_terrain_cross_section_fig(
+    concept: dict[str, Any] | None,
+    spatial_bundle: dict[str, Any],
+) -> plt.Figure | None:
+    """Render a compact 2D geodetic terrain cross-section (original DEM, Cut/Fill, buildings) for PDF embedding."""
+    if not isinstance(concept, dict):
+        return None
+    rasters = spatial_bundle.get("rasters") or {}
+    dem_da = rasters.get("elevation_m")
+    if dem_da is None:
+        return None
+    mg = spatial_bundle.get("master_grid") or {}
+    elev = np.asarray(dem_da.values, dtype=np.float32)
+    if elev.ndim != 2 or not np.any(np.isfinite(elev)):
+        return None
+
+    from scipy.interpolate import RegularGridInterpolator
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+
+    xs_g = np.asarray(mg["x_coords"], dtype=np.float64)
+    ys_g = np.asarray(mg["y_coords"], dtype=np.float64)
+    fallback_z = float(np.nanmedian(elev))
+    elev_filled = np.where(np.isfinite(elev), elev, fallback_z).astype(np.float64)
+
+    # RegularGridInterpolator requires strictly increasing coordinates
+    if ys_g.size >= 2 and ys_g[0] > ys_g[-1]:
+        ys_asc = ys_g[::-1]
+        elev_asc = elev_filled[::-1, :]
+    else:
+        ys_asc = ys_g
+        elev_asc = elev_filled
+    if xs_g.size < 2 or ys_asc.size < 2:
+        return None
+
+    interp = RegularGridInterpolator((ys_asc, xs_g), elev_asc, bounds_error=False, fill_value=fallback_z)
+
+    def _sample(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
+        pts = np.column_stack([y_arr, x_arr])
+        return np.asarray(interp(pts), dtype=np.float64)
+
+    bldgs = concept.get("proposed_buildings") or []
+    site_poly = concept.get("site_poly_d96")
+    if site_poly is not None:
+        cx, cy = float(site_poly.centroid.x), float(site_poly.centroid.y)
+        minx, miny, maxx, maxy = site_poly.bounds
+        span = max(60.0, math.hypot(maxx - minx, maxy - miny) * 0.65)
+    elif bldgs and bldgs[0].get("poly_d96") is not None:
+        u_b = unary_union([b["poly_d96"] for b in bldgs if b.get("poly_d96") is not None])
+        cx, cy = float(u_b.centroid.x), float(u_b.centroid.y)
+        minx, miny, maxx, maxy = u_b.bounds
+        span = max(60.0, math.hypot(maxx - minx, maxy - miny) * 0.75)
+    else:
+        cx, cy = float(mg.get("center_e", np.mean(xs_g))), float(mg.get("center_n", np.mean(ys_g)))
+        span = 90.0
+
+    h_d = max(15.0, float(mg.get("resolution_m", 20.0)))
+    gx = float(_sample(np.array([cx + h_d]), np.array([cy]))[0] - _sample(np.array([cx - h_d]), np.array([cy]))[0]) / (2.0 * h_d)
+    gy = float(_sample(np.array([cx]), np.array([cy + h_d]))[0] - _sample(np.array([cx]), np.array([cy - h_d]))[0]) / (2.0 * h_d)
+    gmag = math.hypot(gx, gy)
+    ux, uy = (gx / gmag, gy / gmag) if gmag > 1e-4 else (1.0, 0.0)
+
+    nx, ny = -uy, ux
+    best_off = 0.0
+    best_hits = -1
+    if bldgs:
+        for off in np.linspace(-min(35.0, span * 0.35), min(35.0, span * 0.35), 11):
+            ocx, ocy = cx + nx * float(off), cy + ny * float(off)
+            cand_line = LineString([(ocx - ux * span, ocy - uy * span), (ocx + ux * span, ocy + uy * span)])
+            hits = sum(1 for b in bldgs if b.get("poly_d96") is not None and cand_line.intersects(b["poly_d96"]))
+            if hits > best_hits:
+                best_hits = hits
+                best_off = float(off)
+
+    tcx, tcy = cx + nx * best_off, cy + ny * best_off
+    p0 = (tcx - ux * span, tcy - uy * span)
+    p1 = (tcx + ux * span, tcy + uy * span)
+    transect_len = 2.0 * span
+    transect_line = LineString([p0, p1])
+
+    s_vals = np.linspace(0.0, transect_len, 160, dtype=np.float64)
+    px = p0[0] + ux * s_vals
+    py = p0[1] + uy * s_vals
+    z_terr = _sample(px, py)
+    z_pad = z_terr.copy()
+
+    bldg_spans: list[tuple[float, float, float, float]] = []
+    for b in bldgs:
+        poly = b.get("poly_d96")
+        if poly is None or not transect_line.intersects(poly):
+            continue
+        inter = transect_line.intersection(poly)
+        segs = list(inter.geoms) if hasattr(inter, "geoms") else [inter]
+        pad_z = float(b.get("pad_z_m", b.get("base_z_m", fallback_z)))
+        h_m = float(b.get("height_m", 8.0))
+        for seg in segs:
+            if seg.is_empty or seg.length < 1.0:
+                continue
+            coords = list(seg.coords)
+            s_a = (coords[0][0] - p0[0]) * ux + (coords[0][1] - p0[1]) * uy
+            s_b = (coords[-1][0] - p0[0]) * ux + (coords[-1][1] - p0[1]) * uy
+            s_lo, s_hi = (s_a, s_b) if s_a <= s_b else (s_b, s_a)
+            bldg_spans.append((s_lo, s_hi, pad_z, h_m))
+            mask = (s_vals >= s_lo) & (s_vals <= s_hi)
+            z_pad[mask] = pad_z
+
+    fig, ax = plt.subplots(figsize=(7.0, 2.35), facecolor="#FFFFFF")
+    ax.plot(s_vals, z_terr, color="#475569", linewidth=1.6, label="Obstoječi teren (DMR)")
+    ax.fill_between(s_vals, z_pad, z_terr, where=(z_terr > z_pad + 0.05), color="#DC2626", alpha=0.35, interpolate=True, label="Izkop")
+    ax.fill_between(s_vals, z_terr, z_pad, where=(z_pad > z_terr + 0.05), color="#2563EB", alpha=0.35, interpolate=True, label="Nasip")
+    for idx_b, (s_lo, s_hi, pad_z, h_m) in enumerate(bldg_spans):
+        rect = mpatches.Rectangle(
+            (s_lo, pad_z),
+            max(1.0, s_hi - s_lo),
+            h_m,
+            facecolor="#CBD5E1",
+            edgecolor="#0F172A",
+            linewidth=0.9,
+            zorder=4,
+            label="Predlagane stavbe" if idx_b == 0 else None,
+        )
+        ax.add_patch(rect)
+    z_min = float(np.min(np.minimum(z_terr, z_pad))) - 2.0
+    z_max = max(float(np.max(z_terr)) + 4.0, max((pz + hm + 3.0 for _, _, pz, hm in bldg_spans), default=float(np.max(z_terr)) + 4.0))
+    ax.set_ylim(z_min, z_max)
+    ax.set_xlim(0.0, transect_len)
+    ax.set_xlabel("Razdalja vzdolž prereza [m]", fontsize=7.5)
+    ax.set_ylabel("Višina [m n.m.]", fontsize=7.5)
+    ck = str(concept.get("key", "A")).upper()
+    ax.set_title(f"2D geodetski prerez terena — Izkop / Nasip + stavbe (Zasnova {ck})", fontsize=8.5, fontweight="bold", color="#0F172A", loc="left")
+    ax.tick_params(labelsize=7.0)
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="upper right", fontsize=6.6, ncol=2, framealpha=0.9)
+    fig.tight_layout()
+    return fig
+
+
+def _build_pdf_conclusion_lines(
+    spatial_bundle: dict[str, Any],
+    *,
+    mcda_result: dict[str, Any] | None = None,
+    model_3d_eval: dict[str, Any] | None = None,
+    permissibility_result: dict[str, Any] | None = None,
+    compliance_audit: dict[str, Any] | None = None,
+    app_mode: str = "compliant",
+) -> list[str]:
+    """Assemble concise Slovenian conclusion bullets covering winning concept, trade-offs, and missing official datasets."""
+    lines: list[str] = []
+    # 1. Winning concept & trade-offs
+    if isinstance(model_3d_eval, dict) and model_3d_eval.get("evaluations"):
+        rec_k = str(model_3d_eval.get("recommended_key") or next(iter(model_3d_eval["evaluations"].keys())))
+        ev = model_3d_eval["evaluations"].get(rec_k) or {}
+        name_sl = str(ev.get("name_sl") or f"Zasnova {rec_k}")
+        lines.append(
+            f"Priporočena zasnova: {name_sl} (skupna 3D ocena {float(ev.get('composite_score', 0)):.1f}/100, "
+            f"{int(ev.get('n_units', 0))} stanovanj, FZ {float(ev.get('fz', 0)):.2f}, FI {float(ev.get('fi', 0)):.2f}, "
+            f"FZP {float(ev.get('fzp_pct', 0)):.0f} %, osončenost {float(ev.get('daily_sun_hours', 0)):.1f} h/dan)."
+        )
+        lines.append(
+            f"Ključni kompromisi: izkop {float(ev.get('cut_m3', 0)):.0f} m³ / nasip {float(ev.get('fill_m3', 0)):.0f} m³; "
+            "izbira uravnoteži gostoto pozidave, delež zelenih površin (FZP), osončenost in obseg zemeljskih del."
+        )
+    elif isinstance(mcda_result, dict):
+        cands = mcda_result.get("candidate_sites") or []
+        if cands:
+            top1 = cands[0]
+            lines.append(
+                f"Najbolje ocenjeno kandidatno območje MCDA je lokacija #{top1.get('rank', 1)} "
+                f"({float(top1.get('area_ha', 0)):.2f} ha, ocena {float(top1.get('mean_score', 0)):.1f}/100)."
+            )
+        else:
+            frag = mcda_result.get("fragmentation_diagnostic_sl")
+            lines.append(
+                frag
+                or "V izbranem načinu in omejitvah nobeno strnjeno območje ni doseglo pogojev za kandidatno lokacijo."
+            )
+    else:
+        lines.append("Elaborat povzema razpoložljive prostorske dejavnike in analize v D96/TM (EPSG:3794).")
+
+    if app_mode == "evaluate_opn":
+        lines.append("Opomba k načinu delovanja: analiza je bila izvedena v Načinu 2 (raziskovalni scenarij brez zakonske maske OPN).")
+
+    # 2. Missing official datasets
+    missing: list[str] = []
+    if not (bool(spatial_bundle.get("flood_is_official")) or "uradni" in str(spatial_bundle.get("flood_provenance") or "").lower()):
+        missing.append("DRSV (uradne karte poplavne nevarnosti)")
+    if not (bool(spatial_bundle.get("landslide_is_official")) or "uradni" in str(spatial_bundle.get("landslide_provenance") or "").lower()):
+        missing.append("GeoZS (uradna karta plazljivosti)")
+    missing.append("GJI (zbirni kataster gospodarske javne infrastrukture)")
+    has_off_opn = bool(
+        spatial_bundle.get("opn_is_official")
+        or spatial_bundle.get("opn_source_mode") == "official"
+        or (isinstance(permissibility_result, dict) and permissibility_result.get("has_official_opn"))
+    )
+    if not has_off_opn:
+        missing.append("uradni grafični OPN")
+    missing.append("verificirani tekstualni PIP za posamezno EUP")
+    stats = spatial_bundle.get("stats") or {}
+    if spatial_bundle.get("osm_available") is False or spatial_bundle.get("osm_ok") is False or stats.get("osm_roads", stats.get("roads_count", 1)) == 0:
+        missing.append("OSM cestno in storitveno omrežje (nedosegljivo v času analize)")
+
+    lines.append("Manjkajoči oz. neverificirani uradni sloji za dokončno pravno presojo: " + "; ".join(missing) + ".")
+    return lines
 
 
 def _build_full_elaborat_pdf_reportlab(
@@ -2816,12 +3101,13 @@ def _build_full_elaborat_pdf_reportlab(
     )
     story.append(Spacer(1, 6))
 
+    roads_lbl, svc_lbl = _pdf_format_osm_distance_labels(spatial_bundle, stats)
     stat_rows = [
         ["Nadmorska višina [m n.m.]", f"{float(stats.get('elev_min_m', 0)):.0f} – {float(stats.get('elev_max_m', 0)):.0f} m", f"Povprečje: {float(stats.get('elev_mean_m', 0)):.0f} m"],
         ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg', 0)):.1f}°", "Izračun iz DMR (D96/TM)"],
         ["Indeks osončenosti [0–100]", f"Povprečje: {float(stats.get('solar_mean', 0)):.1f} / 100", "Prilagojeno za ~46° N (J/JV/JZ)"],
         ["Vegetacija (NDVI) in raba tal", f"NDVI: {float(stats.get('ndvi_mean', 0)):.2f}", f"Gozd: {float(stats.get('forest_pct', 0)):.1f} % · Pozidano: {float(stats.get('builtup_pct', 0)):.1f} %"],
-        ["Prometna in storitvena dostopnost", f"Ceste: {float(stats.get('dist_roads_mean_m', 0)):.0f} m", f"Storitve: {float(stats.get('dist_services_mean_m', 0)):.0f} m"],
+        ["Prometna in storitvena dostopnost", roads_lbl, svc_lbl],
     ]
     story.append(Paragraph("2. Povzetek izračunanih prostorskih dejavnikov", sec_style))
     story.append(
@@ -3083,27 +3369,13 @@ def _build_full_elaborat_pdf_reportlab(
         )
         story.append(Spacer(1, 6))
 
-        tc_rows: list[list[str]] = []
-        if topology_report:
-            tc_rows.append([
-                "Topološka kontrola (5 pravil)",
-                f"{topology_report.get('valid_count', 0)} / {topology_report.get('total_buildings', 0)} stavb ({float(topology_report.get('pass_rate_pct', 0)):.1f} %)",
-            ])
-            for rinfo in (topology_report.get("rule_summary") or {}).values():
-                st_t = "Skladno" if rinfo.get("passed") else f"Napake: {rinfo.get('fail_count', 0)}"
-                tc_rows.append([str(rinfo.get("label_sl", "—")), st_t])
-        if cityjson_validation:
-            cj_st = "Veljaven CityJSON v2.0" if cityjson_validation.get("is_valid") else "Opozorila pri validaciji"
-            tc_rows.append([
-                "CityJSON v2.0 (EPSG:3794)",
-                f"{cj_st} · {cityjson_validation.get('n_buildings', 0)} stavb · {cityjson_validation.get('n_vertices', 0)} oglišč · {cityjson_validation.get('n_semantic_surfaces', 0)} ploskev (LoD {cityjson_validation.get('lod', lod_level)})",
-            ])
+        tc_rows = _build_table7_rows(topology_report, cityjson_validation, lod_level)
         story.append(Paragraph("7. Topološka kontrola (5 pravil) in standard CityJSON v2.0", sec_style))
         story.append(
             _rl_styled_table(
                 ["Kontrola / standard", "Rezultat preverjanja"],
-                tc_rows if tc_rows else [["Topologija / CityJSON", "Ni bilo pognano v tej seji."]],
-                col_fracs=[0.36, 0.64],
+                tc_rows,
+                col_fracs=[0.38, 0.62],
                 available_width=available_width,
                 font_name=font_name,
                 font_bold=font_bold,
@@ -3112,24 +3384,27 @@ def _build_full_elaborat_pdf_reportlab(
         )
         story.append(Spacer(1, 8))
 
+        rec_key = str(model_3d_eval.get("recommended_key") or "A")
+        rec_ev = (model_3d_eval.get("evaluations") or {}).get(rec_key) or next(
+            iter((model_3d_eval.get("evaluations") or {}).values()), {}
+        )
         with plt.rc_context({"font.family": "DejaVu Sans"}):
-            fig_ch, (ax_ch1, ax_ch2) = plt.subplots(1, 2, figsize=(7.0, 2.8), facecolor="#FFFFFF")
+            fig_ch, (ax_ch1, ax_ch2) = plt.subplots(1, 2, figsize=(7.0, 2.5), facecolor="#FFFFFF")
             try:
-                rec_key = model_3d_eval.get("recommended_key") or "A"
-                rec_ev = (model_3d_eval.get("evaluations") or {}).get(rec_key) or next(
-                    iter((model_3d_eval.get("evaluations") or {}).values()), {}
-                )
                 hourly = rec_ev.get("hourly_solar_curve") or []
                 if hourly:
                     hrs = [float(h.get("hour", 0)) for h in hourly]
                     pcts = [float(h.get("unshaded_pct", 0)) for h in hourly]
                     ax_ch1.fill_between(hrs, pcts, color="#F59E0B", alpha=0.28)
                     ax_ch1.plot(hrs, pcts, color="#D97706", linewidth=2.0, marker="o", markersize=3.5)
+                    ax_ch1.set_xlim(6, 19)
+                    ax_ch1.set_xticks([6, 9, 12, 15, 18])
+                    ax_ch1.set_xticklabels(["06:00", "09:00", "12:00", "15:00", "18:00"], fontsize=6.8)
                     ax_ch1.set_ylim(0, 105)
-                    ax_ch1.set_xlabel("Ura dneva", fontsize=7.5)
-                    ax_ch1.set_ylabel("Neosenčenost [%]", fontsize=7.5)
-                    ax_ch1.set_title(f"Urna osončenost (Zasnova {rec_key})", fontsize=8.5, fontweight="bold", loc="left")
-                    ax_ch1.tick_params(labelsize=7.0)
+                    ax_ch1.set_xlabel("Ura dneva (06:00–19:00)", fontsize=7.2)
+                    ax_ch1.set_ylabel("Neosenčenost [%]", fontsize=7.2)
+                    ax_ch1.set_title(f"Urni potek osončenosti (Zasnova {rec_key})", fontsize=8.2, fontweight="bold", loc="left")
+                    ax_ch1.tick_params(labelsize=6.8)
                     ax_ch1.grid(True, linestyle="--", alpha=0.35)
                 else:
                     ax_ch1.axis("off")
@@ -3143,11 +3418,11 @@ def _build_full_elaborat_pdf_reportlab(
                     ax_ch2.bar(x_pos - 0.18, s2d, width=0.34, label="2D MCDA", color="#64748B")
                     ax_ch2.bar(x_pos + 0.18, s3d, width=0.34, label="3D Ocena", color="#0F766E")
                     ax_ch2.set_xticks(x_pos)
-                    ax_ch2.set_xticklabels(x_lbls, fontsize=7.5)
+                    ax_ch2.set_xticklabels(x_lbls, fontsize=7.2)
                     ax_ch2.set_ylim(0, 105)
-                    ax_ch2.set_ylabel("Ocena [0–100]", fontsize=7.5)
-                    ax_ch2.set_title("2D MCDA vs. 3D ocena (Top 5)", fontsize=8.5, fontweight="bold", loc="left")
-                    ax_ch2.legend(fontsize=7.0)
+                    ax_ch2.set_ylabel("Ocena [0–100]", fontsize=7.2)
+                    ax_ch2.set_title("2D MCDA vs. 3D ocena (Top 5)", fontsize=8.2, fontweight="bold", loc="left")
+                    ax_ch2.legend(fontsize=6.8)
                     ax_ch2.grid(True, axis="y", linestyle="--", alpha=0.35)
                 else:
                     cks = [k for k in ("A", "B", "C") if k in (model_3d_eval.get("evaluations") or {})]
@@ -3157,15 +3432,29 @@ def _build_full_elaborat_pdf_reportlab(
                     ax_ch2.bar(x_pos - 0.18, cuts, width=0.34, label="Izkop [m³]", color="#DC2626", alpha=0.82)
                     ax_ch2.bar(x_pos + 0.18, fills, width=0.34, label="Nasip [m³]", color="#2563EB", alpha=0.82)
                     ax_ch2.set_xticks(x_pos)
-                    ax_ch2.set_xticklabels([f"Zasnova {k}" for k in cks], fontsize=7.5)
-                    ax_ch2.set_ylabel("Volumen [m³]", fontsize=7.5)
-                    ax_ch2.set_title("Bilanca zemeljskih del (Izkop vs. Nasip)", fontsize=8.5, fontweight="bold", loc="left")
-                    ax_ch2.legend(fontsize=7.0)
+                    ax_ch2.set_xticklabels([f"Zasnova {k}" for k in cks], fontsize=7.2)
+                    ax_ch2.set_ylabel("Volumen [m³]", fontsize=7.2)
+                    ax_ch2.set_title("Bilanca zemeljskih del (Izkop vs. Nasip)", fontsize=8.2, fontweight="bold", loc="left")
+                    ax_ch2.legend(fontsize=6.8)
                     ax_ch2.grid(True, axis="y", linestyle="--", alpha=0.35)
                 fig_ch.tight_layout()
                 story.append(_fig_to_rl_image(fig_ch, width_pt=available_width * 0.96, dpi=180))
             finally:
                 plt.close(fig_ch)
+
+        # 2D geodetic terrain cross-section (Cut / Fill + buildings)
+        rec_concept = (model_3d_gen.get("concepts") or {}).get(rec_key) if isinstance(model_3d_gen, dict) else None
+        if rec_concept is None and isinstance(model_3d_gen, dict) and model_3d_gen.get("concepts"):
+            rec_concept = next(iter(model_3d_gen["concepts"].values()), None)
+        if rec_concept is not None:
+            with plt.rc_context({"font.family": "DejaVu Sans"}):
+                fig_xsec = _render_pdf_terrain_cross_section_fig(rec_concept, spatial_bundle)
+                if fig_xsec is not None:
+                    try:
+                        story.append(Spacer(1, 6))
+                        story.append(_fig_to_rl_image(fig_xsec, width_pt=available_width * 0.96, dpi=180))
+                    finally:
+                        plt.close(fig_xsec)
 
     # ---------------------------------------------------------------
     # PAGE 5: Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)
@@ -3212,6 +3501,37 @@ def _build_full_elaborat_pdf_reportlab(
         if disc:
             story.append(Spacer(1, 6))
             story.append(Paragraph(html.escape(disc), muted_style))
+
+    # ---------------------------------------------------------------
+    # Kratek zaključek at the end of the last page
+    # ---------------------------------------------------------------
+    concl_lines = _build_pdf_conclusion_lines(
+        spatial_bundle,
+        mcda_result=mcda_result,
+        model_3d_eval=model_3d_eval,
+        permissibility_result=eff_perm,
+        compliance_audit=compliance_audit,
+        app_mode=eff_mode,
+    )
+    if concl_lines:
+        story.append(Spacer(1, 8))
+        concl_html = "<b>Kratek zaključek</b><br/>" + "<br/>".join(
+            f"• {html.escape(ln)}" for ln in concl_lines
+        )
+        concl_tbl = Table([[Paragraph(concl_html, body_style)]], colWidths=[available_width])
+        concl_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0FDFA")),
+                    ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor("#0F766E")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        story.append(concl_tbl)
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -3383,12 +3703,13 @@ def build_full_elaborat_pdf(
                     title="1. Območje analize in izvor prostorskih podatkov",
                 )
 
+                roads_lbl_fb, svc_lbl_fb = _pdf_format_osm_distance_labels(spatial_bundle, stats)
                 stat_rows = [
                     ["Nadmorska višina [m n.m.]", f"{float(stats.get('elev_min_m', 0)):.0f} – {float(stats.get('elev_max_m', 0)):.0f} m", f"Povprečje: {float(stats.get('elev_mean_m', 0)):.0f} m"],
                     ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg', 0)):.1f}°", "Izračun iz DMR (D96/TM)"],
                     ["Indeks osončenosti [0–100]", f"Povprečje: {float(stats.get('solar_mean', 0)):.1f} / 100", "Prilagojeno za ~46° N (J/JV/JZ)"],
                     ["Vegetacija (NDVI) in raba tal", f"NDVI: {float(stats.get('ndvi_mean', 0)):.2f}", f"Gozd: {float(stats.get('forest_pct', 0)):.1f} % · Pozidano: {float(stats.get('builtup_pct', 0)):.1f} %"],
-                    ["Prometna in storitvena dostopnost", f"Ceste: {float(stats.get('dist_roads_mean_m', 0)):.0f} m", f"Storitve: {float(stats.get('dist_services_mean_m', 0)):.0f} m"],
+                    ["Prometna in storitvena dostopnost", roads_lbl_fb, svc_lbl_fb],
                 ]
                 ax_t2 = fig1.add_axes([0.045, y_top - 0.44, 0.91, 0.17])
                 _pdf_draw_styled_table(

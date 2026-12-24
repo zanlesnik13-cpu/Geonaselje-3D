@@ -2473,6 +2473,8 @@ def compute_bundle_stats(
     master_grid: dict[str, Any],
     rasters: dict[str, xr.DataArray],
     osm_counts: dict[str, int],
+    *,
+    osm_ok: bool = True,
 ) -> dict[str, Any]:
     """Compute clean geodetic KPI statistics for UI cards and AI planning reports."""
     elev = rasters["elevation_m"].values
@@ -2500,6 +2502,11 @@ def compute_bundle_stats(
     builtup_pct = float(np.mean(wc_valid == 50) * 100.0) if wc_valid.size else None
     farmland_pct = float(np.mean(np.isin(wc_valid, [30, 40])) * 100.0) if wc_valid.size else None
 
+    roads_cnt = int(osm_counts.get("roads", 0))
+    services_cnt = int(osm_counts.get("services", 0))
+    has_roads = bool(osm_ok) and roads_cnt > 0
+    has_services = bool(osm_ok) and services_cnt > 0
+
     return {
         "area_ha": round(float(master_grid["area_ha"]), 1),
         "resolution_m": float(master_grid["resolution_m"]),
@@ -2513,16 +2520,21 @@ def compute_bundle_stats(
         "solar_mean": _safe_stat(solar, np.mean),
         "pct_high_solar_ge70": pct_high_solar,
         "ndvi_mean": _safe_stat(ndvi, np.mean),
-        "dist_roads_median_m": _safe_stat(dist_roads, np.median),
-        "dist_services_median_m": _safe_stat(dist_services, np.median),
+        "dist_roads_mean_m": _safe_stat(dist_roads, np.mean) if has_roads else None,
+        "dist_roads_median_m": _safe_stat(dist_roads, np.median) if has_roads else None,
+        "dist_services_mean_m": _safe_stat(dist_services, np.mean) if has_services else None,
+        "dist_services_median_m": _safe_stat(dist_services, np.median) if has_services else None,
         "pct_flood_risk_ge40": pct_flood_risk,
         "pct_landslide_risk_ge40": pct_landslide_risk,
         "forest_pct": forest_pct,
         "builtup_pct": builtup_pct,
         "farmland_pct": farmland_pct,
-        "osm_roads": int(osm_counts.get("roads", 0)),
+        "osm_available": bool(osm_ok),
+        "roads_count": roads_cnt,
+        "services_count": services_cnt,
+        "osm_roads": roads_cnt,
         "osm_buildings": int(osm_counts.get("buildings", 0)),
-        "osm_services": int(osm_counts.get("services", 0)),
+        "osm_services": services_cnt,
         "osm_waterways": int(osm_counts.get("waterways", 0)),
     }
 
@@ -2644,7 +2656,7 @@ def load_all_spatial_factors(
                 masked_rgb_vars[str(b)] = make_master_dataarray(barr, master_grid, name=str(b), units="reflectance")
             rgb_ds = xr.Dataset(masked_rgb_vars).rio.write_crs(TARGET_CRS, inplace=False)
 
-    stats = compute_bundle_stats(master_grid, rasters, osm["counts"])
+    stats = compute_bundle_stats(master_grid, rasters, osm["counts"], osm_ok=bool(osm["osm_ok"]))
 
     provenance = [
         {
@@ -2748,6 +2760,7 @@ def load_all_spatial_factors(
         "dem_is_official": terrain["is_official"],
         "s2_meta": sat["s2_meta"],
         "osm_ok": osm["osm_ok"],
+        "osm_available": osm["osm_ok"],
         "osm_status_msg": osm.get("osm_status_msg", ""),
         "flood_provenance": hazards["flood_provenance"],
         "flood_is_official": hazards["flood_is_official"],

@@ -803,8 +803,8 @@ def _render_kpi_strip(bundle: dict[str, Any]) -> None:
       </div>
       <div class="gn-kpi-card">
         <div class="gn-kpi-label">OSM stavbe / storitve</div>
-        <div class="gn-kpi-value">{stats['osm_buildings']} / {stats['osm_services']}</div>
-        <div class="gn-kpi-sub">Ceste: {stats['osm_roads']} odsekov</div>
+        <div class="gn-kpi-value">{f"{stats['osm_buildings']} / {stats['osm_services']}" if (bundle.get("osm_available", bundle.get("osm_ok", True)) is not False) else "OSM nedosegljiv"}</div>
+        <div class="gn-kpi-sub">{f"Ceste: {stats['osm_roads']} odsekov" if (bundle.get("osm_available", bundle.get("osm_ok", True)) is not False) else "Ceste: Ni podatka (OSM nedosegljiv)"}</div>
       </div>
     </div>
     """
