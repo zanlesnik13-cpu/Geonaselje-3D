@@ -451,18 +451,37 @@ def build_exclusion_mask(
 
     mask_forest = _get_raster_array(spatial_bundle, "forest_mask", fill_value=0.0) > 0.5
 
+    flood_is_off = bool(spatial_bundle.get("flood_is_official")) or (
+        "uradni" in str(spatial_bundle.get("flood_provenance") or "").lower()
+    )
+    land_is_off = bool(spatial_bundle.get("landslide_is_official")) or (
+        "uradni" in str(spatial_bundle.get("landslide_provenance") or "").lower()
+    )
+
     specs = (
-        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings),
-        ("exclude_water", "Vodne površine (+15 m priobalni pas)", bool(cfg.get("exclude_water", True)), mask_water),
-        ("exclude_flood_zones", "Poplavna območja (visoka nevarnost)", bool(cfg.get("exclude_flood_zones", True)), mask_flood),
-        ("exclude_landslide_zones", "Plazljiva območja (visoka nevarnost)", bool(cfg.get("exclude_landslide_zones", True)), mask_landslide),
-        ("exclude_steep_slopes", f"Strma pobočja (naklon > {max_slope:.0f}°)", bool(cfg.get("exclude_steep_slopes", True)), mask_steep),
-        ("exclude_forest", "Varstvo gozdov (izključitev gozda)", bool(cfg.get("exclude_forest", False)), mask_forest),
+        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings, "Kartografski / satelitski sloj (OSM / WorldCover)"),
+        ("exclude_water", "Vodne površine (+15 m priobalni pas)", bool(cfg.get("exclude_water", True)), mask_water, "Kartografski / satelitski sloj (OSM / WorldCover)"),
+        (
+            "exclude_flood_zones",
+            "Poplavna območja (visoka nevarnost)",
+            bool(cfg.get("exclude_flood_zones", True)),
+            mask_flood,
+            "Uradni sloj (DRSV)" if flood_is_off else "Informativni približek (DEM)",
+        ),
+        (
+            "exclude_landslide_zones",
+            "Plazljiva območja (visoka nevarnost)",
+            bool(cfg.get("exclude_landslide_zones", True)),
+            mask_landslide,
+            "Uradni sloj (GeoZS)" if land_is_off else "Informativni približek (DEM)",
+        ),
+        ("exclude_steep_slopes", f"Strma pobočja (naklon > {max_slope:.0f}°)", bool(cfg.get("exclude_steep_slopes", True)), mask_steep, "Izračun iz DMR"),
+        ("exclude_forest", "Varstvo gozdov (izključitev gozda)", bool(cfg.get("exclude_forest", False)), mask_forest, "Satelitski sloj (WorldCover)"),
     )
 
     combined = np.zeros((h, w), dtype=bool)
     breakdown: list[dict[str, Any]] = []
-    for key, label_sl, enabled, layer_mask in specs:
+    for key, label_sl, enabled, layer_mask, src_type_sl in specs:
         px_count = int(np.sum(layer_mask)) if enabled else 0
         area_ha = px_count * cell_area_ha
         pct = (area_ha / total_area_ha) * 100.0
@@ -472,6 +491,7 @@ def build_exclusion_mask(
             {
                 "key": key,
                 "label_sl": label_sl,
+                "source_type_sl": src_type_sl,
                 "enabled": enabled,
                 "pixels": px_count,
                 "area_ha": round(area_ha, 2),
@@ -746,10 +766,10 @@ def run_mcda_analysis(
         # Prepend legal permissibility exclusion reasons to breakdown for full transparency
         perm_cls = np.asarray(perm_res_used["permissibility_class"].values, dtype=np.uint8)
         legal_rows: list[dict[str, Any]] = []
-        for cid_p, lbl_p in (
-            (3, f"RDEČA — Pravna prepoved / nedopustna raba za Tip {typo}"),
-            (2, "RUMENA — Pogojno dopustno / potrebne dodatne preveritve (izključeno iz samodejne izbire)"),
-            (4, "SIVA — Manjkajoči pravni podatki (npr. manjkajoč uradni OPN)"),
+        for cid_p, lbl_p, src_p in (
+            (3, f"RDEČA — Pravna prepoved / nedopustna raba za Tip {typo}", "Uradni OPN / pravni režim"),
+            (2, "RUMENA — Pogojno dopustno / potrebne dodatne preveritve (izključeno iz samodejne izbire)", "Uradni OPN / pravni režim"),
+            (4, "SIVA — Manjkajoči pravni podatki (npr. manjkajoč uradni OPN)", "Manjkajoč uradni OPN / pravni sloj"),
         ):
             px_p = int(np.sum((perm_cls == cid_p) & aoi_mask))
             if px_p > 0:
@@ -758,6 +778,7 @@ def run_mcda_analysis(
                     {
                         "key": f"perm_class_{cid_p}",
                         "label_sl": lbl_p,
+                        "source_type_sl": src_p,
                         "enabled": True,
                         "locked": True,
                         "pixels": px_p,
@@ -860,6 +881,14 @@ def run_mcda_analysis(
     c5 = class_areas[4]
     c4 = class_areas[3]
     no_cand_msg = NO_CANDIDATE_MESSAGE_SL if len(candidates) == 0 else None
+    zelena_ha = float(((perm_res_used or {}).get("metrics") or {}).get("zelena_ha", 0.0))
+    frag_diag_sl: str | None = None
+    if eff_mode == "compliant" and len(candidates) == 0 and zelena_ha > 0.0:
+        frag_diag_sl = (
+            f"V občini je sicer {zelena_ha:.1f} ha potencialno dopustnih (zelenih) površin, "
+            f"vendar noben posamezni strnjen sklop ne dosega minimalne zahtevane velikosti kandidata ({float(min_area_ha):.1f} ha). "
+            "Zmanjšajte drsnik 'Min. površina kandidatnega območja [ha]' ali preverite razpršenost v tabeli spodaj."
+        )
 
     return {
         "mode": eff_mode,
@@ -867,6 +896,8 @@ def run_mcda_analysis(
         "permissibility_result": perm_res_used,
         "m_dopustnost": m_dopustnost,
         "no_candidate_message": no_cand_msg,
+        "fragmentation_diagnostic_sl": frag_diag_sl,
+        "min_area_ha": round(float(min_area_ha), 2),
         "suitability_score": suit_score_da,
         "suitability_score_zeroed": score_zeroed,
         "suitability_class": suit_class_da,

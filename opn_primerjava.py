@@ -15,6 +15,7 @@ Operates strictly on the unified Slovenian D96/TM (EPSG:3794) master grid:
 
 from __future__ import annotations
 
+import html
 import io
 import math
 import os
@@ -1663,14 +1664,74 @@ def evaluate_permissibility_map(
     }
 
 
+def _build_zone_popup_html(props: dict[str, Any]) -> str:
+    """Build a clean, scrollable HTML popup card for an OPN/permissibility polygon."""
+    esc = lambda v: html.escape(str(v if v is not None and str(v).strip() else "—"))
+    status_hex = str(props.get("hex") or "#334155")
+    if not re.match(r"^#[0-9A-Fa-f]{3,8}$", status_hex):
+        status_hex = "#334155"
+    kategorija = esc(props.get("kategorija") or "—")
+    pnrp = str(props.get("pnrp") or "—").strip()
+    eup = str(props.get("eup") or "—").strip()
+    nrp_eup = esc(f"{pnrp} / {eup}" if eup and eup != "—" else pnrp)
+    akt = esc(props.get("akt") or "—")
+    tipologije = esc(props.get("tipologije") or "—")
+    razlogi = esc(props.get("razlogi_izkljucitve") or "—")
+    posebni = esc(props.get("posebni_pogoji") or "—")
+    vir = str(props.get("vir") or "—").strip()
+    datum = str(props.get("datum") or "").strip()
+    clen = str(props.get("clen") or "").strip()
+    vir_parts = [vir]
+    if datum and datum != "—":
+        vir_parts.append(f"({datum})")
+    if clen and clen != "—":
+        vir_parts.append(f"· {clen}")
+    vir_datum = esc(" ".join(vir_parts))
+
+    raw_omejitve = str(props.get("omejitve") or "").strip()
+    if raw_omejitve and raw_omejitve != "—":
+        items = [it.strip() for it in raw_omejitve.split(";") if it.strip()]
+        if len(items) > 1:
+            omejitve_html = (
+                "<ul style='margin:2px 0 4px 16px;padding:0;list-style:disc;'>"
+                + "".join(f"<li style='margin:1px 0;'>{html.escape(it)}</li>" for it in items)
+                + "</ul>"
+            )
+        else:
+            omejitve_html = f"<span>{html.escape(items[0])}</span>"
+    else:
+        omejitve_html = "<span>Brez zaznanih omejitev</span>"
+
+    return (
+        "<div style='min-width: 280px; max-width: 360px; max-height: 260px; overflow-y: auto; "
+        "font-size: 12px; line-height: 1.4; padding: 4px 6px; "
+        "font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0F172A;'>"
+        "<div style='display:flex;align-items:center;gap:6px;margin-bottom:6px;"
+        "padding-bottom:5px;border-bottom:1px solid #E2E8F0;'>"
+        f"<span style='display:inline-block;width:10px;height:10px;border-radius:50%;flex-shrink:0;"
+        f"background:{status_hex};border:1px solid rgba(15,23,42,0.2);'></span>"
+        f"<span><b>Status:</b> {kategorija}</span>"
+        "</div>"
+        f"<div style='margin-bottom:4px;'><b>NRP / EUP:</b> {nrp_eup}</div>"
+        f"<div style='margin-bottom:4px;'><b>Akt:</b> {akt}</div>"
+        f"<div style='margin-bottom:4px;'><b>Dopustne tipologije:</b> {tipologije}</div>"
+        f"<div style='margin-bottom:4px;'><b>Omejitve:</b> {omejitve_html}</div>"
+        f"<div style='margin-bottom:4px;'><b>Razlogi izključitve:</b> {razlogi}</div>"
+        f"<div style='margin-bottom:4px;'><b>Posebni pogoji:</b> {posebni}</div>"
+        f"<div style='margin-top:6px;padding-top:4px;border-top:1px solid #F1F5F9;"
+        f"font-size:11px;color:#475569;'><b>Vir in datum:</b> {vir_datum}</div>"
+        "</div>"
+    )
+
+
 def build_permissibility_map(
     spatial_bundle: dict[str, Any],
     perm_result: dict[str, Any],
     *,
     opacity: float = 0.72,
-    height: int = 470,
+    height: int = 500,
 ) -> Any:
-    """Build interactive Leaflet map 'Dopustnost stanovanjske gradnje' with collapsible LayerControl & rich zone tooltips."""
+    """Build interactive Leaflet map 'Dopustnost stanovanjske gradnje' with concise 2-line hover tooltips & scrollable click popups."""
     import folium
     from map_overlay import build_satellite_slippy_map, raster_to_map_overlay_png
 
@@ -1708,47 +1769,53 @@ def build_permissibility_map(
         add_layer_control=False,
     )
 
+    fmap.get_root().header.add_child(
+        folium.Element(
+            "<style>"
+            ".leaflet-popup-content { margin: 8px 10px !important; width: auto !important; }"
+            ".leaflet-popup-content table { border-collapse: collapse; margin: 0; padding: 0; width: 100%; }"
+            ".leaflet-popup-content td { padding: 0 !important; border: none !important; }"
+            "</style>"
+        )
+    )
+
     z_gj = perm_result.get("zones_geojson") or {}
     if z_gj.get("features"):
+        enriched_features: list[dict[str, Any]] = []
+        for feat in z_gj["features"]:
+            props = dict(feat.get("properties") or {})
+            pnrp = str(props.get("pnrp") or "—").strip()
+            eup = str(props.get("eup") or "—").strip()
+            props["nrp_eup"] = f"{pnrp} / {eup}" if eup and eup != "—" else pnrp
+            props["popup_html"] = _build_zone_popup_html(props)
+            enriched_features.append(
+                {
+                    "type": feat.get("type", "Feature"),
+                    "geometry": feat.get("geometry"),
+                    "properties": props,
+                }
+            )
+        enriched_gj = {"type": "FeatureCollection", "features": enriched_features}
+
         fg_z = folium.FeatureGroup(name="🔎 Podrobnosti območij (OPN / EUP / omejitve)", show=True)
         tooltip = folium.GeoJsonTooltip(
-            fields=[
-                "kategorija",
-                "pnrp",
-                "eup",
-                "akt",
-                "tipologije",
-                "omejitve",
-                "razlogi_izkljucitve",
-                "posebni_pogoji",
-                "pip_status",
-                "vir",
-                "datum",
-                "clen",
-            ],
-            aliases=[
-                "Presoja:",
-                "NRP:",
-                "EUP:",
-                "Prostorski akt:",
-                "Dopustne tipologije:",
-                "Zaznane omejitve:",
-                "Razlogi izključitve:",
-                "Posebni pogoji:",
-                "Status PIP:",
-                "Vir podatkov:",
-                "Datum / veljavnost:",
-                "Pravna podlaga:",
-            ],
-            sticky=False,
+            fields=["kategorija", "nrp_eup"],
+            aliases=["Status:", "NRP / EUP:"],
+            sticky=True,
             style=(
-                "background-color:#FFFFFF;color:#0F172A;border:1px solid #CBD5E1;border-radius:8px;"
-                "padding:8px 10px;font-size:11.5px;max-width:360px;white-space:normal;"
-                "box-shadow:0 4px 14px rgba(15,23,42,0.18);"
+                "background-color:#FFFFFF;color:#0F172A;border:1px solid #CBD5E1;border-radius:6px;"
+                "padding:5px 8px;font-size:12px;line-height:1.35;max-width:280px;white-space:normal;"
+                "box-shadow:0 3px 10px rgba(15,23,42,0.16);"
             ),
         )
+        popup = folium.GeoJsonPopup(
+            fields=["popup_html"],
+            labels=False,
+            max_width=380,
+            style="background:transparent;border:none;box-shadow:none;padding:0;margin:0;",
+        )
         folium.GeoJson(
-            z_gj,
+            enriched_gj,
             style_function=lambda f: {
                 "color": (f.get("properties") or {}).get("hex", "#334155"),
                 "weight": 1.2,
@@ -1761,6 +1828,7 @@ def build_permissibility_map(
                 "fillOpacity": 0.16,
             },
             tooltip=tooltip,
+            popup=popup,
         ).add_to(fg_z)
         fg_z.add_to(fmap)
 

@@ -42,7 +42,11 @@ from ai_pomocnik import (
     route_geonaselje_message,
 )
 from geodezija_crs import export_to_geotiff_bytes
-from kartografija import build_full_elaborat_pdf
+from kartografija import (
+    build_full_elaborat_pdf,
+    get_elaborat_municipality_slug,
+    get_elaborat_pdf_filename,
+)
 from map_overlay import (
     GURS_KN_LAYERS,
     GURS_WMS_ENDPOINT,
@@ -550,8 +554,7 @@ def _render_switch_to_mode2_button(key_suffix: str) -> None:
 
 def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
     """Assemble and cache the complete formatted PDF elaborat from all completed session results."""
-    mg = bundle["master_grid"]
-    slug = mg.get("municipality_key") or slugify_municipality_name(mg.get("municipality_label") or "slovenija") or "slovenija"
+    slug = get_elaborat_municipality_slug(bundle)
     m3d_res = st.session_state.get("model_3d_result")
     m3d_gen = m3d_res.get("generated") if isinstance(m3d_res, dict) else None
     m3d_eval = m3d_res.get("evaluated") if isinstance(m3d_res, dict) else None
@@ -1500,8 +1503,8 @@ def _render_permissibility_section(
     )
 
     with st.expander("🗺️ Karta: Dopustnost stanovanjske gradnje (4 kategorije + vpogled v območja)", expanded=show_map_expanded):
-        pmap = build_permissibility_map(bundle, perm_res, opacity=float(perm_op), height=460)
-        components.html(pmap.get_root().render(), height=470, scrolling=False)
+        pmap = build_permissibility_map(bundle, perm_res, opacity=float(perm_op), height=500)
+        components.html(pmap.get_root().render(), height=515, scrolling=False)
         leg_items = "".join(
             f"<span style='display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:#334155;'>"
             f"<span style='width:12px;height:12px;border-radius:3px;background:{DOPUSTNOST_CLASSES[c]['hex']};"
@@ -1699,11 +1702,22 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             st.session_state["selected_candidate_site"] = candidates[sel_idx]
         else:
             st.error(f"🚫 {mcda_res.get('no_candidate_message') or NO_CANDIDATE_MESSAGE_SL}")
+            eff_perm_for_diag = perm_res or mcda_res.get("permissibility_result") or {}
+            zelena_ha = float((eff_perm_for_diag.get("metrics") or {}).get("zelena_ha", 0.0))
+            if zelena_ha > 0.0 and len(candidates) == 0:
+                min_ha = float(min_area_ha)
+                frag_diag = mcda_res.get("fragmentation_diagnostic_sl") or (
+                    f"V občini je sicer {zelena_ha:.1f} ha potencialno dopustnih (zelenih) površin, "
+                    f"vendar noben posamezni strnjen sklop ne dosega minimalne zahtevane velikosti kandidata ({min_ha:.1f} ha). "
+                    "Zmanjšajte drsnik 'Min. površina kandidatnega območja [ha]' ali preverite razpršenost v tabeli spodaj."
+                )
+                st.info(f"ℹ️ {frag_diag}")
             if is_mode1:
                 _render_switch_to_mode2_button("ws3_mcda_empty")
             eb_rows = [
                 {
                     "Razlog izključitve": r["label_sl"],
+                    "Vir / tip sloja": r.get("source_type_sl") or "Prostorski sloj",
                     "Površina [ha]": r["area_ha"],
                     "Delež območja [%]": r["pct_aoi"],
                 }
@@ -1712,6 +1726,28 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             ]
             if eb_rows:
                 st.markdown("##### Pregled razlogov izključitve")
+                flood_off = bool(bundle.get("flood_is_official")) or (
+                    "uradni" in str(bundle.get("flood_provenance") or "").lower()
+                )
+                land_off = bool(bundle.get("landslide_is_official")) or (
+                    "uradni" in str(bundle.get("landslide_provenance") or "").lower()
+                )
+                proxy_parts = []
+                if not flood_off:
+                    proxy_parts.append("poplave (DEM + vodotoki)")
+                if not land_off:
+                    proxy_parts.append("plazljivost (naklon DEM)")
+                if proxy_parts:
+                    proxy_note = (
+                        f"informativne približke na podlagi DEM ({', '.join(proxy_parts)}), "
+                        "saj uradni sloj DRSV/GeoZS ni naložen."
+                    )
+                else:
+                    proxy_note = "uradne naložene sloje nevarnosti (DRSV/GeoZS) ter kartografske/DMR omejitve."
+                st.caption(
+                    f"ℹ️ **Opomba k virom:** Tabela ločuje **uradni OPN sloj** (pravne kategorije RDEČA / RUMENA / SIVA) "
+                    f"in **tehnične oz. naravne omejitve** — slednje trenutno vključujejo {proxy_note}"
+                )
                 st.dataframe(pd.DataFrame(eb_rows), use_container_width=True, hide_index=True)
 
         # Geoinformatics II: Interactive MCDA Sensitivity Analysis (OAT ±% + 4 Scenarios)
@@ -1853,7 +1889,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
                     st.download_button(
                         "💾 Prenesi analizo občutljivosti (.csv)",
                         data=stab_df.to_csv(index=False).encode("utf-8"),
-                        file_name=f"geonaselje_obcutljivost_{bundle['master_grid']['municipality_key'] or 'slovenija'}.csv",
+                        file_name=f"geonaselje_obcutljivost_{get_elaborat_municipality_slug(bundle)}.csv",
                         mime="text/csv",
                         use_container_width=True,
                         key="ws3_dl_sens_csv",
@@ -2368,7 +2404,7 @@ def _render_opn_workspace_studio(bundle: dict[str, Any], mcda_res: dict[str, Any
     st.markdown("#### 🖨️ Izvoz kart (300 DPI, D96/TM) in podatkov za poročilo")
     if _cur_mode_ws4 == "evaluate_opn":
         st.caption(f"⚠️ {HYPOTHETICAL_MODE2_WARNING_SL}")
-    slug = bundle["master_grid"]["municipality_key"] or "slovenija"
+    slug = get_elaborat_municipality_slug(bundle)
     e1, e2, e3, e4, e5 = st.columns(5)
     with e1:
         png_opn = render_geonaselje_print_map(bundle, mcda_result=mcda_res, opn_result=opn_res, map_type="opn", app_mode=_cur_mode_ws4, fmt="png")
@@ -3843,7 +3879,7 @@ def _render_workspace_5_studio(
     st.markdown("#### 💾 Izvoz 3D modela (CityJSON v2.0, GeoJSON) in celovitega tehničnega poročila")
     if _cur_mode_ws5 == "evaluate_opn":
         st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
-    slug = bundle["master_grid"]["municipality_key"] or "slovenija"
+    slug = get_elaborat_municipality_slug(bundle)
 
     # Build & structurally validate CityJSON v2.0 for active concept + active LoD
     _cj_dict, cj_bytes, cj_val = export_settlement_to_cityjson(

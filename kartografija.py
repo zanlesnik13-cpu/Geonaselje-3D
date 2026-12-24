@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import copy
 import gc
+import html
 import io
 import math
+import re
+import textwrap
 from datetime import date
+from pathlib import Path
 from typing import Any, Sequence
 
 import matplotlib
@@ -2389,6 +2393,33 @@ def _pdf_add_header_footer(
     )
 
 
+def get_elaborat_municipality_slug(spatial_bundle: dict[str, Any] | None) -> str:
+    """Return a clean ASCII filename slug for the active municipality (e.g. 'bled', 'sempeter_vrtojba')."""
+    mg = (spatial_bundle or {}).get("master_grid") or {}
+    raw = mg.get("municipality_key") or mg.get("municipality_label") or "slovenija"
+    s = str(raw).strip()
+    # Drop trailing parenthetical annotations like "(46.3680° N, 14.1130° E)" or "(celotna občina)"
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip()
+    # Normalize Slovenian diacritics
+    trans = str.maketrans(
+        {"č": "c", "Č": "c", "š": "s", "Š": "s", "ž": "z", "Ž": "z", "đ": "d", "Đ": "d", "ć": "c", "Ć": "c"}
+    )
+    s = s.translate(trans).lower()
+    for prefix in ("mestna obcina ", "celotna obcina ", "obcina "):
+        if s.startswith(prefix):
+            s = s[len(prefix) :].strip()
+    slug = "".join(ch if ch.isalnum() else "_" for ch in s)
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    slug = slug.strip("_")
+    return slug or "slovenija"
+
+
+def get_elaborat_pdf_filename(spatial_bundle: dict[str, Any] | None) -> str:
+    """Return dynamic municipality-specific PDF elaborat filename (e.g. 'geonaselje_3d_elaborat_bled.pdf')."""
+    return f"geonaselje_3d_elaborat_{get_elaborat_municipality_slug(spatial_bundle)}.pdf"
+
+
 def _pdf_draw_styled_table(
     ax: plt.Axes,
     col_labels: list[str],
@@ -2398,23 +2429,35 @@ def _pdf_draw_styled_table(
     font_size: float = 7.4,
     title: str = "",
 ) -> None:
-    """Render a crisp publication-grade table inside a Matplotlib Axes with alternating row shading."""
+    """Render a crisp publication-grade table inside a Matplotlib Axes with wrapped cell text."""
     ax.axis("off")
     if title:
         ax.set_title(title, loc="left", fontsize=9.5, fontweight="bold", color="#0F172A", pad=4, family="DejaVu Sans")
     if not rows:
         ax.text(0.0, 0.7, "Ni razpoložljivih podatkov.", fontsize=8.0, color="#64748B", family="DejaVu Sans")
         return
+    widths = col_widths or [1.0 / max(1, len(col_labels))] * len(col_labels)
+    wrapped_rows: list[list[str]] = []
+    max_lines = 1
+    for row in rows:
+        wrow: list[str] = []
+        for idx, cell_val in enumerate(row):
+            w_frac = widths[idx] if idx < len(widths) else 0.2
+            chars_per_line = max(12, int(round(w_frac * 110.0)))
+            wrapped = textwrap.fill(str(cell_val if cell_val is not None else "—"), width=chars_per_line)
+            max_lines = max(max_lines, wrapped.count("\n") + 1)
+            wrow.append(wrapped)
+        wrapped_rows.append(wrow)
     tbl = ax.table(
-        cellText=rows,
+        cellText=wrapped_rows,
         colLabels=col_labels,
-        colWidths=col_widths,
+        colWidths=widths,
         loc="upper center",
         cellLoc="left",
     )
     tbl.auto_set_font_size(False)
     tbl.set_fontsize(font_size)
-    tbl.scale(1.0, 1.32)
+    tbl.scale(1.0, min(2.2, 1.25 + 0.35 * (max_lines - 1)))
     for (r_idx, c_idx), cell in tbl.get_celld().items():
         cell.set_edgecolor("#CBD5E1")
         cell.set_linewidth(0.55)
@@ -2442,6 +2485,752 @@ def _pdf_downsample_2d(arr: np.ndarray, max_dim: int = 360) -> np.ndarray:
     return arr[::step, ::step]
 
 
+def _register_rl_dejavu_fonts() -> tuple[str, str]:
+    """Register DejaVuSans and DejaVuSans-Bold in ReportLab for full Slovenian diacritics support."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    registered = set(pdfmetrics.getRegisteredFontNames())
+    if "DejaVuSans" in registered and "DejaVuSans-Bold" in registered:
+        return "DejaVuSans", "DejaVuSans-Bold"
+
+    mpl_ttf = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+    search_dirs = [
+        mpl_ttf,
+        Path("/usr/share/fonts/truetype/dejavu"),
+        Path("/usr/share/fonts/TTF"),
+    ]
+    reg_path: Path | None = None
+    bold_path: Path | None = None
+    for d in search_dirs:
+        if reg_path is None and (d / "DejaVuSans.ttf").is_file():
+            reg_path = d / "DejaVuSans.ttf"
+        if bold_path is None and (d / "DejaVuSans-Bold.ttf").is_file():
+            bold_path = d / "DejaVuSans-Bold.ttf"
+
+    if reg_path is not None:
+        if "DejaVuSans" not in registered:
+            pdfmetrics.registerFont(TTFont("DejaVuSans", str(reg_path)))
+        bold_name = "DejaVuSans"
+        if bold_path is not None:
+            if "DejaVuSans-Bold" not in registered:
+                pdfmetrics.registerFont(TTFont("DejaVuSans-Bold", str(bold_path)))
+            bold_name = "DejaVuSans-Bold"
+        pdfmetrics.registerFontFamily(
+            "DejaVuSans",
+            normal="DejaVuSans",
+            bold=bold_name,
+            italic="DejaVuSans",
+            boldItalic=bold_name,
+        )
+        return "DejaVuSans", bold_name
+
+    return "Helvetica", "Helvetica-Bold"
+
+
+def _fig_to_rl_image(fig: plt.Figure, width_pt: float, dpi: int = 180) -> Any:
+    """Render a Matplotlib figure to an in-memory PNG and wrap it in a ReportLab Image flowable."""
+    from reportlab.platypus import Image as RLImage
+
+    w_in, h_in = fig.get_size_inches()
+    aspect = (h_in / w_in) if w_in > 0 else 0.55
+    img_buf = io.BytesIO()
+    fig.savefig(img_buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="#FFFFFF")
+    img_buf.seek(0)
+    return RLImage(img_buf, width=width_pt, height=width_pt * aspect)
+
+
+def _rl_styled_table(
+    col_labels: list[str],
+    rows: list[list[Any]],
+    *,
+    col_fracs: list[float],
+    available_width: float,
+    font_name: str,
+    font_bold: str,
+    font_size: float = 8.0,
+) -> Any:
+    """Create a ReportLab Platypus Table with Paragraph-wrapped cells and proportional widths summing to available_width."""
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    total_f = float(sum(col_fracs)) or 1.0
+    col_widths = [available_width * (float(f) / total_f) for f in col_fracs]
+
+    hdr_style = ParagraphStyle(
+        "GnTblHdr",
+        fontName=font_bold,
+        fontSize=font_size,
+        leading=font_size + 2.2,
+        textColor=colors.white,
+        wordWrap="CJK",
+    )
+    cell_style = ParagraphStyle(
+        "GnTblCell",
+        fontName=font_name,
+        fontSize=font_size,
+        leading=font_size + 2.2,
+        textColor=colors.HexColor("#0F172A"),
+        wordWrap="CJK",
+    )
+
+    def _p(val: Any, st_obj: ParagraphStyle) -> Paragraph:
+        txt = html.escape(str(val if val is not None and str(val).strip() else "—")).replace("\n", "<br/>")
+        return Paragraph(txt, st_obj)
+
+    data: list[list[Any]] = [[_p(lbl, hdr_style) for lbl in col_labels]]
+    for row in rows:
+        data.append([_p(v, cell_style) for v in row])
+
+    tbl = Table(data, colWidths=col_widths, repeatRows=1)
+    style_cmds: list[tuple[Any, ...]] = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F766E")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]
+    for r_idx in range(1, len(data)):
+        bg = colors.HexColor("#F8FAFC") if r_idx % 2 == 0 else colors.white
+        style_cmds.append(("BACKGROUND", (0, r_idx), (-1, r_idx), bg))
+    tbl.setStyle(TableStyle(style_cmds))
+    return tbl
+
+
+def _build_full_elaborat_pdf_reportlab(
+    spatial_bundle: dict[str, Any],
+    mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
+    model_3d_gen: dict[str, Any] | None = None,
+    model_3d_eval: dict[str, Any] | None = None,
+    *,
+    permissibility_result: dict[str, Any] | None = None,
+    sensitivity_result: dict[str, Any] | None = None,
+    topology_report: dict[str, Any] | None = None,
+    benchmark_result: dict[str, Any] | None = None,
+    cityjson_validation: dict[str, Any] | None = None,
+    compliance_audit: dict[str, Any] | None = None,
+    app_mode: str | None = None,
+    lod_level: str = "LoD 2",
+) -> bytes:
+    """Generate a multi-page A4 academic PDF elaborat using ReportLab Platypus with full text wrapping."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import (
+        PageBreak,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    font_name, font_bold = _register_rl_dejavu_fonts()
+
+    mg = spatial_bundle["master_grid"]
+    stats = spatial_bundle.get("stats") or {}
+    prov = spatial_bundle.get("data_provenance") or {}
+    rasters = spatial_bundle.get("rasters") or {}
+    eff_perm = permissibility_result or (mcda_result or {}).get("permissibility_result")
+    eff_mode = app_mode or ((model_3d_gen or {}).get("app_mode")) or "compliant"
+    is_mode2 = eff_mode == "evaluate_opn"
+    mode_lbl = (
+        "Način 2 — Vrednotenje smiselnosti OPN (raziskovalni scenarij)"
+        if is_mode2
+        else "Način 1 — Načrtovanje v skladu s prostorskimi akti"
+    )
+    muni_lbl = str(mg.get("municipality_label") or "Slovenija")
+    res_m = float(mg.get("resolution_m") or 20.0)
+    today_s = date.today().strftime("%d. %m. %Y")
+    hdr_sub = f"{muni_lbl}  ·  {mode_lbl}  ·  D96/TM (EPSG:3794, {res_m:.0f} m)  ·  {today_s}"
+
+    opn_prov_rep = (
+        (opn_result or {}).get("opn_provenance")
+        or (eff_perm or {}).get("opn_provenance")
+        or spatial_bundle.get("opn_source_meta")
+        or {}
+    )
+    has_off_opn = bool(
+        (opn_result and opn_result.get("is_actual_opn_evaluation"))
+        or (eff_perm and eff_perm.get("has_official_opn"))
+        or spatial_bundle.get("opn_source_mode") == "official"
+    )
+    opn_src_txt = (
+        f"Uradni OPN: {opn_prov_rep.get('source_name') or 'PIS / GURS NRP'} "
+        f"(datum: {opn_prov_rep.get('downloaded_date') or today_s})"
+        if has_off_opn
+        else "Manjkajoči podatki (uradni OPN ni naložen)"
+    )
+
+    bbox_3794 = mg.get("bbox_3794") or (0.0, 0.0, 1000.0, 1000.0)
+    extent_km = [
+        float(bbox_3794[0]) / 1000.0,
+        float(bbox_3794[2]) / 1000.0,
+        float(bbox_3794[1]) / 1000.0,
+        float(bbox_3794[3]) / 1000.0,
+    ]
+
+    page_w, page_h = A4
+    margin_x = 13.5 * mm
+    top_margin = 24.5 * mm
+    bottom_margin = 14.0 * mm
+    available_width = page_w - 2.0 * margin_x
+
+    sec_style = ParagraphStyle(
+        "GnSecTitle",
+        fontName=font_bold,
+        fontSize=9.6,
+        leading=12.5,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=6,
+        spaceAfter=4,
+        wordWrap="CJK",
+    )
+    body_style = ParagraphStyle(
+        "GnBody",
+        fontName=font_name,
+        fontSize=8.0,
+        leading=10.8,
+        textColor=colors.HexColor("#0F172A"),
+        spaceAfter=3,
+        wordWrap="CJK",
+    )
+    body_bold_style = ParagraphStyle(
+        "GnBodyBold",
+        parent=body_style,
+        fontName=font_bold,
+    )
+    muted_style = ParagraphStyle(
+        "GnMuted",
+        fontName=font_name,
+        fontSize=7.5,
+        leading=10.0,
+        textColor=colors.HexColor("#475569"),
+        spaceAfter=3,
+        wordWrap="CJK",
+    )
+    warn_style = ParagraphStyle(
+        "GnWarn",
+        fontName=font_bold,
+        fontSize=8.0,
+        leading=11.0,
+        textColor=colors.HexColor("#92400E"),
+        wordWrap="CJK",
+    )
+
+    class _NumberedCanvas(rl_canvas.Canvas):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._saved_page_states: list[dict[str, Any]] = []
+
+        def showPage(self) -> None:
+            self._saved_page_states.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self) -> None:
+            num_pages = len(self._saved_page_states)
+            for state in self._saved_page_states:
+                self.__dict__.update(state)
+                self._draw_chrome(num_pages)
+                super().showPage()
+            super().save()
+
+        def _draw_chrome(self, total_pages: int) -> None:
+            self.saveState()
+            hdr_h = 20.5 * mm
+            self.setFillColor(colors.HexColor("#0F766E"))
+            self.rect(0, page_h - hdr_h, page_w, hdr_h, stroke=0, fill=1)
+            self.setFillColor(colors.white)
+            self.setFont(font_bold, 12.0)
+            self.drawString(margin_x, page_h - 8.8 * mm, "GeoNaselje 3D — Prostorsko-urbanistični elaborat")
+            # Wrap or fit subtitle strictly within available_width
+            sub_size = 7.8
+            while sub_size > 6.0 and self.stringWidth(hdr_sub, font_name, sub_size) > available_width:
+                sub_size -= 0.3
+            self.setFillColor(colors.HexColor("#CCFBF1"))
+            self.setFont(font_name, sub_size)
+            self.drawString(margin_x, page_h - 15.2 * mm, hdr_sub)
+            # Footer
+            self.setFillColor(colors.HexColor("#64748B"))
+            self.setFont(font_name, 7.2)
+            self.drawString(margin_x, 6.5 * mm, "GeoNaselje 3D · Državni koordinatni sistem D96/TM (EPSG:3794)")
+            self.drawRightString(page_w - margin_x, 6.5 * mm, f"Stran {self._pageNumber} / {total_pages}")
+            self.restoreState()
+
+    story: list[Any] = []
+
+    # ---------------------------------------------------------------
+    # PAGE 1: Naslovnica, opozorilo (Način 2), izvor podatkov, statistika + karta DMR
+    # ---------------------------------------------------------------
+    if is_mode2:
+        warn_p = Paragraph(
+            "OPOZORILO (Način 2): Raziskovalni scenarij. Prikazana pozidava je hipotetična in ne "
+            "predstavlja potrditve dopustnosti gradnje po veljavnih prostorskih aktih.",
+            warn_style,
+        )
+        warn_tbl = Table([[warn_p]], colWidths=[available_width])
+        warn_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFFBEB")),
+                    ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#F59E0B")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        story.append(warn_tbl)
+        story.append(Spacer(1, 5))
+
+    prov_rows: list[list[str]] = [
+        ["Občina / območje", f"{muni_lbl} ({mg.get('mode_label_sl', 'D96/TM')})"],
+        ["Koordinatni sistem / mreža", f"D96/TM (EPSG:3794) · ločljivost {res_m:.0f} m · površina {float(stats.get('area_ha', 0.0)):.1f} ha"],
+        ["Model reliefa (DMR)", str(spatial_bundle.get("dem_source") or "Copernicus DEM GLO-30")],
+        ["Poplave / Plazljivost", f"{spatial_bundle.get('flood_provenance', '—')} / {spatial_bundle.get('landslide_provenance', '—')}"],
+        ["Občinski prostorski načrt (OPN)", opn_src_txt],
+    ]
+    for pk, pv in prov.items():
+        if isinstance(pv, dict):
+            st_lbl = "Uradni podatek" if pv.get("status") == "official" else "Približek (odprti vir)"
+            prov_rows.append([f"Sloj {pk.upper()}", f"{st_lbl} — {pv.get('source_label', '')}"])
+    story.append(Paragraph("1. Območje analize in izvor prostorskih podatkov", sec_style))
+    story.append(
+        _rl_styled_table(
+            ["Podatkovni sloj / parameter", "Izvor in status zanesljivosti"],
+            prov_rows[:10],
+            col_fracs=[0.32, 0.68],
+            available_width=available_width,
+            font_name=font_name,
+            font_bold=font_bold,
+            font_size=7.8,
+        )
+    )
+    story.append(Spacer(1, 6))
+
+    stat_rows = [
+        ["Nadmorska višina [m n.m.]", f"{float(stats.get('elev_min_m', 0)):.0f} – {float(stats.get('elev_max_m', 0)):.0f} m", f"Povprečje: {float(stats.get('elev_mean_m', 0)):.0f} m"],
+        ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg', 0)):.1f}°", "Izračun iz DMR (D96/TM)"],
+        ["Indeks osončenosti [0–100]", f"Povprečje: {float(stats.get('solar_mean', 0)):.1f} / 100", "Prilagojeno za ~46° N (J/JV/JZ)"],
+        ["Vegetacija (NDVI) in raba tal", f"NDVI: {float(stats.get('ndvi_mean', 0)):.2f}", f"Gozd: {float(stats.get('forest_pct', 0)):.1f} % · Pozidano: {float(stats.get('builtup_pct', 0)):.1f} %"],
+        ["Prometna in storitvena dostopnost", f"Ceste: {float(stats.get('dist_roads_mean_m', 0)):.0f} m", f"Storitve: {float(stats.get('dist_services_mean_m', 0)):.0f} m"],
+    ]
+    story.append(Paragraph("2. Povzetek izračunanih prostorskih dejavnikov", sec_style))
+    story.append(
+        _rl_styled_table(
+            ["Prostorski dejavnik", "Glavna metrika", "Dodatni kazalnik"],
+            stat_rows,
+            col_fracs=[0.34, 0.30, 0.36],
+            available_width=available_width,
+            font_name=font_name,
+            font_bold=font_bold,
+            font_size=7.8,
+        )
+    )
+    story.append(Spacer(1, 8))
+
+    dem_da = rasters.get("elevation_m")
+    if dem_da is not None:
+        with plt.rc_context({"font.family": "DejaVu Sans"}):
+            fig_dem, ax_m1 = plt.subplots(figsize=(6.8, 3.2), facecolor="#FFFFFF")
+            try:
+                arr_dem = _pdf_downsample_2d(np.asarray(dem_da.values, dtype=np.float32))
+                im = ax_m1.imshow(arr_dem, extent=extent_km, cmap="terrain", origin="upper", aspect="equal")
+                cbar = fig_dem.colorbar(im, ax=ax_m1, fraction=0.036, pad=0.02)
+                cbar.set_label("Nadmorska višina [m n.m.]", fontsize=7.5)
+                cbar.ax.tick_params(labelsize=7.0)
+                ax_m1.set_title("Karta 1: Digitalni model reliefa (DMR) v D96/TM", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
+                ax_m1.set_xlabel("D96/TM E [km]", fontsize=7.5)
+                ax_m1.set_ylabel("D96/TM N [km]", fontsize=7.5)
+                ax_m1.tick_params(labelsize=7.0)
+                ax_m1.grid(True, linestyle="--", alpha=0.35, color="#475569")
+                story.append(_fig_to_rl_image(fig_dem, width_pt=available_width * 0.94, dpi=180))
+            finally:
+                plt.close(fig_dem)
+    else:
+        story.append(Paragraph("Rasterski sloj DMR ni na voljo.", muted_style))
+
+    # ---------------------------------------------------------------
+    # PAGE 2: Presoja dopustnosti, pravni režimi in MCDA + Top 5
+    # ---------------------------------------------------------------
+    if eff_perm or mcda_result:
+        story.append(PageBreak())
+        if isinstance(eff_perm, dict):
+            pm = eff_perm.get("metrics") or {}
+            reg_rows: list[list[str]] = [
+                ["ZELENA (Dopustno)", f"{float(pm.get('zelena_ha', 0)):.1f} ha ({float(pm.get('zelena_pct', 0)):.1f} %)", "Vstopa v MCDA", f"Tip {eff_perm.get('building_typology', 'A')}"],
+                ["RUMENA (Pogojno / soglasja)", f"{float(pm.get('rumena_ha', 0)):.1f} ha ({float(pm.get('rumena_pct', 0)):.1f} %)", "Potrebne preveritve", "Izključeno v Načinu 1"],
+                ["RDEČA (Prepoved / nedopustno)", f"{float(pm.get('rdeca_ha', 0)):.1f} ha ({float(pm.get('rdeca_pct', 0)):.1f} %)", "Pravno/prostorsko izklj.", "OPN / nevarnosti"],
+                ["SIVA (Manjkajoči podatki)", f"{float(pm.get('siva_ha', 0)):.1f} ha ({float(pm.get('siva_pct', 0)):.1f} %)", "Ni mogoče presoditi", "Manjkajoči sloji"],
+            ]
+            for r in (eff_perm.get("regime_summary") or [])[:8]:
+                reg_rows.append([
+                    str(r.get("regime_sl", "—")),
+                    f"{float(r.get('area_ha', 0.0)):.1f} ha",
+                    str(r.get("legal_status", "missing_data")),
+                    str(r.get("source", "—")),
+                ])
+            story.append(Paragraph("3. Presoja dopustnosti gradnje in preverjeni pravni režimi", sec_style))
+            story.append(
+                _rl_styled_table(
+                    ["Kategorija / pravni režim", "Površina", "Status", "Vir / opomba"],
+                    reg_rows,
+                    col_fracs=[0.30, 0.20, 0.22, 0.28],
+                    available_width=available_width,
+                    font_name=font_name,
+                    font_bold=font_bold,
+                    font_size=7.6,
+                )
+            )
+            story.append(Spacer(1, 6))
+
+        if mcda_result:
+            s_mc = mcda_result.get("summary") or {}
+            wpct = mcda_result.get("weights_pct") or {}
+            w_txt = ", ".join(f"{k}: {v:.0f}%" for k, v in wpct.items())
+            sens_txt = ""
+            if isinstance(sensitivity_result, dict) and sensitivity_result.get("n_scenarios"):
+                sens_txt = (
+                    f" · Občutljivost ({sensitivity_result.get('n_scenarios')} scen.): "
+                    f"stabilnost #1 = {float(sensitivity_result.get('top1_stability_pct', 0)):.1f} %"
+                )
+            story.append(
+                Paragraph(
+                    html.escape(
+                        f"MCDA povzetek: Razred 5 = {s_mc.get('class5_ha', 0):.1f} ha ({s_mc.get('class5_pct', 0):.1f} %) · "
+                        f"Razred 4 = {s_mc.get('class4_ha', 0):.1f} ha · Izključeno = {s_mc.get('excluded_ha', 0):.1f} ha{sens_txt}"
+                    ),
+                    body_bold_style,
+                )
+            )
+            if w_txt:
+                story.append(Paragraph(html.escape(f"Uteži: {w_txt}"), muted_style))
+
+            c_rows = []
+            for c in (mcda_result.get("candidate_sites") or [])[:5]:
+                c_rows.append([
+                    f"#{c['rank']}",
+                    str(c.get("location_hint") or c.get("label") or "—"),
+                    f"{float(c.get('area_ha', 0)):.2f} ha",
+                    f"{float(c.get('mean_score', 0)):.1f}/100",
+                    f"{c.get('mean_slope_deg', '—')}°",
+                    f"{c.get('mean_solar_index', '—')}/100",
+                ])
+            story.append(Paragraph("4. Najboljša kandidatna območja (Top 5 MCDA)", sec_style))
+            story.append(
+                _rl_styled_table(
+                    ["Rang", "Lokacija", "Površina", "Ocena", "Naklon", "Sonce"],
+                    c_rows if c_rows else [["—", "Ni ustreznih kandidatnih območij za izbrane pogoje", "0.00 ha", "—", "—", "—"]],
+                    col_fracs=[0.08, 0.36, 0.14, 0.14, 0.14, 0.14],
+                    available_width=available_width,
+                    font_name=font_name,
+                    font_bold=font_bold,
+                    font_size=7.6,
+                )
+            )
+            story.append(Spacer(1, 8))
+
+        with plt.rc_context({"font.family": "DejaVu Sans"}):
+            fig_m2, ax_m2 = plt.subplots(figsize=(6.8, 3.2), facecolor="#FFFFFF")
+            try:
+                plotted_m2 = False
+                if mcda_result and mcda_result.get("suitability_score") is not None:
+                    arr_sc = _pdf_downsample_2d(np.asarray(mcda_result["suitability_score"], dtype=np.float32))
+                    im2 = ax_m2.imshow(arr_sc, extent=extent_km, cmap="YlGn", vmin=0.0, vmax=100.0, origin="upper", aspect="equal")
+                    cb2 = fig_m2.colorbar(im2, ax=ax_m2, fraction=0.036, pad=0.02)
+                    cb2.set_label("Ocena primernosti MCDA [0–100]", fontsize=7.5)
+                    cb2.ax.tick_params(labelsize=7.0)
+                    for c in (mcda_result.get("candidate_sites") or [])[:5]:
+                        ce, cn = c.get("centroid_d96", (None, None))
+                        if ce is not None and cn is not None:
+                            ax_m2.scatter([ce / 1000.0], [cn / 1000.0], s=65, facecolor="#0F766E", edgecolor="#FFFFFF", linewidth=1.2, zorder=5)
+                            ax_m2.text(ce / 1000.0, cn / 1000.0, str(c["rank"]), color="#FFFFFF", fontsize=6.5, fontweight="bold", ha="center", va="center", zorder=6)
+                    ax_m2.set_title("Karta 2: Večkriterijska primernost prostora (MCDA) in Top 5 lokacij", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
+                    plotted_m2 = True
+                elif isinstance(eff_perm, dict) and eff_perm.get("permissibility_class") is not None:
+                    pgrid = _pdf_downsample_2d(np.asarray(eff_perm["permissibility_class"], dtype=np.uint8))
+                    cmap_p = mcolors.ListedColormap(["#FFFFFF", "#16A34A", "#EAB308", "#DC2626", "#94A3B8"])
+                    ax_m2.imshow(pgrid, extent=extent_km, cmap=cmap_p, vmin=0, vmax=4, origin="upper", aspect="equal")
+                    ax_m2.set_title("Karta 2: Dopustnost stanovanjske gradnje (ZELENA/RUMENA/RDEČA/SIVA)", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
+                    plotted_m2 = True
+                if plotted_m2:
+                    ax_m2.set_xlabel("D96/TM E [km]", fontsize=7.5)
+                    ax_m2.set_ylabel("D96/TM N [km]", fontsize=7.5)
+                    ax_m2.tick_params(labelsize=7.0)
+                    ax_m2.grid(True, linestyle="--", alpha=0.35, color="#475569")
+                    story.append(_fig_to_rl_image(fig_m2, width_pt=available_width * 0.94, dpi=180))
+            finally:
+                plt.close(fig_m2)
+
+    # ---------------------------------------------------------------
+    # PAGE 3: Primerjava z OPN (Matrika skladnosti, IoU + karta)
+    # ---------------------------------------------------------------
+    if opn_result is not None:
+        story.append(PageBreak())
+        m_opn = opn_result.get("metrics") or {}
+        opn_rows = [
+            ["Vir OPN", str(opn_result.get("opn_source_label", "—")), f"Stolpec: {opn_result.get('nrp_column', '—')}"],
+            ["Skladno (OPN + Model)", f"{float(m_opn.get('concordant_ha', 0)):.1f} ha", f"Potrjenost OPN: {float(m_opn.get('opn_validated_pct', 0)):.1f} %"],
+            ["Neizkoriščen potencial (zunaj OPN)", f"{float(m_opn.get('potential_ha', 0)):.1f} ha", "Primerna zemljišča izven stan. OPN"],
+            ["Konflikt / odstopanje (v OPN)", f"{float(m_opn.get('conflict_ha', 0)):.1f} ha", "Omejitve ali nizka primernost"],
+            ["Indeks prekrivanja (IoU / Jaccard)", f"{float(m_opn.get('jaccard_iou_pct', 0)):.1f} %", "Usklajenost modela in OPN"],
+        ]
+        story.append(Paragraph("5. Matrika skladnosti z OPN in indeks IoU", sec_style))
+        story.append(
+            _rl_styled_table(
+                ["Kazalnik skladnosti z OPN", "Vrednost", "Pojasnilo"],
+                opn_rows,
+                col_fracs=[0.34, 0.28, 0.38],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.8,
+            )
+        )
+        story.append(Spacer(1, 8))
+
+        cgrid = opn_result.get("concordance_grid")
+        if cgrid is not None:
+            with plt.rc_context({"font.family": "DejaVu Sans"}):
+                fig_om, ax_om = plt.subplots(figsize=(6.8, 3.3), facecolor="#FFFFFF")
+                try:
+                    c_ds = _pdf_downsample_2d(np.asarray(cgrid, dtype=np.uint8))
+                    cmap_c = mcolors.ListedColormap(["#F8FAFC", "#16A34A", "#2563EB", "#DC2626", "#E2E8F0"])
+                    ax_om.imshow(c_ds, extent=extent_km, cmap=cmap_c, vmin=0, vmax=4, origin="upper", aspect="equal")
+                    patches_c = [
+                        mpatches.Patch(color="#16A34A", label="Skladno (OPN + Model)"),
+                        mpatches.Patch(color="#2563EB", label="Neizkoriščen potencial"),
+                        mpatches.Patch(color="#DC2626", label="Konflikt / odstopanje"),
+                        mpatches.Patch(color="#E2E8F0", label="Ostalo"),
+                    ]
+                    ax_om.legend(handles=patches_c, loc="lower right", fontsize=6.8, framealpha=0.92)
+                    ax_om.set_title("Karta 3: Prostorska skladnost modela z OPN (D96/TM)", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
+                    ax_om.set_xlabel("D96/TM E [km]", fontsize=7.5)
+                    ax_om.set_ylabel("D96/TM N [km]", fontsize=7.5)
+                    ax_om.tick_params(labelsize=7.0)
+                    ax_om.grid(True, linestyle="--", alpha=0.35, color="#475569")
+                    story.append(_fig_to_rl_image(fig_om, width_pt=available_width * 0.94, dpi=180))
+                finally:
+                    plt.close(fig_om)
+            story.append(Spacer(1, 6))
+
+        causes = [c for c in (opn_result.get("conflict_causes") or []) if float(c.get("area_ha", 0)) > 0][:6]
+        if causes:
+            with plt.rc_context({"font.family": "DejaVu Sans"}):
+                fig_cb, ax_cb = plt.subplots(figsize=(6.8, 2.1), facecolor="#FFFFFF")
+                try:
+                    lbls = [textwrap.fill(str(c.get("vzrok", "—")), width=30) for c in causes][::-1]
+                    vals = [float(c.get("area_ha", 0.0)) for c in causes][::-1]
+                    ax_cb.barh(lbls, vals, color="#DC2626", alpha=0.82)
+                    ax_cb.set_xlabel("Površina konflikta [ha]", fontsize=7.5)
+                    ax_cb.set_title("Glavni vzroki konfliktov znotraj stanovanjskih površin OPN", fontsize=8.5, fontweight="bold", loc="left")
+                    ax_cb.tick_params(labelsize=7.0)
+                    ax_cb.grid(True, axis="x", linestyle="--", alpha=0.35)
+                    fig_cb.tight_layout()
+                    story.append(_fig_to_rl_image(fig_cb, width_pt=available_width * 0.94, dpi=180))
+                finally:
+                    plt.close(fig_cb)
+        else:
+            story.append(Paragraph("Ni zaznanih izrazitih konfliktov znotraj stanovanjskih površin OPN.", muted_style))
+
+    # ---------------------------------------------------------------
+    # PAGE 4: 3D zasnova naselja (LoD 0–2), topologija, CityJSON, 2D-vs-3D
+    # ---------------------------------------------------------------
+    if model_3d_gen is not None and model_3d_eval is not None:
+        story.append(PageBreak())
+        m3_rows: list[list[str]] = []
+        for ck in ("A", "B", "C"):
+            ev = (model_3d_eval.get("evaluations") or {}).get(ck)
+            if not ev:
+                continue
+            m3_rows.append([
+                str(ev.get("name_sl", ck)),
+                f"{ev.get('n_units', 0)} ({ev.get('target_units', 0)})",
+                str(ev.get("total_parking_spaces", 0)),
+                f"{float(ev.get('fz', 0)):.2f} / {float(ev.get('fi', 0)):.2f}",
+                f"{float(ev.get('fzp_pct', 0)):.0f} %",
+                f"{float(ev.get('cut_m3', 0)):.0f} / {float(ev.get('fill_m3', 0)):.0f}",
+                f"{float(ev.get('daily_sun_hours', 0)):.1f} h",
+                f"{float(ev.get('composite_score', 0)):.1f}",
+            ])
+        story.append(
+            Paragraph(
+                html.escape(
+                    f"6. Primerjava 3D urbanističnih zasnov ({model_3d_gen.get('site_label', '—')}, "
+                    f"{float(model_3d_gen.get('site_area_ha', 0)):.2f} ha, {lod_level})"
+                ),
+                sec_style,
+            )
+        )
+        story.append(
+            _rl_styled_table(
+                ["Zasnova", "Stan. (cilj)", "PM", "FZ / FI", "FZP", "Izkop/Nasip [m³]", "Sonce", "Ocena"],
+                m3_rows if m3_rows else [["—", "0", "0", "—", "—", "—", "—", "—"]],
+                col_fracs=[0.22, 0.11, 0.06, 0.12, 0.08, 0.21, 0.10, 0.10],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.6,
+            )
+        )
+        story.append(Spacer(1, 6))
+
+        tc_rows: list[list[str]] = []
+        if topology_report:
+            tc_rows.append([
+                "Topološka kontrola (5 pravil)",
+                f"{topology_report.get('valid_count', 0)} / {topology_report.get('total_buildings', 0)} stavb ({float(topology_report.get('pass_rate_pct', 0)):.1f} %)",
+            ])
+            for rinfo in (topology_report.get("rule_summary") or {}).values():
+                st_t = "Skladno" if rinfo.get("passed") else f"Napake: {rinfo.get('fail_count', 0)}"
+                tc_rows.append([str(rinfo.get("label_sl", "—")), st_t])
+        if cityjson_validation:
+            cj_st = "Veljaven CityJSON v2.0" if cityjson_validation.get("is_valid") else "Opozorila pri validaciji"
+            tc_rows.append([
+                "CityJSON v2.0 (EPSG:3794)",
+                f"{cj_st} · {cityjson_validation.get('n_buildings', 0)} stavb · {cityjson_validation.get('n_vertices', 0)} oglišč · {cityjson_validation.get('n_semantic_surfaces', 0)} ploskev (LoD {cityjson_validation.get('lod', lod_level)})",
+            ])
+        story.append(Paragraph("7. Topološka kontrola (5 pravil) in standard CityJSON v2.0", sec_style))
+        story.append(
+            _rl_styled_table(
+                ["Kontrola / standard", "Rezultat preverjanja"],
+                tc_rows if tc_rows else [["Topologija / CityJSON", "Ni bilo pognano v tej seji."]],
+                col_fracs=[0.36, 0.64],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.6,
+            )
+        )
+        story.append(Spacer(1, 8))
+
+        with plt.rc_context({"font.family": "DejaVu Sans"}):
+            fig_ch, (ax_ch1, ax_ch2) = plt.subplots(1, 2, figsize=(7.0, 2.8), facecolor="#FFFFFF")
+            try:
+                rec_key = model_3d_eval.get("recommended_key") or "A"
+                rec_ev = (model_3d_eval.get("evaluations") or {}).get(rec_key) or next(
+                    iter((model_3d_eval.get("evaluations") or {}).values()), {}
+                )
+                hourly = rec_ev.get("hourly_solar_curve") or []
+                if hourly:
+                    hrs = [float(h.get("hour", 0)) for h in hourly]
+                    pcts = [float(h.get("unshaded_pct", 0)) for h in hourly]
+                    ax_ch1.fill_between(hrs, pcts, color="#F59E0B", alpha=0.28)
+                    ax_ch1.plot(hrs, pcts, color="#D97706", linewidth=2.0, marker="o", markersize=3.5)
+                    ax_ch1.set_ylim(0, 105)
+                    ax_ch1.set_xlabel("Ura dneva", fontsize=7.5)
+                    ax_ch1.set_ylabel("Neosenčenost [%]", fontsize=7.5)
+                    ax_ch1.set_title(f"Urna osončenost (Zasnova {rec_key})", fontsize=8.5, fontweight="bold", loc="left")
+                    ax_ch1.tick_params(labelsize=7.0)
+                    ax_ch1.grid(True, linestyle="--", alpha=0.35)
+                else:
+                    ax_ch1.axis("off")
+
+                if benchmark_result and benchmark_result.get("records"):
+                    recs = benchmark_result["records"]
+                    x_lbls = [f"#{r['rank_2d']}" for r in recs]
+                    x_pos = np.arange(len(recs))
+                    s2d = [float(r.get("mcda_score_2d", 0)) for r in recs]
+                    s3d = [float(r.get("score_3d", 0)) for r in recs]
+                    ax_ch2.bar(x_pos - 0.18, s2d, width=0.34, label="2D MCDA", color="#64748B")
+                    ax_ch2.bar(x_pos + 0.18, s3d, width=0.34, label="3D Ocena", color="#0F766E")
+                    ax_ch2.set_xticks(x_pos)
+                    ax_ch2.set_xticklabels(x_lbls, fontsize=7.5)
+                    ax_ch2.set_ylim(0, 105)
+                    ax_ch2.set_ylabel("Ocena [0–100]", fontsize=7.5)
+                    ax_ch2.set_title("2D MCDA vs. 3D ocena (Top 5)", fontsize=8.5, fontweight="bold", loc="left")
+                    ax_ch2.legend(fontsize=7.0)
+                    ax_ch2.grid(True, axis="y", linestyle="--", alpha=0.35)
+                else:
+                    cks = [k for k in ("A", "B", "C") if k in (model_3d_eval.get("evaluations") or {})]
+                    x_pos = np.arange(len(cks))
+                    cuts = [float(model_3d_eval["evaluations"][k].get("cut_m3", 0)) for k in cks]
+                    fills = [float(model_3d_eval["evaluations"][k].get("fill_m3", 0)) for k in cks]
+                    ax_ch2.bar(x_pos - 0.18, cuts, width=0.34, label="Izkop [m³]", color="#DC2626", alpha=0.82)
+                    ax_ch2.bar(x_pos + 0.18, fills, width=0.34, label="Nasip [m³]", color="#2563EB", alpha=0.82)
+                    ax_ch2.set_xticks(x_pos)
+                    ax_ch2.set_xticklabels([f"Zasnova {k}" for k in cks], fontsize=7.5)
+                    ax_ch2.set_ylabel("Volumen [m³]", fontsize=7.5)
+                    ax_ch2.set_title("Bilanca zemeljskih del (Izkop vs. Nasip)", fontsize=8.5, fontweight="bold", loc="left")
+                    ax_ch2.legend(fontsize=7.0)
+                    ax_ch2.grid(True, axis="y", linestyle="--", alpha=0.35)
+                fig_ch.tight_layout()
+                story.append(_fig_to_rl_image(fig_ch, width_pt=available_width * 0.96, dpi=180))
+            finally:
+                plt.close(fig_ch)
+
+    # ---------------------------------------------------------------
+    # PAGE 5: Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)
+    # ---------------------------------------------------------------
+    if compliance_audit is not None and compliance_audit.get("rows"):
+        story.append(PageBreak())
+        story.append(Paragraph("8. Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)", sec_style))
+        story.append(
+            Paragraph(
+                html.escape(
+                    f"Skupna presoja: {compliance_audit.get('overall_status', '—')}  ·  "
+                    f"Izpolnjeno: {compliance_audit.get('pass_count', 0)}  ·  "
+                    f"Pogojno: {compliance_audit.get('conditional_count', 0)}  ·  "
+                    f"Neizpolnjeno: {compliance_audit.get('fail_count', 0)}  ·  "
+                    f"Ni bilo mogoče preveriti: {compliance_audit.get('unverified_count', 0)}"
+                ),
+                body_bold_style,
+            )
+        )
+        story.append(Spacer(1, 4))
+        ca_rows = [
+            [
+                str(r.get("Preverjeni pogoj", "—")),
+                str(r.get("Predpisana vrednost", "—")),
+                str(r.get("Modelirana vrednost", "—")),
+                str(r.get("Rezultat preverjanja", "—")),
+                str(r.get("Pravni vir", "—")),
+                str(r.get("Morebitno odstopanje", "—")),
+            ]
+            for r in (compliance_audit.get("rows") or [])
+        ]
+        story.append(
+            _rl_styled_table(
+                ["Preverjeni pogoj", "Predpisano", "Modelirano", "Rezultat", "Pravni vir", "Odstopanje"],
+                ca_rows,
+                col_fracs=[0.20, 0.15, 0.15, 0.14, 0.17, 0.19],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.6,
+            )
+        )
+        disc = str(compliance_audit.get("disclaimer_sl") or "").strip()
+        if disc:
+            story.append(Spacer(1, 6))
+            story.append(Paragraph(html.escape(disc), muted_style))
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=margin_x,
+        rightMargin=margin_x,
+        topMargin=top_margin,
+        bottomMargin=bottom_margin,
+        title=f"GeoNaselje 3D — Prostorsko-urbanistični elaborat ({muni_lbl})",
+        author="GeoNaselje 3D",
+    )
+    doc.build(story, canvasmaker=_NumberedCanvas)
+    pdf_bytes = buf.getvalue()
+    buf.close()
+    gc.collect()
+    return pdf_bytes
+
+
 def build_full_elaborat_pdf(
     spatial_bundle: dict[str, Any],
     mcda_result: dict[str, Any] | None = None,
@@ -2458,11 +3247,33 @@ def build_full_elaborat_pdf(
     app_mode: str | None = None,
     lod_level: str = "LoD 2",
 ) -> bytes:
-    """Generate a formatted, multi-page A4 academic PDF elaborat with embedded maps, charts, and tables.
+    """Generate a formatted, multi-page A4 academic PDF elaborat with embedded maps, charts, and wrapped tables.
 
-    Uses Matplotlib's built-in ``PdfPages`` with bundled ``DejaVu Sans`` for full UTF-8 Slovenian
-    diacritics (``č, š, ž, Č, Š, Ž``) and zero raw Markdown symbols.
+    Uses ReportLab Platypus (``Paragraph`` + proportional ``Table`` widths + ``DejaVuSans`` TTF)
+    for crisp word-wrapped Slovenian tables with zero text clipping, falling back to Matplotlib
+    ``PdfPages`` only if ReportLab is unavailable.
     """
+    try:
+        import reportlab  # noqa: F401
+
+        return _build_full_elaborat_pdf_reportlab(
+            spatial_bundle,
+            mcda_result=mcda_result,
+            opn_result=opn_result,
+            model_3d_gen=model_3d_gen,
+            model_3d_eval=model_3d_eval,
+            permissibility_result=permissibility_result,
+            sensitivity_result=sensitivity_result,
+            topology_report=topology_report,
+            benchmark_result=benchmark_result,
+            cityjson_validation=cityjson_validation,
+            compliance_audit=compliance_audit,
+            app_mode=app_mode,
+            lod_level=lod_level,
+        )
+    except ImportError:
+        pass
+
     from matplotlib.backends.backend_pdf import PdfPages
 
     mg = spatial_bundle["master_grid"]
@@ -2508,7 +3319,6 @@ def build_full_elaborat_pdf(
         float(bbox_3794[3]) / 1000.0,
     ]
 
-    # Count total pages in advance for clean "Stran X / N" footers
     has_p2 = bool(eff_perm or mcda_result)
     has_p3 = bool(opn_result)
     has_p4 = bool(model_3d_gen and model_3d_eval)
@@ -2517,13 +3327,10 @@ def build_full_elaborat_pdf(
     cur_page = 0
 
     buf = io.BytesIO()
-    a4_size = (8.27, 11.69)  # A4 portrait in inches
+    a4_size = (8.27, 11.69)
 
     with plt.rc_context({"font.family": "DejaVu Sans"}):
         with PdfPages(buf) as pdf:
-            # ---------------------------------------------------------------
-            # PAGE 1: Naslovnica, izvor podatkov, statistika dejavnikov + karta DMR
-            # ---------------------------------------------------------------
             cur_page += 1
             fig1 = plt.figure(figsize=a4_size, facecolor="#FFFFFF")
             try:
@@ -2536,7 +3343,7 @@ def build_full_elaborat_pdf(
                 )
                 y_top = 0.895
                 if is_mode2:
-                    warn_ax = fig1.add_axes([0.045, 0.865, 0.91, 0.042])
+                    warn_ax = fig1.add_axes([0.045, 0.855, 0.91, 0.052])
                     warn_ax.axis("off")
                     warn_ax.add_patch(
                         mpatches.FancyBboxPatch(
@@ -2544,25 +3351,28 @@ def build_full_elaborat_pdf(
                             facecolor="#FFFBEB", edgecolor="#F59E0B", linewidth=1.0,
                         )
                     )
+                    warn_txt = textwrap.fill(
+                        "OPOZORILO (Način 2): Raziskovalni scenarij. Prikazana pozidava je hipotetična in ne "
+                        "predstavlja potrditve dopustnosti gradnje po veljavnih prostorskih aktih.",
+                        width=96,
+                    )
                     warn_ax.text(
-                        0.02, 0.5,
-                        "OPOZORILO (Način 2): Raziskovalni scenarij. Prikazana pozidava je hipotetična in ne predstavlja potrditve dopustnosti gradnje po veljavnih prostorskih aktih.",
+                        0.02, 0.5, warn_txt,
                         fontsize=7.3, color="#92400E", fontweight="bold", va="center", ha="left",
                     )
-                    y_top = 0.848
+                    y_top = 0.838
 
-                # Table 1: Data Provenance
                 prov_rows: list[list[str]] = [
                     ["Občina / območje", f"{muni_lbl} ({mg.get('mode_label_sl', 'D96/TM')})"],
                     ["Koordinatni sistem / mreža", f"D96/TM (EPSG:3794) · ločljivost {res_m:.0f} m · površina {float(stats.get('area_ha', 0.0)):.1f} ha"],
-                    ["Model reliefa (DMR)", _pdf_clip_str(spatial_bundle.get("dem_source") or "Copernicus DEM GLO-30", 68)],
-                    ["Poplave / Plazljivost", _pdf_clip_str(f"{spatial_bundle.get('flood_provenance', '—')} / {spatial_bundle.get('landslide_provenance', '—')}", 68)],
-                    ["Občinski prostorski načrt (OPN)", _pdf_clip_str(opn_src_txt, 68)],
+                    ["Model reliefa (DMR)", str(spatial_bundle.get("dem_source") or "Copernicus DEM GLO-30")],
+                    ["Poplave / Plazljivost", f"{spatial_bundle.get('flood_provenance', '—')} / {spatial_bundle.get('landslide_provenance', '—')}"],
+                    ["Občinski prostorski načrt (OPN)", opn_src_txt],
                 ]
                 for pk, pv in prov.items():
                     if isinstance(pv, dict):
                         st_lbl = "Uradni podatek" if pv.get("status") == "official" else "Približek (odprti vir)"
-                        prov_rows.append([f"Sloj {pk.upper()}", f"{st_lbl} — {_pdf_clip_str(pv.get('source_label', ''), 50)}"])
+                        prov_rows.append([f"Sloj {pk.upper()}", f"{st_lbl} — {pv.get('source_label', '')}"])
                 ax_t1 = fig1.add_axes([0.045, y_top - 0.25, 0.91, 0.24])
                 _pdf_draw_styled_table(
                     ax_t1,
@@ -2573,7 +3383,6 @@ def build_full_elaborat_pdf(
                     title="1. Območje analize in izvor prostorskih podatkov",
                 )
 
-                # Table 2: Factor Statistics
                 stat_rows = [
                     ["Nadmorska višina [m n.m.]", f"{float(stats.get('elev_min_m', 0)):.0f} – {float(stats.get('elev_max_m', 0)):.0f} m", f"Povprečje: {float(stats.get('elev_mean_m', 0)):.0f} m"],
                     ["Naklon terena [°]", f"Povprečje: {float(stats.get('slope_mean_deg', 0)):.1f}°", "Izračun iz DMR (D96/TM)"],
@@ -2591,7 +3400,6 @@ def build_full_elaborat_pdf(
                     title="2. Povzetek izračunanih prostorskih dejavnikov",
                 )
 
-                # Embedded Map 1: DEM / Relief in D96/TM
                 ax_m1 = fig1.add_axes([0.08, 0.075, 0.80, 0.30])
                 dem_da = rasters.get("elevation_m")
                 if dem_da is not None:
@@ -2613,9 +3421,6 @@ def build_full_elaborat_pdf(
             finally:
                 plt.close(fig1)
 
-            # ---------------------------------------------------------------
-            # PAGE 2: Presoja dopustnosti, pravni režimi in MCDA + Top 5
-            # ---------------------------------------------------------------
             if has_p2:
                 cur_page += 1
                 fig2 = plt.figure(figsize=a4_size, facecolor="#FFFFFF")
@@ -2627,7 +3432,6 @@ def build_full_elaborat_pdf(
                         page_num=cur_page,
                         total_pages=total_pages,
                     )
-                    # Top section: Legal Regimes Table OR MCDA Summary
                     if isinstance(eff_perm, dict):
                         pm = eff_perm.get("metrics") or {}
                         reg_rows: list[list[str]] = [
@@ -2638,10 +3442,10 @@ def build_full_elaborat_pdf(
                         ]
                         for r in (eff_perm.get("regime_summary") or [])[:6]:
                             reg_rows.append([
-                                _pdf_clip_str(r.get("regime_sl", "—"), 28),
+                                str(r.get("regime_sl", "—")),
                                 f"{float(r.get('area_ha', 0.0)):.1f} ha",
-                                _pdf_clip_str(r.get("legal_status", "missing_data"), 22),
-                                _pdf_clip_str(r.get("source", "—"), 26),
+                                str(r.get("legal_status", "missing_data")),
+                                str(r.get("source", "—")),
                             ])
                         ax_reg = fig2.add_axes([0.045, 0.65, 0.91, 0.25])
                         _pdf_draw_styled_table(
@@ -2653,7 +3457,6 @@ def build_full_elaborat_pdf(
                             title="3. Presoja dopustnosti gradnje in preverjeni pravni režimi",
                         )
 
-                    # Middle section: MCDA Top-5 Candidates & Sensitivity
                     if mcda_result:
                         s_mc = mcda_result.get("summary") or {}
                         wpct = mcda_result.get("weights_pct") or {}
@@ -2677,7 +3480,7 @@ def build_full_elaborat_pdf(
                         for c in (mcda_result.get("candidate_sites") or [])[:5]:
                             c_rows.append([
                                 f"#{c['rank']}",
-                                _pdf_clip_str(c.get("location_hint") or c.get("label") or "—", 28),
+                                str(c.get("location_hint") or c.get("label") or "—"),
                                 f"{float(c.get('area_ha', 0)):.2f} ha",
                                 f"{float(c.get('mean_score', 0)):.1f}/100",
                                 f"{c.get('mean_slope_deg', '—')}°",
@@ -2693,7 +3496,6 @@ def build_full_elaborat_pdf(
                             title="4. Najboljša kandidatna območja (Top 5 MCDA)",
                         )
 
-                    # Bottom section: Embedded MCDA or Permissibility Map
                     ax_m2 = fig2.add_axes([0.08, 0.065, 0.80, 0.32])
                     plotted_m2 = False
                     if mcda_result and mcda_result.get("suitability_score") is not None:
@@ -2709,8 +3511,8 @@ def build_full_elaborat_pdf(
                                 ax_m2.text(ce / 1000.0, cn / 1000.0, str(c["rank"]), color="#FFFFFF", fontsize=6.5, fontweight="bold", ha="center", va="center", zorder=6)
                         ax_m2.set_title("Karta 2: Večkriterijska primernost prostora (MCDA) in Top 5 lokacij", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
                         plotted_m2 = True
-                    elif isinstance(eff_perm, dict) and eff_perm.get("permissibility_grid") is not None:
-                        pgrid = _pdf_downsample_2d(np.asarray(eff_perm["permissibility_grid"], dtype=np.uint8))
+                    elif isinstance(eff_perm, dict) and eff_perm.get("permissibility_class") is not None:
+                        pgrid = _pdf_downsample_2d(np.asarray(eff_perm["permissibility_class"], dtype=np.uint8))
                         cmap_p = mcolors.ListedColormap(["#FFFFFF", "#16A34A", "#EAB308", "#DC2626", "#94A3B8"])
                         ax_m2.imshow(pgrid, extent=extent_km, cmap=cmap_p, vmin=0, vmax=4, origin="upper", aspect="equal")
                         ax_m2.set_title("Karta 2: Dopustnost stanovanjske gradnje (ZELENA/RUMENA/RDEČA/SIVA)", fontsize=9.0, fontweight="bold", color="#0F172A", loc="left")
@@ -2728,9 +3530,6 @@ def build_full_elaborat_pdf(
                 finally:
                     plt.close(fig2)
 
-            # ---------------------------------------------------------------
-            # PAGE 3: Primerjava z OPN (Matrika skladnosti, IoU + karta)
-            # ---------------------------------------------------------------
             if has_p3 and opn_result is not None:
                 cur_page += 1
                 fig3 = plt.figure(figsize=a4_size, facecolor="#FFFFFF")
@@ -2744,7 +3543,7 @@ def build_full_elaborat_pdf(
                     )
                     m_opn = opn_result.get("metrics") or {}
                     opn_rows = [
-                        ["Vir OPN", _pdf_clip_str(opn_result.get("opn_source_label", "—"), 48), f"Stolpec: {opn_result.get('nrp_column', '—')}"],
+                        ["Vir OPN", str(opn_result.get("opn_source_label", "—")), f"Stolpec: {opn_result.get('nrp_column', '—')}"],
                         ["Skladno (OPN + Model)", f"{float(m_opn.get('concordant_ha', 0)):.1f} ha", f"Potrjenost OPN: {float(m_opn.get('opn_validated_pct', 0)):.1f} %"],
                         ["Neizkoriščen potencial (zunaj OPN)", f"{float(m_opn.get('potential_ha', 0)):.1f} ha", "Primerna zemljišča izven stan. OPN"],
                         ["Konflikt / odstopanje (v OPN)", f"{float(m_opn.get('conflict_ha', 0)):.1f} ha", "Omejitve ali nizka primernost"],
@@ -2760,7 +3559,6 @@ def build_full_elaborat_pdf(
                         title="5. Matrika skladnosti z OPN in indeks IoU",
                     )
 
-                    # Embedded OPN Concordance Map
                     ax_om = fig3.add_axes([0.08, 0.30, 0.80, 0.35])
                     cgrid = opn_result.get("concordance_grid")
                     if cgrid is not None:
@@ -2782,11 +3580,10 @@ def build_full_elaborat_pdf(
                     else:
                         ax_om.axis("off")
 
-                    # Conflict causes bar chart
                     causes = [c for c in (opn_result.get("conflict_causes") or []) if float(c.get("area_ha", 0)) > 0][:6]
                     ax_cb = fig3.add_axes([0.24, 0.075, 0.70, 0.16])
                     if causes:
-                        lbls = [_pdf_clip_str(c.get("vzrok", "—"), 26) for c in causes][::-1]
+                        lbls = [textwrap.fill(str(c.get("vzrok", "—")), width=26) for c in causes][::-1]
                         vals = [float(c.get("area_ha", 0.0)) for c in causes][::-1]
                         ax_cb.barh(lbls, vals, color="#DC2626", alpha=0.82)
                         ax_cb.set_xlabel("Površina konflikta [ha]", fontsize=7.5)
@@ -2801,9 +3598,6 @@ def build_full_elaborat_pdf(
                 finally:
                     plt.close(fig3)
 
-            # ---------------------------------------------------------------
-            # PAGE 4: 3D zasnova naselja (LoD 0–2), topologija, CityJSON, 2D-vs-3D
-            # ---------------------------------------------------------------
             if has_p4 and model_3d_gen is not None and model_3d_eval is not None:
                 cur_page += 1
                 fig4 = plt.figure(figsize=a4_size, facecolor="#FFFFFF")
@@ -2821,7 +3615,7 @@ def build_full_elaborat_pdf(
                         if not ev:
                             continue
                         m3_rows.append([
-                            _pdf_clip_str(ev.get("name_sl", ck), 22),
+                            str(ev.get("name_sl", ck)),
                             f"{ev.get('n_units', 0)} ({ev.get('target_units', 0)})",
                             str(ev.get("total_parking_spaces", 0)),
                             f"{float(ev.get('fz', 0)):.2f} / {float(ev.get('fi', 0)):.2f}",
@@ -2840,7 +3634,6 @@ def build_full_elaborat_pdf(
                         title=f"6. Primerjava 3D urbanističnih zasnov ({model_3d_gen.get('site_label', '—')}, {float(model_3d_gen.get('site_area_ha', 0)):.2f} ha)",
                     )
 
-                    # Topology + CityJSON summary table
                     tc_rows: list[list[str]] = []
                     if topology_report:
                         tc_rows.append([
@@ -2849,7 +3642,7 @@ def build_full_elaborat_pdf(
                         ])
                         for rinfo in (topology_report.get("rule_summary") or {}).values():
                             st_t = "Skladno" if rinfo.get("passed") else f"Napake: {rinfo.get('fail_count', 0)}"
-                            tc_rows.append([_pdf_clip_str(rinfo.get("label_sl", "—"), 34), st_t])
+                            tc_rows.append([str(rinfo.get("label_sl", "—")), st_t])
                     if cityjson_validation:
                         cj_st = "Veljaven CityJSON v2.0" if cityjson_validation.get("is_valid") else "Opozorila pri validaciji"
                         tc_rows.append([
@@ -2866,11 +3659,8 @@ def build_full_elaborat_pdf(
                         title="7. Topološka kontrola (5 pravil) in standard CityJSON v2.0",
                     )
 
-                    # Bottom charts: Hourly solar curve OR 2D-vs-3D Top-5 benchmark
                     ax_ch1 = fig4.add_axes([0.08, 0.085, 0.39, 0.32])
                     ax_ch2 = fig4.add_axes([0.55, 0.085, 0.40, 0.32])
-
-                    # Chart 1: Hourly solar curve for recommended/first concept
                     rec_key = model_3d_eval.get("recommended_key") or "A"
                     rec_ev = (model_3d_eval.get("evaluations") or {}).get(rec_key) or next(iter((model_3d_eval.get("evaluations") or {}).values()), {})
                     hourly = rec_ev.get("hourly_solar_curve") or []
@@ -2888,7 +3678,6 @@ def build_full_elaborat_pdf(
                     else:
                         ax_ch1.axis("off")
 
-                    # Chart 2: 2D vs 3D Top-5 benchmark OR Cut/Fill comparison across A/B/C
                     if benchmark_result and benchmark_result.get("records"):
                         recs = benchmark_result["records"]
                         x_lbls = [f"#{r['rank_2d']}" for r in recs]
@@ -2922,9 +3711,6 @@ def build_full_elaborat_pdf(
                 finally:
                     plt.close(fig4)
 
-            # ---------------------------------------------------------------
-            # PAGE 5: Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)
-            # ---------------------------------------------------------------
             if has_p5 and compliance_audit is not None:
                 cur_page += 1
                 fig5 = plt.figure(figsize=a4_size, facecolor="#FFFFFF")
@@ -2947,12 +3733,12 @@ def build_full_elaborat_pdf(
                     )
                     ca_rows = [
                         [
-                            _pdf_clip_str(r.get("Preverjeni pogoj", "—"), 24),
-                            _pdf_clip_str(r.get("Predpisana vrednost", "—"), 18),
-                            _pdf_clip_str(r.get("Modelirana vrednost", "—"), 18),
-                            _pdf_clip_str(r.get("Rezultat preverjanja", "—"), 18),
-                            _pdf_clip_str(r.get("Pravni vir", "—"), 20),
-                            _pdf_clip_str(r.get("Morebitno odstopanje", "—"), 22),
+                            str(r.get("Preverjeni pogoj", "—")),
+                            str(r.get("Predpisana vrednost", "—")),
+                            str(r.get("Modelirana vrednost", "—")),
+                            str(r.get("Rezultat preverjanja", "—")),
+                            str(r.get("Pravni vir", "—")),
+                            str(r.get("Morebitno odstopanje", "—")),
                         ]
                         for r in (compliance_audit.get("rows") or [])[:18]
                     ]
