@@ -74,6 +74,7 @@ from model_3d import (
     build_benchmark_rank_chart,
     build_building_selector_map_figure,
     build_buildings_semantic_dataframe,
+    build_elaborat_html,
     build_full_technical_report_md,
     build_hourly_solar_curve_figure,
     build_plotly_3d_terrain_scene,
@@ -122,6 +123,7 @@ from prostorski_podatki import (
     load_all_spatial_factors,
     scan_local_municipality_data_registry,
     slugify_municipality_name,
+    suggest_slovenia_locations,
 )
 
 # ---------------------------------------------------------------------------
@@ -488,6 +490,52 @@ def _switch_app_mode(new_mode: str) -> None:
         st.session_state["_sync_app_mode_widgets"] = eff
         _clear_mode_dependent_caches()
         st.rerun()
+
+
+def _render_switch_to_mode2_button(key_suffix: str) -> None:
+    """Render a crisp 1-click button to switch to Mode 2 when Mode 1 has 0 ha due to missing OPN."""
+    if st.session_state.get("app_mode", "compliant") != "compliant":
+        return
+    if st.button(
+        "🔍 Nadaljuj v Načinu 2 (Vrednotenje / analiza brez OPN)",
+        type="primary",
+        use_container_width=True,
+        key=f"btn_switch_mode2_{key_suffix}",
+    ):
+        _switch_app_mode("evaluate_opn")
+
+
+def _build_session_elaborat_bytes(bundle: dict[str, Any]) -> tuple[bytes, bytes, str]:
+    """Assemble the complete academic elaborat (.md and print-ready .html) from all completed session results."""
+    mg = bundle["master_grid"]
+    slug = mg.get("municipality_key") or slugify_municipality_name(mg.get("municipality_label") or "slovenija") or "slovenija"
+    m3d_res = st.session_state.get("model_3d_result")
+    m3d_gen = m3d_res.get("generated") if isinstance(m3d_res, dict) else None
+    m3d_eval = m3d_res.get("evaluated") if isinstance(m3d_res, dict) else None
+    bench_cache = st.session_state.get("_benchmark_top5_cache") or {}
+    bench_latest = next(reversed(bench_cache.values()), None) if isinstance(bench_cache, dict) and bench_cache else None
+    active_lod = str(st.session_state.get("ws5_lod_level") or "LoD 2")
+
+    md_text = build_full_technical_report_md(
+        bundle,
+        mcda_result=st.session_state.get("mcda_result"),
+        opn_result=st.session_state.get("opn_result"),
+        model_3d_gen=m3d_gen,
+        model_3d_eval=m3d_eval,
+        permissibility_result=st.session_state.get("permissibility_result"),
+        sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
+        topology_report=st.session_state.get("active_topology_report"),
+        benchmark_result=bench_latest,
+        cityjson_validation=st.session_state.get("active_cityjson_validation"),
+        compliance_audit=st.session_state.get("active_compliance_audit"),
+        app_mode=st.session_state.get("app_mode", "compliant"),
+        lod_level=active_lod,
+    )
+    html_bytes = build_elaborat_html(
+        md_text,
+        title=f"GeoNaselje 3D — Elaborat ({mg.get('municipality_label', 'Slovenija')})",
+    )
+    return md_text.encode("utf-8"), html_bytes, slug
 
 
 def _render_active_mode_badge(inline_note: str = "") -> None:
@@ -1365,6 +1413,13 @@ def _render_permissibility_section(
             "**SIVA (manjkajoči podatki)** in izključena iz samodejne izbire lokacij. Uradni OPN naložite v Delovnem prostoru 4 "
             "ali v stranski vrstici."
         )
+        _render_switch_to_mode2_button(f"{widget_prefix}_no_opn")
+    elif float(pm.get("zelena_ha", 0.0)) <= 0.0:
+        st.warning(
+            "⚠️ **V Načinu 1 je na tem območju `0,0 ha` dopustnih (ZELENIH) površin za izbrano tipologijo.** "
+            "Preverite drugo tipologijo stavb ali nadaljujte v Načinu 2 brez obveznega OPN."
+        )
+        _render_switch_to_mode2_button(f"{widget_prefix}_zero_ha")
 
     st.markdown(
         f"""
@@ -1594,6 +1649,8 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             st.session_state["selected_candidate_site"] = candidates[sel_idx]
         else:
             st.error(f"🚫 {mcda_res.get('no_candidate_message') or NO_CANDIDATE_MESSAGE_SL}")
+            if is_mode1:
+                _render_switch_to_mode2_button("ws3_mcda_empty")
             eb_rows = [
                 {
                     "Razlog izključitve": r["label_sl"],
@@ -3107,6 +3164,7 @@ def _render_workspace_5_studio(
                 "Naložite uradni občinski OPN, preverite tipologijo stavb v **3. MCDA** ali preklopite na "
                 "**✏️ Ročno nariši območje** oziroma **Način 2 (Vrednotenje smiselnosti OPN)**."
             )
+            _render_switch_to_mode2_button("ws5_nocands")
             return
         else:
             st.info("Uporabljeno je središčno območje analize (2,25 ha), saj MCDA še ni našel povezanih kandidatnih območij.")
@@ -3151,6 +3209,7 @@ def _render_workspace_5_studio(
         if _cur_mode_ws5 == "compliant":
             if not poly_isect["can_generate_mode1"]:
                 st.error(f"🚫 {poly_isect['block_reason_sl']}")
+                _render_switch_to_mode2_button("ws5_polyblock")
                 return
             # Clip 3D generation STRICTLY to the exact ZELENA intersection polygon!
             zelena_site = build_site_info_from_polygon(
@@ -3742,6 +3801,8 @@ def _render_workspace_5_studio(
         include_green=True,
         topology_report=active_topo,
     )
+    st.session_state["active_cityjson_validation"] = cj_val
+    st.session_state["active_compliance_audit"] = comp_audit
     lod_slug = active_lod.lower().replace(" ", "")
 
     cj_c1, cj_c2 = st.columns([1.8, 2.2])
@@ -3777,7 +3838,28 @@ def _render_workspace_5_studio(
     else:
         st.warning("CityJSON opozorilo: " + "; ".join(cj_val["errors"][:3]))
 
-    ex1, ex2, ex3 = st.columns(3)
+    rep_md_str = build_full_technical_report_md(
+        bundle,
+        mcda_result=mcda_res,
+        opn_result=opn_res,
+        model_3d_gen=gen_b,
+        model_3d_eval=final_eval,
+        permissibility_result=st.session_state.get("permissibility_result"),
+        sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
+        topology_report=active_topo,
+        benchmark_result=bench_res if len(cands_for_bench) >= 2 else None,
+        cityjson_validation=cj_val,
+        compliance_audit=comp_audit,
+        app_mode=_cur_mode_ws5,
+        lod_level=active_lod,
+    )
+    rep_md_bytes = rep_md_str.encode("utf-8")
+    rep_html_bytes = build_elaborat_html(
+        rep_md_str,
+        title=f"GeoNaselje 3D — Elaborat ({bundle['master_grid']['municipality_label']})",
+    )
+
+    ex1, ex2, ex3, ex4 = st.columns(4)
     with ex1:
         gj_bytes = export_concept_geojson(gen_b, concept_key=active_concept)
         st.download_button(
@@ -3797,25 +3879,19 @@ def _render_workspace_5_studio(
             use_container_width=True,
         )
     with ex3:
-        rep_md = build_full_technical_report_md(
-            bundle,
-            mcda_result=mcda_res,
-            opn_result=opn_res,
-            model_3d_gen=gen_b,
-            model_3d_eval=final_eval,
-            sensitivity_result=st.session_state.get("mcda_sensitivity_result"),
-            topology_report=active_topo,
-            benchmark_result=bench_res if len(cands_for_bench) >= 2 else None,
-            cityjson_validation=cj_val,
-            compliance_audit=comp_audit,
-            app_mode=_cur_mode_ws5,
-            lod_level=active_lod,
-        ).encode("utf-8")
         st.download_button(
-            "📄 Celovito tehnično poročilo (.md)",
-            data=rep_md,
-            file_name=f"geonaselje_3d_porocilo_{slug}.md",
+            "📄 Prenesi celoten elaborat (.md)",
+            data=rep_md_bytes,
+            file_name=f"geonaselje_3d_elaborat_{slug}.md",
             mime="text/markdown",
+            use_container_width=True,
+        )
+    with ex4:
+        st.download_button(
+            "🖨️ Elaborat za tisk (.html)",
+            data=rep_html_bytes,
+            file_name=f"geonaselje_3d_elaborat_{slug}.html",
+            mime="text/html",
             use_container_width=True,
         )
 
@@ -4005,6 +4081,19 @@ with st.sidebar:
             placeholder="npr. Ljubljana, Ajdovščina, Maribor, Kranj, Bled...",
             key="sidebar_muni_search_input",
         )
+        if len(muni_search_q.strip()) >= 2:
+            _muni_sugs = suggest_slovenia_locations(muni_search_q.strip(), mode="municipality", limit=6)
+            if _muni_sugs:
+                st.caption("Predlogi občin (klikni za takojšnje nalaganje):")
+                for _idx, _sug in enumerate(_muni_sugs):
+                    if st.button(
+                        f"🏛️ {_sug['label']}",
+                        use_container_width=True,
+                        key=f"sb_muni_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
+                    ):
+                        load_full_muni_clicked = True
+                        full_muni_query_to_load = str(_sug["name"])
+
         if st.button("🏛️ Naloži celotno občino", use_container_width=True, key="sidebar_load_full_muni_btn"):
             target_q = muni_search_q.strip() or str(st.session_state["aoi_label"])
             load_full_muni_clicked = True
@@ -4046,6 +4135,32 @@ with st.sidebar:
             placeholder="npr. Ajdovščina, Ptuj, Kamnik, Bled...",
             key="sidebar_place_search_input",
         )
+        _place_sug_clicked = False
+        if len(search_q.strip()) >= 2:
+            _place_sugs = suggest_slovenia_locations(search_q.strip(), mode="radius", limit=6)
+            if _place_sugs:
+                st.caption("Predlogi krajev (klikni za takojšnje nalaganje):")
+                for _idx, _sug in enumerate(_place_sugs):
+                    if st.button(
+                        f"📍 {_sug['label']}",
+                        use_container_width=True,
+                        key=f"sb_place_sug_{_idx}_{slugify_municipality_name(_sug['name'])}",
+                    ):
+                        _lat_s, _lon_s = _sug.get("lat"), _sug.get("lon")
+                        _mkey_s = _sug.get("municipality_key")
+                        if _lat_s is None or _lon_s is None:
+                            _geo = geocode_slovenia_place(_sug["name"])
+                            if _geo:
+                                _lat_s, _lon_s = _geo["lat"], _geo["lon"]
+                                _mkey_s = _geo["municipality_key"]
+                        if _lat_s is not None and _lon_s is not None:
+                            st.session_state["aoi_lat"] = float(_lat_s)
+                            st.session_state["aoi_lon"] = float(_lon_s)
+                            st.session_state["aoi_label"] = str(_sug["name"])
+                            st.session_state["aoi_municipality_key"] = _mkey_s
+                            st.session_state["aoi_municipality_boundary"] = None
+                            _place_sug_clicked = True
+
         if st.button("🔎 Poišči kraj", use_container_width=True, key="sidebar_place_search_btn") and search_q.strip():
             found = geocode_slovenia_place(search_q.strip())
             if found:
@@ -4086,47 +4201,33 @@ with st.sidebar:
     uploaded_files = _collect_uploaded_files(up_lidar, up_flood, up_landslide, up_opn)
 
     load_clicked = st.button("🚀 Naloži prostorske podatke (D96/TM)", type="primary", use_container_width=True)
+    if b_mode == "radius" and locals().get("_place_sug_clicked"):
+        load_clicked = True
+
+    if st.session_state.get("spatial_bundle") is not None:
+        st.divider()
+        st.markdown("##### 📄 Izvoz elaborata")
+        _sb_md_b, _sb_html_b, _sb_slug = _build_session_elaborat_bytes(st.session_state["spatial_bundle"])
+        st.download_button(
+            "📄 Prenesi celoten elaborat (.md)",
+            data=_sb_md_b,
+            file_name=f"geonaselje_3d_elaborat_{_sb_slug}.md",
+            mime="text/markdown",
+            use_container_width=True,
+            key="sidebar_dl_elaborat_md",
+        )
+        st.download_button(
+            "🖨️ Elaborat za tisk (.html)",
+            data=_sb_html_b,
+            file_name=f"geonaselje_3d_elaborat_{_sb_slug}.html",
+            mime="text/html",
+            use_container_width=True,
+            key="sidebar_dl_elaborat_html",
+        )
 
     st.divider()
-
-    with st.expander("⚙️ Gemini API in model", expanded=False):
-        model_ids = [m["id"] for m in GEMINI_MODEL_OPTIONS]
-        model_labels = {m["id"]: m["label_sl"] for m in GEMINI_MODEL_OPTIONS}
-        selected_m = st.selectbox(
-            "Model Gemini",
-            options=model_ids,
-            index=model_ids.index(st.session_state["gemini_model_choice"])
-            if st.session_state["gemini_model_choice"] in model_ids
-            else 0,
-            format_func=lambda x: model_labels[x],
-        )
-        st.session_state["gemini_model_choice"] = selected_m
-        if selected_m == "custom":
-            st.session_state["gemini_custom_model"] = st.text_input(
-                "ID modela po meri",
-                value=st.session_state["gemini_custom_model"],
-                placeholder="npr. gemini-4-hydrogen",
-            )
-
-        keys_info = get_gemini_api_keys()
-        free_status = f"🆓 Free API: aktiven ({keys_info['free_source']})" if keys_info["has_free"] else "🆓 Free API: ni nastavljen"
-        paid_status = f"💳 Paid API: pripravljen ({keys_info['paid_source']})" if keys_info["has_paid"] else "💳 Paid API: ni nastavljen"
-        st.caption(f"{free_status}\n\n{paid_status}")
-
-        inp_free = st.text_input(
-            "Free API ključ (opcijsko za sejo)",
-            value=st.session_state["gemini_api_key_free"],
-            type="password",
-            placeholder="AIza...",
-        )
-        inp_paid = st.text_input(
-            "Paid API ključ (samodejni failover)",
-            value=st.session_state["gemini_api_key_paid"],
-            type="password",
-            placeholder="AIza...",
-        )
-        st.session_state["gemini_api_key_free"] = inp_free.strip()
-        st.session_state["gemini_api_key_paid"] = inp_paid.strip()
+    st.session_state["gemini_model_choice"] = DEFAULT_GEMINI_MODEL
+    st.caption("🤖 AI Pomočnik: **Gemini 4 Helium** (samodejni failover)")
 
 if load_full_muni_clicked and full_muni_query_to_load:
     with st.spinner(f"Pridobivam uradno mejo občine '{full_muni_query_to_load}' (admin_level=8)..."):

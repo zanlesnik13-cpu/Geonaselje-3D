@@ -57,8 +57,9 @@ from prostorski_podatki import (
 # ---------------------------------------------------------------------------
 # Gemini Model Priority Chain & Constants (Preserved 100%)
 # ---------------------------------------------------------------------------
-DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL: str = "gemini-4-helium"
 FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-4-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -67,9 +68,14 @@ GEMINI_MODELS_LIST_URL: str = "https://generativelanguage.googleapis.com/v1beta/
 
 GEMINI_MODEL_OPTIONS: tuple[dict[str, str], ...] = (
     {
+        "id": "gemini-4-helium",
+        "label_sl": "4 Helium (Privzeto)",
+        "label_en": "4 Helium (Default)",
+    },
+    {
         "id": "gemini-4-hydrogen",
-        "label_sl": "4 Hydrogen (Privzeto)",
-        "label_en": "4 Hydrogen (Default)",
+        "label_sl": "4 Hydrogen",
+        "label_en": "4 Hydrogen",
     },
     {
         "id": "gemini-3.8-flash",
@@ -95,12 +101,14 @@ _LIVE_MODELS_CACHE: dict[str, tuple[float, list[str]]] = {}
 def build_model_priority_chain(selected_model: str | None = None) -> list[str]:
     """Build ordered modern Gemini model fallback chain (never silently downgrades to 2.x)."""
     sel = resolve_gemini_model_id(selected_model)
+    if sel == "gemini-4-helium":
+        return ["gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
     if sel == "gemini-4-hydrogen":
-        return ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+        return ["gemini-4-hydrogen", "gemini-4-helium", "gemini-3.8-flash", "gemini-3.6-flash"]
     if sel == "gemini-3.8-flash":
-        return ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"]
+        return ["gemini-3.8-flash", "gemini-4-helium", "gemini-4-hydrogen", "gemini-3.6-flash"]
     if sel == "gemini-3.6-flash":
-        return ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen"]
+        return ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-helium", "gemini-4-hydrogen"]
     chain = [sel]
     for fb in FALLBACK_GEMINI_MODELS:
         if fb not in chain:

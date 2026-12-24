@@ -4627,6 +4627,7 @@ def build_full_technical_report_md(
     model_3d_gen: dict[str, Any] | None = None,
     model_3d_eval: dict[str, Any] | None = None,
     *,
+    permissibility_result: dict[str, Any] | None = None,
     sensitivity_result: dict[str, Any] | None = None,
     topology_report: dict[str, Any] | None = None,
     benchmark_result: dict[str, Any] | None = None,
@@ -4635,10 +4636,11 @@ def build_full_technical_report_md(
     app_mode: str | None = None,
     lod_level: str = "LoD 2",
 ) -> str:
-    """Synthesize all Geoinformatics II modules into a complete, report-ready Slovenian Markdown document."""
+    """Synthesize all Geoinformatics II modules into a complete, report-ready Slovenian Markdown elaborat."""
     mg = spatial_bundle["master_grid"]
     st = spatial_bundle.get("stats") or {}
     prov = spatial_bundle.get("data_provenance") or {}
+    eff_perm = permissibility_result or (mcda_result or {}).get("permissibility_result")
     eff_mode = app_mode or ((model_3d_gen or {}).get("app_mode")) or "compliant"
     mode_lbl = (
         "Način 2 — Vrednotenje smiselnosti OPN (raziskovalni scenarij)"
@@ -4646,7 +4648,7 @@ def build_full_technical_report_md(
         else "Način 1 — Načrtovanje v skladu s prostorskimi akti"
     )
     lines = [
-        f"# GeoNaselje 3D — Celovito tehnično poročilo ({mg['municipality_label']})",
+        f"# GeoNaselje 3D — Prostorsko-urbanistični elaborat ({mg['municipality_label']})",
         f"*Datum izdelave: {date.today().isoformat()} · Način: {mode_lbl} · Koordinatni sistem: D96/TM (EPSG:3794) · Mreža: {mg['resolution_m']:.0f} m*",
         "",
     ]
@@ -4654,13 +4656,13 @@ def build_full_technical_report_md(
         lines.extend([f"> ⚠️ **OPOZORILO:** {HYPOTHETICAL_MODE2_WARNING_SL}", ""])
     opn_prov_rep = (
         (opn_result or {}).get("opn_provenance")
-        or ((mcda_result or {}).get("permissibility_result") or {}).get("opn_provenance")
+        or (eff_perm or {}).get("opn_provenance")
         or spatial_bundle.get("opn_source_meta")
         or {}
     )
     has_off_opn_rep = bool(
         (opn_result and opn_result.get("is_actual_opn_evaluation"))
-        or (mcda_result and (mcda_result.get("permissibility_result") or {}).get("has_official_opn"))
+        or (eff_perm and eff_perm.get("has_official_opn"))
         or spatial_bundle.get("opn_source_mode") == "official"
     )
     opn_line_rep = (
@@ -4671,11 +4673,15 @@ def build_full_technical_report_md(
     )
     lines.extend(
         [
-            "## 1. Območje analize in izvor prostorskih podatkov",
+            "## 1. Območje analize, dejavniki in izvor prostorskih podatkov",
             f"- **Občina / lokacija:** {mg['municipality_label']} ({mg['mode_label_sl']})",
+            f"- **Koordinatni sistem in mreža:** D96/TM (`EPSG:3794`), ločljivost `{mg['resolution_m']:.0f} m`",
             f"- **Površina območja:** {st.get('area_ha', 0):.1f} ha",
             f"- **Model reliefa (DMR):** {spatial_bundle.get('dem_source')}",
+            f"- **Nadmorska višina:** {st.get('elev_min_m', 0):.0f} – {st.get('elev_max_m', 0):.0f} m n.m. (povp. {st.get('elev_mean_m', 0):.0f} m)",
             f"- **Povprečni naklon:** {st.get('slope_mean_deg', 0):.1f}° · **Povprečna osončenost:** {st.get('solar_mean', 0):.1f}/100",
+            f"- **Povprečni NDVI:** {st.get('ndvi_mean', 0):.2f} · **Delež gozda:** {st.get('forest_pct', 0):.1f} % · **Pozidano:** {st.get('builtup_pct', 0):.1f} %",
+            f"- **Povp. oddaljenost od cest:** {st.get('dist_roads_mean_m', 0):.0f} m · **Od javnih storitev:** {st.get('dist_services_mean_m', 0):.0f} m",
             f"- **Poplavna nevarnost:** {spatial_bundle.get('flood_provenance')} · **Plazljivost:** {spatial_bundle.get('landslide_provenance')}",
             f"- {opn_line_rep}",
         ]
@@ -4689,13 +4695,42 @@ def build_full_technical_report_md(
                 lines.append(f"- **{pk.upper()}:** {badge} — {pv.get('source_label', '')}")
     lines.append("")
 
+    if isinstance(eff_perm, dict):
+        pm = eff_perm.get("metrics") or {}
+        lines.extend(
+            [
+                "## 2. Presoja dopustnosti gradnje in pravni režimi",
+                f"- **Tipologija presoje:** Tip {eff_perm.get('building_typology', 'A')}",
+                f"- **ZELENA (Dopustno za gradnjo):** {float(pm.get('zelena_ha', 0.0)):.1f} ha ({float(pm.get('zelena_pct', 0.0)):.1f} %)",
+                f"- **RUMENA (Pogojno / potrebna soglasja):** {float(pm.get('rumena_ha', 0.0)):.1f} ha ({float(pm.get('rumena_pct', 0.0)):.1f} %)",
+                f"- **RDEČA (Prepoved / nedopustno):** {float(pm.get('rdeca_ha', 0.0)):.1f} ha ({float(pm.get('rdeca_pct', 0.0)):.1f} %)",
+                f"- **SIVA (Manjkajoči podatki):** {float(pm.get('siva_ha', 0.0)):.1f} ha ({float(pm.get('siva_pct', 0.0)):.1f} %)",
+                "",
+            ]
+        )
+        reg_sum = eff_perm.get("regime_summary") or []
+        if reg_sum:
+            lines.extend(
+                [
+                    "### Pregled preverjenih pravnih in prostorskih režimov",
+                    "| Pravni / prostorski režim | Pravni status | Površina [ha] | Vir podatkov | Opomba |",
+                    "|---|---|---:|---|---|",
+                ]
+            )
+            for r in reg_sum:
+                lines.append(
+                    f"| {r.get('regime_sl', '—')} | {r.get('legal_status', 'missing_data')} | "
+                    f"{float(r.get('area_ha', 0.0)):.1f} | {r.get('source', '—')} | {r.get('note', '—')} |"
+                )
+            lines.append("")
+
     if mcda_result:
         s = mcda_result["summary"]
         wpct = mcda_result.get("weights_pct") or {}
         w_str = ", ".join(f"{k}: {v:.0f} %" for k, v in wpct.items())
         lines.extend(
             [
-                "## 2. Večkriterijska analiza primernosti (MCDA) in občutljivost",
+                "## 3. Večkriterijska analiza primernosti (MCDA) in občutljivost",
                 f"- **Najprimernejše (Razred 5, ≥80):** {s['class5_ha']:.1f} ha ({s['class5_pct']:.1f} %)",
                 f"- **Zelo primerno (Razred 4, 65–80):** {s['class4_ha']:.1f} ha ({s['class4_pct']:.1f} %)",
                 f"- **Izključeno (trde omejitve):** {s['excluded_ha']:.1f} ha ({s['excluded_pct']:.1f} %)",
@@ -4737,7 +4772,7 @@ def build_full_technical_report_md(
         causes_str = ", ".join(f"{c['vzrok']} ({c['area_ha']:.1f} ha)" for c in causes[:4]) or "ni izrazitih konfliktov"
         lines.extend(
             [
-                "## 3. Primerjava z občinskim prostorskim načrtom (OPN)",
+                "## 4. Primerjava z občinskim prostorskim načrtom (OPN)",
                 f"- **Vir OPN:** {opn_result['opn_source_label']}",
                 f"- **Skladno (OPN + Model):** {m['concordant_ha']:.1f} ha (potrjenost OPN: {m['opn_validated_pct']:.1f} %)",
                 f"- **Neizkoriščen potencial:** {m['potential_ha']:.1f} ha",
@@ -4750,7 +4785,7 @@ def build_full_technical_report_md(
     if model_3d_gen and model_3d_eval:
         lines.extend(
             [
-                f"## 4. 3D zasnova stanovanjskega naselja ({model_3d_gen['site_label']}, {model_3d_gen['site_area_ha']:.2f} ha, {lod_level})",
+                f"## 5. 3D zasnova stanovanjskega naselja ({model_3d_gen['site_label']}, {model_3d_gen['site_area_ha']:.2f} ha, {lod_level})",
                 f"- **Sezona senčenja:** {SEASON_SPECS.get(model_3d_eval['season'], {}).get('label_sl', model_3d_eval['season'])}",
                 "",
                 "| Zasnova | Stanovanja (cilj) | Parkirišča [PM] | FZ | FI | FZP [%] | Izkop [m³] | Nasip [m³] | Bilanca [m³] | Sonce [h/dan] | Ocena |",
@@ -4783,7 +4818,7 @@ def build_full_technical_report_md(
     if benchmark_result and benchmark_result.get("records"):
         lines.extend(
             [
-                "## 5. Dokaz dodane vrednosti 3D-modeliranja (2D MCDA vs. 3D rang Top 5)",
+                "## 6. Dokaz dodane vrednosti 3D-modeliranja (2D MCDA vs. 3D rang Top 5)",
                 benchmark_result.get("benchmark_summary_sl", ""),
                 "",
                 "| Lokacija | 2D rang | 3D rang | Premik | 2D ocena | 3D ocena | Stanovanja | Sonce [h/dan] | Izkop [m³] | Nasip [m³] |",
@@ -4804,7 +4839,7 @@ def build_full_technical_report_md(
         st_cj = "✅ Veljaven" if cityjson_validation.get("is_valid") else "⚠️ Opozorila"
         lines.extend(
             [
-                "## 6. Standard interoperabilnosti — CityJSON v2.0",
+                "## 7. Standard interoperabilnosti — CityJSON v2.0",
                 f"- **Status validacije:** {st_cj}",
                 f"- **Koordinatni sistem:** `EPSG:3794 (D96/TM)` (`transform.scale = [0.001, 0.001, 0.001]`)",
                 f"- **Raven podrobnosti (LoD):** {cityjson_validation.get('lod', lod_level)}",
@@ -4819,7 +4854,7 @@ def build_full_technical_report_md(
     if compliance_audit and compliance_audit.get("rows"):
         lines.extend(
             [
-                "## 7. Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)",
+                "## 8. Preveritev skladnosti 3D zasnove s prostorskimi pogoji (PIP)",
                 f"- **Skupna presoja:** {compliance_audit.get('overall_status', '—')} "
                 f"(Izpolnjeno: {compliance_audit.get('pass_count', 0)}, Pogojno: {compliance_audit.get('conditional_count', 0)}, "
                 f"Neizpolnjeno: {compliance_audit.get('fail_count', 0)}, Ni bilo mogoče preveriti: {compliance_audit.get('unverified_count', 0)})",
@@ -4836,6 +4871,101 @@ def build_full_technical_report_md(
         lines.extend(["", f"*{compliance_audit.get('disclaimer_sl', COMPLIANCE_DISCLAIMER_SL)}*", ""])
 
     return "\n".join(lines)
+
+
+def build_elaborat_html(md_text: str, title: str = "GeoNaselje 3D — Elaborat") -> bytes:
+    """Convert the Markdown elaborat into a clean, print-ready standalone HTML document (Ctrl+P -> PDF)."""
+    import html as _html
+    import re as _re
+
+    def _fmt_inline(s: str) -> str:
+        esc = _html.escape(s)
+        esc = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
+        esc = _re.sub(r"\*(.+?)\*", r"<em>\1</em>", esc)
+        esc = _re.sub(r"`(.+?)`", r"<code>\1</code>", esc)
+        esc = _re.sub(r"\[(.+?)\]\((https?://[^\)]+)\)", r'<a href="\2" target="_blank">\1</a>', esc)
+        return esc
+
+    body_parts: list[str] = []
+    in_ul = False
+    in_table = False
+    table_header_done = False
+
+    def _close_blocks() -> None:
+        nonlocal in_ul, in_table, table_header_done
+        if in_ul:
+            body_parts.append("</ul>")
+            in_ul = False
+        if in_table:
+            body_parts.append("</tbody></table>")
+            in_table = False
+            table_header_done = False
+
+    for raw_line in md_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _close_blocks()
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            if in_ul:
+                body_parts.append("</ul>")
+                in_ul = False
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if all(set(c) <= set("-: ") for c in cells):
+                continue
+            if not in_table:
+                body_parts.append("<table><thead><tr>" + "".join(f"<th>{_fmt_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+                in_table = True
+                table_header_done = True
+            else:
+                body_parts.append("<tr>" + "".join(f"<td>{_fmt_inline(c)}</td>" for c in cells) + "</tr>")
+            continue
+
+        _close_blocks()
+        if line.startswith("### "):
+            body_parts.append(f"<h3>{_fmt_inline(line[4:])}</h3>")
+        elif line.startswith("## "):
+            body_parts.append(f"<h2>{_fmt_inline(line[3:])}</h2>")
+        elif line.startswith("# "):
+            body_parts.append(f"<h1>{_fmt_inline(line[2:])}</h1>")
+        elif line.startswith("> "):
+            body_parts.append(f"<blockquote>{_fmt_inline(line[2:])}</blockquote>")
+        elif line.startswith("- "):
+            if not in_ul:
+                body_parts.append("<ul>")
+                in_ul = True
+            body_parts.append(f"<li>{_fmt_inline(line[2:])}</li>")
+        else:
+            body_parts.append(f"<p>{_fmt_inline(line)}</p>")
+
+    _close_blocks()
+    safe_title = _html.escape(title)
+    doc = f"""<!DOCTYPE html>
+<html lang="sl">
+<head>
+<meta charset="utf-8" />
+<title>{safe_title}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0F172A; max-width: 960px; margin: 24px auto; padding: 0 24px 40px 24px; line-height: 1.55; font-size: 13.5px; }}
+  h1 {{ color: #0F766E; border-bottom: 2px solid #0F766E; padding-bottom: 6px; font-size: 22px; }}
+  h2 {{ color: #0F172A; margin-top: 24px; border-bottom: 1px solid #CBD5E1; padding-bottom: 4px; font-size: 16.5px; page-break-after: avoid; }}
+  h3 {{ color: #334155; margin-top: 16px; font-size: 14px; page-break-after: avoid; }}
+  blockquote {{ border-left: 4px solid #D97706; background: #FFFBEB; padding: 8px 14px; margin: 12px 0; color: #92400E; border-radius: 4px; }}
+  code {{ background: #F1F5F9; padding: 1px 5px; border-radius: 4px; font-size: 12px; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 10px 0 16px 0; font-size: 12px; }}
+  th, td {{ border: 1px solid #CBD5E1; padding: 6px 8px; text-align: left; }}
+  th {{ background: #F0FDFA; color: #0F766E; font-weight: 700; }}
+  tr:nth-child(even) td {{ background: #F8FAFC; }}
+  ul {{ margin: 6px 0 12px 0; padding-left: 22px; }}
+  li {{ margin-bottom: 4px; }}
+  @media print {{ body {{ margin: 0; max-width: 100%; font-size: 11.5px; }} table {{ page-break-inside: auto; }} tr {{ page-break-inside: avoid; }} }}
+</style>
+</head>
+<body>
+{"".join(body_parts)}
+</body>
+</html>"""
+    return doc.encode("utf-8")
 
 
 # ---------------------------------------------------------------------------

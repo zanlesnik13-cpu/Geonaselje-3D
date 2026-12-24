@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import tempfile
+import time
 import unicodedata
 import zipfile
 from datetime import date, timedelta
@@ -453,6 +454,203 @@ def geocode_slovenia_place(query: str, timeout: int = 8) -> dict[str, Any] | Non
         logger.warning("Nominatim geocoding failed for '%s': %s", raw, exc)
 
     return None
+
+
+# Official list of Slovenian municipalities (fallback & instant prefix matching for autocomplete)
+SLOVENIAN_MUNICIPALITIES: tuple[str, ...] = (
+    "Ajdovščina", "Ankaran", "Apače", "Beltinci", "Benedikt", "Bistrica ob Sotli", "Bled", "Bloke",
+    "Bohinj", "Borovnica", "Bovec", "Braslovče", "Brda", "Brezovica", "Brežice", "Cankova", "Celje",
+    "Cerklje na Gorenjskem", "Cerknica", "Cerkno", "Cerkvenjak", "Cirkulane", "Črenšovci",
+    "Črna na Koroškem", "Črnomelj", "Destrnik", "Divača", "Dobje", "Dobrepolje", "Dobrna",
+    "Dobrova - Polhov Gradec", "Dobrovnik", "Dol pri Ljubljani", "Dolenjske Toplice", "Domžale",
+    "Dornava", "Dravograd", "Duplek", "Gorenja vas - Poljane", "Gorišnica", "Gorje", "Gornja Radgona",
+    "Gornji Grad", "Gornji Petrovci", "Grad", "Grosuplje", "Hajdina", "Hoče - Slivnica", "Hodoš",
+    "Horjul", "Hrastnik", "Hrpelje - Kozina", "Idrija", "Ig", "Ilirska Bistrica", "Ivančna Gorica",
+    "Izola", "Jesenice", "Jezersko", "Juršinci", "Kamnik", "Kanal", "Kidričevo", "Kobarid", "Kobilje",
+    "Kočevje", "Komen", "Komenda", "Koper", "Kostanjevica na Krki", "Kostel", "Kozje", "Kranj",
+    "Kranjska Gora", "Križevci", "Krško", "Kungota", "Kuzma", "Laško", "Lenart", "Lendava", "Litija",
+    "Ljubljana", "Ljubno", "Ljutomer", "Log - Dragomer", "Logatec", "Loška dolina", "Loški Potok",
+    "Lovrenc na Pohorju", "Luče", "Lukovica", "Majšperk", "Makole", "Maribor", "Markovci", "Medvode",
+    "Mengeš", "Metlika", "Mežica", "Miklavž na Dravskem polju", "Miren - Kostanjevica", "Mirna",
+    "Mirna Peč", "Mislinja", "Mokronog - Trebelno", "Moravče", "Moravske Toplice", "Mozirje",
+    "Murska Sobota", "Muta", "Naklo", "Nazarje", "Nova Gorica", "Novo mesto", "Odranci", "Oplotnica",
+    "Ormož", "Osilnica", "Pesnica", "Piran", "Pivka", "Podčetrtek", "Podlehnik", "Podvelka",
+    "Poljčane", "Polzela", "Postojna", "Prebold", "Preddvor", "Prevalje", "Ptuj", "Puconci",
+    "Rače - Fram", "Radeče", "Radenci", "Radlje ob Dravi", "Radovljica", "Ravne na Koroškem",
+    "Razkrižje", "Rečica ob Savinji", "Renče - Vogrsko", "Ribnica", "Ribnica na Pohorju",
+    "Rogaška Slatina", "Rogašovci", "Rogatec", "Ruše", "Selnica ob Dravi", "Semič", "Sevnica",
+    "Sežana", "Slovenj Gradec", "Slovenska Bistrica", "Slovenske Konjice", "Sodražica", "Solčava",
+    "Središče ob Dravi", "Starše", "Straža", "Sveta Ana", "Sveta Trojica v Slovenskih goricah",
+    "Sveti Andraž v Slovenskih goricah", "Sveti Jurij ob Ščavnici", "Sveti Jurij v Slovenskih goricah",
+    "Sveti Tomaž", "Šalovci", "Šempeter–Vrtojba", "Šenčur", "Šentilj", "Šentjernej", "Šentjur",
+    "Šentrupert", "Škocjan", "Škofja Loka", "Škofljica", "Šmarje pri Jelšah", "Šmarješke Toplice",
+    "Šmartno ob Paki", "Šmartno pri Litiji", "Šoštanj", "Štore", "Tabor", "Tišina", "Tolmin",
+    "Trbovlje", "Trebnje", "Trnovska vas", "Trzin", "Tržič", "Turnišče", "Velenje", "Velika Polana",
+    "Velike Lašče", "Veržej", "Videm", "Vipava", "Vitanje", "Vodice", "Vojnik", "Vransko", "Vrhnika",
+    "Vuzenica", "Zagorje ob Savi", "Zavrč", "Zreče", "Žalec", "Železniki", "Žetale", "Žiri",
+    "Žirovnica", "Žužemberk",
+)
+
+_SUGGEST_CACHE: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
+
+
+def suggest_slovenia_locations(
+    query: str,
+    mode: str = "municipality",
+    limit: int = 6,
+    timeout: float = 3.5,
+) -> list[dict[str, Any]]:
+    """Return live autocomplete suggestions for Slovenian municipalities or places.
+
+    Uses Photon API (restricted to Slovenia bbox ``13.3,45.4,16.6,46.9``) combined with
+    the built-in Slovenian municipality list for instant, resilient suggestions.
+    """
+    raw = str(query or "").strip()
+    if len(raw) < 2:
+        return []
+
+    q_norm = _norm_ascii(raw)
+    eff_mode = "radius" if mode == "radius" else "municipality"
+    cache_key = (q_norm, eff_mode, int(limit))
+    now_ts = time.time()
+    cached = _SUGGEST_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < 3600.0:
+        return [dict(item) for item in cached[1]]
+
+    results: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add_item(
+        name: str,
+        subtitle: str = "",
+        lat: float | None = None,
+        lon: float | None = None,
+        muni_key: str | None = None,
+        source: str = "builtin",
+    ) -> None:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            return
+        dedup = _norm_ascii(clean_name)
+        if dedup in seen_keys:
+            return
+        seen_keys.add(dedup)
+        lbl = f"{clean_name} ({subtitle})" if subtitle else clean_name
+        results.append(
+            {
+                "label": lbl,
+                "name": clean_name,
+                "subtitle": subtitle,
+                "lat": float(lat) if lat is not None else None,
+                "lon": float(lon) if lon is not None else None,
+                "municipality_key": muni_key,
+                "source": source,
+            }
+        )
+
+    # 1) Built-in Slovenian municipalities (instant prefix first, then substring)
+    if eff_mode == "municipality":
+        prefix_hits = [m for m in SLOVENIAN_MUNICIPALITIES if _norm_ascii(m).startswith(q_norm)]
+        sub_hits = [
+            m for m in SLOVENIAN_MUNICIPALITIES
+            if q_norm in _norm_ascii(m) and m not in prefix_hits
+        ]
+        for m in (prefix_hits + sub_hits)[:limit]:
+            prof = match_municipality_profile(m)
+            preset = match_slovenia_preset(m) if prof is None else None
+            _add_item(
+                name=m,
+                subtitle="Občina · visoka podrobnost" if prof else "Občina (SI)",
+                lat=prof["lat"] if prof else (preset["lat"] if preset else None),
+                lon=prof["lon"] if prof else (preset["lon"] if preset else None),
+                muni_key=prof["key"] if prof else slugify_municipality_name(m),
+                source="builtin",
+            )
+
+    # 2) Live Photon API restricted to Slovenia bbox (13.3,45.4,16.6,46.9)
+    if len(results) < limit or eff_mode == "radius":
+        try:
+            resp = requests.get(
+                "https://photon.komoot.io/api/",
+                params={
+                    "q": raw,
+                    "limit": max(6, int(limit)),
+                    "lang": "default",
+                    "bbox": "13.3,45.4,16.6,46.9",
+                },
+                headers={"User-Agent": "GeoNaselje3D/1.0 (geodesy-planning-app)"},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                feats = (resp.json() or {}).get("features") or []
+                for feat in feats:
+                    props = feat.get("properties") or {}
+                    geom = feat.get("geometry") or {}
+                    coords = geom.get("coordinates") or []
+                    if len(coords) < 2:
+                        continue
+                    lon_v, lat_v = float(coords[0]), float(coords[1])
+                    cc = str(props.get("countrycode") or "").upper()
+                    if cc and cc != "SI":
+                        continue
+                    if not (45.4 <= lat_v <= 46.9 and 13.3 <= lon_v <= 16.6):
+                        continue
+                    name_v = str(props.get("name") or props.get("city") or "").strip()
+                    if not name_v:
+                        continue
+                    # Strip "Občina " prefix for cleaner municipality matching
+                    if eff_mode == "municipality" and name_v.lower().startswith("občina "):
+                        name_v = name_v[7:].strip()
+                    sub_parts = [
+                        str(props.get(k) or "").strip()
+                        for k in ("city", "county", "state")
+                        if props.get(k) and _norm_ascii(str(props.get(k))) != _norm_ascii(name_v)
+                    ]
+                    sub = ", ".join(dict.fromkeys(sub_parts))[:40] or "Slovenija"
+                    mkey = detect_municipality_by_coords(lat_v, lon_v)
+                    _add_item(
+                        name=name_v,
+                        subtitle=sub,
+                        lat=lat_v,
+                        lon=lon_v,
+                        muni_key=mkey,
+                        source="photon",
+                    )
+                    if len(results) >= limit:
+                        break
+        except Exception as exc:
+            logger.debug("Photon autocomplete fallback for '%s': %s", raw, exc)
+
+    # 3) Fallback for radius mode if Photon was offline / returned fewer items
+    if eff_mode == "radius" and len(results) < limit:
+        for preset in SLOVENIA_PRESETS.values():
+            if q_norm in _norm_ascii(preset["name"]):
+                _add_item(
+                    name=preset["name"],
+                    subtitle="Kraj (SI)",
+                    lat=preset["lat"],
+                    lon=preset["lon"],
+                    muni_key=None,
+                    source="builtin",
+                )
+        for m in SLOVENIAN_MUNICIPALITIES:
+            if len(results) >= limit:
+                break
+            if q_norm in _norm_ascii(m):
+                prof = match_municipality_profile(m)
+                _add_item(
+                    name=m,
+                    subtitle="Občina / kraj (SI)",
+                    lat=prof["lat"] if prof else None,
+                    lon=prof["lon"] if prof else None,
+                    muni_key=prof["key"] if prof else None,
+                    source="builtin",
+                )
+
+    out = results[:limit]
+    _SUGGEST_CACHE[cache_key] = (now_ts, out)
+    return [dict(item) for item in out]
+
 
 
 def _recommended_res_for_area_km2(area_km2: float) -> float:
