@@ -524,7 +524,11 @@ def _clear_mode_dependent_caches() -> None:
     st.session_state["_benchmark_top5_cache"] = {}
     st.session_state["ws5_topology_reports"] = {}
     st.session_state["active_topology_report"] = None
+    st.session_state["active_compliance_audit"] = None
+    st.session_state["active_cityjson_validation"] = None
+    st.session_state["_elaborat_pdf_cache"] = {}
     st.session_state["mcda_sensitivity_result"] = None
+    st.session_state["mcda_sensitivity_key"] = None
     st.session_state["selected_candidate_site"] = None
     st.session_state["overlay_cache"] = {}
 
@@ -1912,7 +1916,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
                 st.download_button(
                     "💾 Prenesi karto primernosti kot GeoTIFF (D96/TM)",
                     data=tif_bytes,
-                    file_name=f"geonaselje_mcda_{bundle['master_grid']['municipality_key'] or 'slovenija'}_d96tm.tif",
+                    file_name=f"geonaselje_mcda_{get_elaborat_municipality_slug(bundle)}_d96tm.tif",
                     mime="image/tiff",
                     use_container_width=True,
                 )
@@ -1923,7 +1927,7 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
             st.download_button(
                 "💾 Prenesi tabelo kandidatov (.csv)",
                 data=csv_data,
-                file_name=f"geonaselje_kandidati_{bundle['master_grid']['municipality_key'] or 'slovenija'}.csv",
+                file_name=f"geonaselje_kandidati_{get_elaborat_municipality_slug(bundle)}.csv",
                 mime="text/csv",
                 disabled=not bool(candidates),
                 use_container_width=True,
@@ -2580,7 +2584,7 @@ def _render_3d_viewer_core(
                 default=default_concept if default_concept in c_keys else c_keys[0],
                 format_func=lambda k: c_labels[k],
                 key=f"{widget_prefix}_concept_{run_id}",
-            ) or default_concept
+            ) or (default_concept if default_concept in c_keys else c_keys[0])
         with r1_c2:
             active_lod = st.pills(
                 "Raven podrobnosti (LoD)",
@@ -2607,7 +2611,7 @@ def _render_3d_viewer_core(
                 default=default_concept if default_concept in c_keys else c_keys[0],
                 format_func=lambda k: c_labels[k],
                 key=f"{widget_prefix}_concept_{run_id}",
-            ) or default_concept
+            ) or (default_concept if default_concept in c_keys else c_keys[0])
         with r1_c2:
             view_mode = st.pills(
                 "3D Pogled",
@@ -3188,24 +3192,28 @@ def _render_workspace_5_studio(
     if _cur_mode_ws5 == "evaluate_opn":
         st.warning(f"⚠️ **{HYPOTHETICAL_MODE2_WARNING_SL}**")
 
-    # Apply pending 1-click PIP adaptation BEFORE rendering parameter widgets
+    # Apply pending 1-click PIP adaptation BEFORE rendering parameter widgets (clamped to slider bounds)
     if "_adapt_ws5_to_pip" in st.session_state:
         _ad = st.session_state.pop("_adapt_ws5_to_pip") or {}
-        if "floors_override" in _ad:
+        if "floors_override" in _ad and _ad["floors_override"] in FLOORS_OVERRIDE_SPECS:
             st.session_state["ws5_floors_override"] = _ad["floors_override"]
             st.session_state["ws5_floors_sel"] = _ad["floors_override"]
         if "min_building_spacing_m" in _ad:
-            st.session_state["ws5_min_spacing_m"] = float(_ad["min_building_spacing_m"])
-            st.session_state["ws5_spacing_sl"] = float(_ad["min_building_spacing_m"])
+            _v_sp = max(4.0, min(16.0, float(_ad["min_building_spacing_m"])))
+            st.session_state["ws5_min_spacing_m"] = _v_sp
+            st.session_state["ws5_spacing_sl"] = _v_sp
         if "min_boundary_setback_m" in _ad:
-            st.session_state["ws5_min_setback_m"] = float(_ad["min_boundary_setback_m"])
-            st.session_state["ws5_setback_sl"] = float(_ad["min_boundary_setback_m"])
+            _v_sb = max(3.0, min(10.0, float(_ad["min_boundary_setback_m"])))
+            st.session_state["ws5_min_setback_m"] = _v_sb
+            st.session_state["ws5_setback_sl"] = _v_sb
         if "parking_per_unit" in _ad:
-            st.session_state["ws5_parking_per_unit"] = float(_ad["parking_per_unit"])
-            st.session_state["ws5_park_sl"] = float(_ad["parking_per_unit"])
+            _v_pk = max(1.0, min(2.5, round(float(_ad["parking_per_unit"]), 1)))
+            st.session_state["ws5_parking_per_unit"] = _v_pk
+            st.session_state["ws5_park_sl"] = _v_pk
         if "min_green_pct" in _ad:
-            st.session_state["ws5_min_green_pct"] = int(round(float(_ad["min_green_pct"])))
-            st.session_state["ws5_green_sl"] = int(round(float(_ad["min_green_pct"])))
+            _v_gr = max(20, min(65, int(round(float(_ad["min_green_pct"]) / 5.0) * 5)))
+            st.session_state["ws5_min_green_pct"] = _v_gr
+            st.session_state["ws5_green_sl"] = _v_gr
 
     mode_labels = {
         "mcda": "🎯 Avtomatsko MCDA območje (Top 5)",
@@ -3337,7 +3345,7 @@ def _render_workspace_5_studio(
                 "Ciljno št. stanovanj",
                 min_value=6,
                 max_value=250,
-                value=int(st.session_state.get("ws5_target_units", 40)),
+                value=max(6, min(250, int(st.session_state.get("ws5_target_units", 40)))),
                 step=2,
                 key="ws5_target_units_sl",
             )
@@ -3642,7 +3650,7 @@ def _render_workspace_5_studio(
     except Exception:
         st.dataframe(audit_df, use_container_width=True, hide_index=True)
 
-    _slug_ca = bundle["master_grid"]["municipality_key"] or "slovenija"
+    _slug_ca = get_elaborat_municipality_slug(bundle)
     ca_c1, ca_c2 = st.columns([1.4, 2.6])
     with ca_c1:
         st.download_button(
@@ -3747,7 +3755,7 @@ def _render_workspace_5_studio(
                 unsafe_allow_html=True,
             )
             sem_df = build_buildings_semantic_dataframe(concept_obj, topology_report=active_topo, lod_level=active_lod)
-            slug_s = bundle["master_grid"]["municipality_key"] or "slovenija"
+            slug_s = get_elaborat_municipality_slug(bundle)
             st.download_button(
                 "💾 Prenesi semantično tabelo stavb (.csv)",
                 data=sem_df.to_csv(index=False).encode("utf-8"),
@@ -3869,7 +3877,7 @@ def _render_workspace_5_studio(
                     st.session_state["selected_candidate_site"] = w3["site_info"]
                     st.rerun(scope="fragment")
             with ba2:
-                slug_b = bundle["master_grid"]["municipality_key"] or "slovenija"
+                slug_b = get_elaborat_municipality_slug(bundle)
                 st.download_button(
                     "💾 Prenesi primerjavo Top 5 (.csv)",
                     data=bench_res["comparison_df"].to_csv(index=False).encode("utf-8"),
@@ -4630,7 +4638,7 @@ if active_ws == WORKSPACES[0]:
                         st.download_button(
                             "💾 GeoJSON",
                             data=gj_b,
-                            file_name=f"geonaselje_3d_{cur_b['master_grid']['municipality_key'] or 'slovenija'}.geojson",
+                            file_name=f"geonaselje_3d_{get_elaborat_municipality_slug(cur_b)}.geojson",
                             mime="application/geo+json",
                             key=f"dl_3d_gj_{m_idx}",
                             use_container_width=True,
@@ -4680,7 +4688,7 @@ if active_ws == WORKSPACES[0]:
                         st.download_button(
                             "🖨️ 300 DPI karta OPN (.png)",
                             data=png_bytes,
-                            file_name=f"geonaselje_opn_{cur_b['master_grid']['municipality_key'] or 'slovenija'}_300dpi.png",
+                            file_name=f"geonaselje_opn_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
                             mime="image/png",
                             key=f"dl_opn_png_{m_idx}",
                             use_container_width=True,
@@ -4748,7 +4756,7 @@ if active_ws == WORKSPACES[0]:
                         st.download_button(
                             "🖨️ 300 DPI (.png)",
                             data=mcda_png,
-                            file_name=f"geonaselje_mcda_{cur_b['master_grid']['municipality_key'] or 'slovenija'}_300dpi.png",
+                            file_name=f"geonaselje_mcda_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
                             mime="image/png",
                             key=f"dl_mcda_png_{m_idx}",
                             use_container_width=True,

@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 import requests
 
+from kartografija import get_elaborat_municipality_slug
 from mcda_primernost import (
     CRITERIA_KEYS,
     CRITERIA_META,
@@ -1345,7 +1346,7 @@ def execute_geonaselje_plan(
                     include_green=True,
                     topology_report=topology_result,
                 )
-                slug = bundle["master_grid"].get("municipality_key") or "slovenija"
+                slug = get_elaborat_municipality_slug(bundle)
                 lod_slug = eff_lod.lower().replace(" ", "")
                 cityjson_export = {
                     "cityjson_bytes": cj_bytes,
@@ -1421,7 +1422,7 @@ def execute_geonaselje_plan(
             app_mode=app_mode,
             fmt="pdf",
         )
-        slug = bundle["master_grid"].get("municipality_key") or "slovenija"
+        slug = get_elaborat_municipality_slug(bundle)
         map_export = {
             "png_bytes": png_bytes,
             "pdf_bytes": pdf_bytes,
