@@ -2886,6 +2886,181 @@ def _build_pdf_conclusion_lines(
     return lines
 
 
+def build_parcel_pdf_report_payload(parcel_comparison_result: dict[str, Any]) -> dict[str, Any]:
+    """Extract deterministic, cross-output-consistent tables and recommendation data for the PDF elaborat."""
+    from parcelna_analiza import INFORMATIVE_DISCLAIMER_SL, fmt_eur
+
+    ordered_3d = parcel_comparison_result.get("parcels_ordered_3d") or []
+    summary_rows: list[list[str]] = []
+    cost_rows: list[list[str]] = []
+    rank_rows: list[list[str]] = []
+
+    for r in ordered_3d:
+        p3 = r["placement_3d"]
+        c3_b = r["cost_3d"]["base"]
+        slope_s = f"{r['mean_slope_deg']:.1f}°" if r["mean_slope_deg"] is not None else "Neznano"
+        sun_s = (
+            f"{p3['actual_solar_hours']:.1f} h/dan"
+            if (p3["fits"] and p3.get("actual_solar_hours") is not None)
+            else "Neznano"
+        )
+        ew_s = f"{p3['cut_m3']:.0f}/{p3['fill_m3']:.0f} m³ ({p3['total_earthworks_m3']:.0f})" if p3["fits"] else "Ni mogoče"
+        rk2_s = f"#{r['rank_2d']}" if r["rank_2d"] is not None else "Izklj."
+        rk3_s = f"#{r['rank_3d']}" if r["rank_3d"] is not None else "Ni mogoče umestiti"
+        sc3_s = f"{r['score_3d']:.1f}" if r["eligible_3d"] else "—"
+
+        summary_rows.append(
+            [
+                str(r["name"]),
+                f"{r['total_area_m2']:.0f} / {r['usable_area_m2']:.0f} m²",
+                slope_s,
+                sun_s,
+                str(r["permissibility_label_sl"]),
+                str(p3["fit_status_sl"]),
+                ew_s,
+                f"{r['score_2d']:.1f} → {sc3_s}",
+                rk3_s,
+            ]
+        )
+        rank_rows.append(
+            [
+                str(r["name"]),
+                f"{rk2_s} ({r['score_2d']:.1f})",
+                f"{rk3_s} ({sc3_s})",
+                str(r["rank_change_sl"]),
+                str(r["change_reason_sl"]),
+            ]
+        )
+        for sc_key in ("optimistic", "base", "pessimistic"):
+            sc = r["cost_3d"][sc_key]
+            m2_s = (
+                f"{sc['cost_per_usable_m2_eur']:,.0f} €/m²".replace(",", ".")
+                if sc["cost_per_usable_m2_eur"] is not None
+                else "Neznano"
+            )
+            cost_rows.append(
+                [
+                    str(r["name"]),
+                    str(sc["label_sl"]),
+                    fmt_eur(sc["purchase_price_eur"]),
+                    fmt_eur(sc["earthworks_cut_fill_eur"]),
+                    fmt_eur(sc["retaining_wall_eur"]),
+                    fmt_eur(sc["driveway_eur"]),
+                    fmt_eur(sc["utilities_eur"]),
+                    fmt_eur(sc["prep_cost_eur"]),
+                    fmt_eur(sc["total_cost_eur"]),
+                    m2_s,
+                ]
+            )
+
+    return {
+        "summary_rows": summary_rows,
+        "cost_rows": cost_rows,
+        "rank_rows": rank_rows,
+        "recommendation": parcel_comparison_result.get("recommendation") or {},
+        "disclaimer_sl": str(parcel_comparison_result.get("disclaimer_sl") or INFORMATIVE_DISCLAIMER_SL),
+        "winner_name": (parcel_comparison_result.get("winner") or {}).get("name"),
+        "winner_score_3d": (parcel_comparison_result.get("winner") or {}).get("score_3d"),
+    }
+
+
+def _render_pdf_parcel_layout_and_solar_fig(
+    parcel_comparison_result: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+) -> plt.Figure | None:
+    """Render a compact 3-panel Matplotlib figure: 3D House Placement Map + Winner Cross-Section + Hourly Solar."""
+    ordered_3d = parcel_comparison_result.get("parcels_ordered_3d") or []
+    if not ordered_3d:
+        return None
+    winner = parcel_comparison_result.get("winner")
+
+    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.05), dpi=180)
+    fig.patch.set_facecolor("#FFFFFF")
+
+    # Panel 1: Relative metric layout of parcels & placed identical house footprints
+    ax0 = axes[0]
+    ax0.set_facecolor("#F8FAFC")
+    n_p = len(ordered_3d)
+    x_cursor = 0.0
+    for idx, r in enumerate(ordered_3d[:4]):
+        poly = r["polygon_d96"]
+        p3 = r["placement_3d"]
+        minx, miny, maxx, maxy = poly.bounds
+        w_p = max(10.0, maxx - minx)
+        h_p = max(10.0, maxy - miny)
+        off_x = x_cursor - minx
+        off_y = -miny
+        col = "#16A34A" if r["rank_3d"] == 1 else ("#0EA5E9" if r["eligible_3d"] else "#DC2626")
+        geoms = list(poly.geoms) if poly.geom_type == "MultiPolygon" else [poly]
+        for g in geoms:
+            gx, gy = g.exterior.xy
+            ax0.fill([v + off_x for v in gx], [v + off_y for v in gy], facecolor=col, alpha=0.22, edgecolor=col, linewidth=1.6)
+        if p3["fits"] and p3.get("house_poly_d96") is not None:
+            hx, hy = p3["house_poly_d96"].exterior.xy
+            ax0.fill([v + off_x for v in hx], [v + off_y for v in hy], facecolor="#F59E0B", alpha=0.85, edgecolor="#0F172A", linewidth=1.3)
+        lbl_s = f"{r['name'][:14]}\n(#{r['rank_3d']})" if r["rank_3d"] else f"{r['name'][:14]}\n(Ne ustreza)"
+        ax0.text(x_cursor + 0.5 * w_p, h_p + 2.5, lbl_s, ha="center", va="bottom", fontsize=6.5, fontweight="bold", color="#0F172A")
+        x_cursor += w_p + 12.0
+    ax0.set_aspect("equal", adjustable="datalim")
+    ax0.set_title("3D umestitev enake hiše (D96/TM)", fontsize=8.0, fontweight="bold", color="#0F172A", pad=10)
+    ax0.set_xlabel("Relativna mera [m]", fontsize=6.8)
+    ax0.tick_params(labelsize=6.2)
+    ax0.grid(True, linestyle=":", alpha=0.45)
+
+    # Panel 2: Winner terrain cross-section across house pad
+    ax1 = axes[1]
+    ax1.set_facecolor("#F8FAFC")
+    if winner is not None and winner["placement_3d"]["fits"]:
+        from model_3d import _build_dem_interpolator, _sample_dem_points
+
+        mg = spatial_bundle["master_grid"]
+        elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+        interp, fb_z = _build_dem_interpolator(elev_arr, mg)
+        hp = winner["placement_3d"]["house_poly_d96"]
+        cx, cy = float(hp.centroid.x), float(hp.centroid.y)
+        dists = np.linspace(-18.0, 18.0, 45)
+        zs = _sample_dem_points(interp, cx + dists, np.full_like(dists, cy), fb_z)
+        pad_z = float(winner["placement_3d"]["pad_z_m"])
+        half_w = float((parcel_comparison_result.get("house_spec") or {}).get("width_m", 12.0)) * 0.5
+        house_h = float((parcel_comparison_result.get("house_spec") or {}).get("height_m", 7.5))
+        in_pad = np.abs(dists) <= half_w
+
+        ax1.plot(dists, zs, color="#334155", linewidth=1.6, label="Obstoječi teren (DMR)")
+        ax1.fill_between(dists, np.minimum(zs, pad_z), zs, where=(in_pad & (zs > pad_z)), color="#EF4444", alpha=0.45, label="Izkop")
+        ax1.fill_between(dists, zs, np.maximum(zs, pad_z), where=(in_pad & (zs < pad_z)), color="#3B82F6", alpha=0.45, label="Nasip")
+        ax1.add_patch(mpatches.Rectangle((-half_w, pad_z), 2.0 * half_w, house_h, facecolor="#F59E0B", alpha=0.55, edgecolor="#0F172A", linewidth=1.2, label="Hiša"))
+        ax1.set_title(f"Prerez terena: {winner['name'][:18]}", fontsize=8.0, fontweight="bold", color="#0F172A", pad=10)
+        ax1.set_xlabel("Razdalja od osi hiše [m]", fontsize=6.8)
+        ax1.set_ylabel("Nadm. višina [m]", fontsize=6.8)
+        ax1.legend(fontsize=5.8, loc="upper right", framealpha=0.85)
+    else:
+        ax1.text(0.5, 0.5, "Nobena parcela ne omogoča\numestitve izbrane hiše.", ha="center", va="center", fontsize=7.5, color="#991B1B")
+        ax1.set_title("Prerez terena", fontsize=8.0, fontweight="bold", color="#0F172A")
+    ax1.tick_params(labelsize=6.2)
+    ax1.grid(True, linestyle=":", alpha=0.45)
+
+    # Panel 3: Hourly solar insolation curve of winner
+    ax2 = axes[2]
+    ax2.set_facecolor("#F8FAFC")
+    curve = (winner["placement_3d"].get("hourly_solar_curve") or []) if (winner and winner["placement_3d"]["fits"]) else []
+    if curve:
+        hrs = [c["hour_label"] for c in curve]
+        pcts = [float(c["unshaded_pct"]) for c in curve]
+        ax2.bar(hrs, pcts, color="#F59E0B", edgecolor="#B45309", linewidth=0.7)
+        ax2.set_ylim(0, 110)
+        ax2.set_title(f"Osončenost: {winner['placement_3d']['actual_solar_hours']:.1f} h/dan", fontsize=8.0, fontweight="bold", color="#0F172A", pad=10)
+        ax2.set_ylabel("Neosenčenost [%]", fontsize=6.8)
+        ax2.tick_params(axis="x", rotation=45, labelsize=5.8)
+        ax2.tick_params(axis="y", labelsize=6.2)
+    else:
+        ax2.text(0.5, 0.5, "Urna krivulja osončenosti\nni na voljo.", ha="center", va="center", fontsize=7.5, color="#64748B")
+        ax2.set_title("Analiza osončenosti", fontsize=8.0, fontweight="bold", color="#0F172A")
+    ax2.grid(True, axis="y", linestyle=":", alpha=0.45)
+
+    fig.tight_layout(pad=0.9)
+    return fig
+
+
 def _build_full_elaborat_pdf_reportlab(
     spatial_bundle: dict[str, Any],
     mcda_result: dict[str, Any] | None = None,
@@ -2899,6 +3074,7 @@ def _build_full_elaborat_pdf_reportlab(
     benchmark_result: dict[str, Any] | None = None,
     cityjson_validation: dict[str, Any] | None = None,
     compliance_audit: dict[str, Any] | None = None,
+    parcel_comparison_result: dict[str, Any] | None = None,
     app_mode: str | None = None,
     lod_level: str = "LoD 2",
 ) -> bytes:
@@ -3505,7 +3681,121 @@ def _build_full_elaborat_pdf_reportlab(
             story.append(Paragraph(html.escape(disc), muted_style))
 
     # ---------------------------------------------------------------
-    # Kratek zaključek at the end of the last page
+    # SECTION 9: Primerjava parcel (8 kriterijev, stroški, 2D vs. 3D, priporočilo)
+    # ---------------------------------------------------------------
+    if parcel_comparison_result is not None and parcel_comparison_result.get("parcels_ordered_3d"):
+        story.append(PageBreak())
+        pa_payload = build_parcel_pdf_report_payload(parcel_comparison_result)
+        hs_pa = parcel_comparison_result.get("house_spec") or {}
+        story.append(Paragraph("9. Primerjava parcel, stroškovna analiza in 2D vs. 3D umestitev enake hiše", sec_style))
+        story.append(
+            Paragraph(
+                html.escape(
+                    f"Primerjana hiša na vseh parcelah: {float(hs_pa.get('width_m', 12)):.0f} × {float(hs_pa.get('length_m', 10)):.0f} m "
+                    f"({int(hs_pa.get('floors', 2))} et., višina {float(hs_pa.get('height_m', 7.5)):.1f} m, "
+                    f"odmik od mej {float(hs_pa.get('setback_m', 4.0)):.1f} m)."
+                ),
+                body_bold_style,
+            )
+        )
+        story.append(Spacer(1, 4))
+
+        # Table 9a: Parcel summary & 2D->3D ranking
+        story.append(
+            _rl_styled_table(
+                ["Parcela", "Povr./upor.", "Naklon", "Sonce", "Dopustnost", "Umestitev hiše", "Izkop/nasip", "2D→3D", "Rang"],
+                pa_payload["summary_rows"],
+                col_fracs=[0.13, 0.12, 0.07, 0.09, 0.14, 0.14, 0.12, 0.10, 0.09],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.0,
+            )
+        )
+        story.append(Spacer(1, 6))
+
+        # Visual: 3D house layout + terrain cross-section + hourly solar
+        with plt.rc_context({"font.family": "DejaVu Sans"}):
+            fig_pa = _render_pdf_parcel_layout_and_solar_fig(parcel_comparison_result, spatial_bundle)
+            if fig_pa is not None:
+                try:
+                    story.append(_fig_to_rl_image(fig_pa, width_pt=available_width * 0.98, dpi=180))
+                finally:
+                    plt.close(fig_pa)
+        story.append(Spacer(1, 6))
+
+        # Table 9b: 2D vs. 3D re-ranking reasons
+        story.append(Paragraph("9.1 Končna razvrstitev parcel (2D analiza vs. 3D modeliranje)", body_bold_style))
+        story.append(
+            _rl_styled_table(
+                ["Parcela", "Začetni (2D)", "Končni (3D)", "Sprememba", "Razlogi za spremembo"],
+                pa_payload["rank_rows"],
+                col_fracs=[0.14, 0.12, 0.13, 0.21, 0.40],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=7.3,
+            )
+        )
+        story.append(Spacer(1, 6))
+
+        # Table 9c: 3-Scenario Financial Comparison
+        story.append(Paragraph("9.2 Predhodna finančna primerjava (Optimistični / Srednji / Pesimistični)", body_bold_style))
+        story.append(
+            _rl_styled_table(
+                ["Parcela", "Scenarij", "Nakup", "Izkop/nas.", "Zid", "Dovoz", "Komun.", "Priprava", "Skupaj", "€/m² up."],
+                pa_payload["cost_rows"],
+                col_fracs=[0.12, 0.09, 0.10, 0.10, 0.08, 0.09, 0.09, 0.11, 0.12, 0.10],
+                available_width=available_width,
+                font_name=font_name,
+                font_bold=font_bold,
+                font_size=6.8,
+            )
+        )
+        story.append(Spacer(1, 6))
+
+        # 9.3 Recommendation box
+        rec_pa = pa_payload["recommendation"]
+        story.append(Paragraph("9.3 Obrazložitev priporočila, slabosti in preveritve pred nakupom", body_bold_style))
+        rec_headline = str(rec_pa.get("headline_sl") or "Priporočilo uporabniku").replace("🏆 ", "").replace("🚫 ", "")
+        rec_narr_clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", str(rec_pa.get("narrative_md") or ""))
+        rec_html_parts = [f"<b>{html.escape(rec_headline)}</b>"]
+        for para_line in rec_narr_clean.split("\n\n"):
+            if para_line.strip():
+                rec_html_parts.append(html.escape(para_line.strip()))
+        if rec_pa.get("slabosti_sl"):
+            rec_html_parts.append(
+                "<b>Slabosti priporočene parcele:</b> "
+                + html.escape("; ".join(str(s) for s in rec_pa["slabosti_sl"]))
+            )
+        if rec_pa.get("manjkajoci_podatki_sl"):
+            rec_html_parts.append(
+                "<b>Manjkajoči podatki:</b> "
+                + html.escape("; ".join(str(m) for m in rec_pa["manjkajoci_podatki_sl"]))
+            )
+        if rec_pa.get("preveritve_pred_nakupom_sl"):
+            chk_clean = [re.sub(r"\*\*([^*]+)\*\*", r"\1", str(c)) for c in rec_pa["preveritve_pred_nakupom_sl"]]
+            rec_html_parts.append(
+                "<b>Seznam preveritev pred nakupom:</b><br/>"
+                + "<br/>".join(f"• {html.escape(c)}" for c in chk_clean)
+            )
+        rec_tbl = Table([[Paragraph("<br/>".join(rec_html_parts), body_style)]], colWidths=[available_width])
+        rec_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                    ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#94A3B8")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        story.append(rec_tbl)
+
+    # ---------------------------------------------------------------
+    # Kratek zaključek & Obvezno opozorilo at the end of the last page
     # ---------------------------------------------------------------
     concl_lines = _build_pdf_conclusion_lines(
         spatial_bundle,
@@ -3534,6 +3824,28 @@ def _build_full_elaborat_pdf_reportlab(
             )
         )
         story.append(concl_tbl)
+
+    # Mandatory legal/informative disclaimer on final page
+    story.append(Spacer(1, 6))
+    mandatory_disc = (
+        "<b>Omejitev odgovornosti in omejitve analize:</b> Vsi izračuni, kartografski prikazi, 3D umestitve in okvirne finančne ocene "
+        "v tem elaboratu so izključno informativna podpora odločanju ter NE nadomeščajo uradne lokacijske informacije, geodetskega načrta, "
+        "projektiranja, cenitve nepremičnin ali strokovne presoje pooblaščenih inženirjev."
+    )
+    disc_tbl = Table([[Paragraph(mandatory_disc, muted_style)]], colWidths=[available_width])
+    disc_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#FCA5A5")),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+            ]
+        )
+    )
+    story.append(disc_tbl)
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -3566,6 +3878,7 @@ def build_full_elaborat_pdf(
     benchmark_result: dict[str, Any] | None = None,
     cityjson_validation: dict[str, Any] | None = None,
     compliance_audit: dict[str, Any] | None = None,
+    parcel_comparison_result: dict[str, Any] | None = None,
     app_mode: str | None = None,
     lod_level: str = "LoD 2",
 ) -> bytes:
@@ -3590,6 +3903,7 @@ def build_full_elaborat_pdf(
             benchmark_result=benchmark_result,
             cityjson_validation=cityjson_validation,
             compliance_audit=compliance_audit,
+            parcel_comparison_result=parcel_comparison_result,
             app_mode=app_mode,
             lod_level=lod_level,
         )

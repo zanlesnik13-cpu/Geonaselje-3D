@@ -1,0 +1,359 @@
+"""
+Automated edge-case, AI intent routing, PDF export, and cross-output consistency tests
+for GeoNaselje 3D Parcel Comparison (Parts 1-3).
+
+Run:
+    python3 tests/test_parcelna_analiza.py
+"""
+
+from __future__ import annotations
+
+import ast
+import glob
+import os
+import py_compile
+import sys
+from collections import Counter
+
+import geopandas as gpd
+import numpy as np
+import xarray as xr
+from rasterio.transform import from_origin
+from shapely.geometry import Polygon, box
+
+# Ensure repository root is importable
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import ai_pomocnik as ai
+import kartografija as kart
+import parcelna_analiza as pa
+
+
+def _make_synthetic_bundle() -> tuple[dict, gpd.GeoDataFrame, float, float]:
+    """Build a compact deterministic D96/TM spatial bundle with a flat west zone and a steep east zone."""
+    x0, y0 = 460000.0, 100000.0
+    res = 5.0
+    nx, ny = 90, 60  # 450 x 300 m
+    xs = x0 + (np.arange(nx) + 0.5) * res
+    ys = (y0 + ny * res) - (np.arange(ny) + 0.5) * res
+    XX, _YY = np.meshgrid(xs, ys)
+
+    # Flat left (x < 460220, ~1 deg) and steep right (x >= 460220, ~21 deg)
+    elev = np.where(XX < 460220.0, 300.0 + 0.015 * (XX - x0), 303.3 + 0.38 * (XX - 460220.0)).astype(np.float32)
+    slope = np.where(XX < 460220.0, 1.0, 21.0).astype(np.float32)
+    solar_idx = np.where(XX < 460220.0, 84.0, 62.0).astype(np.float32)
+    zeros = np.zeros_like(elev, dtype=np.float32)
+    dist_roads = np.full_like(elev, 25.0, dtype=np.float32)
+    dist_svc = np.full_like(elev, 320.0, dtype=np.float32)
+    dist_bu = np.full_like(elev, 90.0, dtype=np.float32)
+
+    def _da(arr: np.ndarray) -> xr.DataArray:
+        return xr.DataArray(arr, dims=("y", "x"), coords={"y": ys, "x": xs})
+
+    mg = {
+        "x_coords": xs,
+        "y_coords": ys,
+        "bbox_3794": (x0, y0, x0 + nx * res, y0 + ny * res),
+        "transform": from_origin(x0, y0 + ny * res, res, res),
+        "center_lat": 46.05,
+        "center_lon": 14.50,
+        "resolution_m": res,
+        "municipality_label": "Šempeter–Vrtojba",
+        "municipality_key": "sempeter_vrtojba",
+        "mode_label_sl": "Sintetični testni DMR (D96/TM)",
+    }
+
+    opn_gdf = gpd.GeoDataFrame(
+        [
+            {"PNRP_OZNAKA": "SS", "EUP_OZNAKA": "EUP-SS-1", "geometry": box(x0, y0, x0 + 360, y0 + 300)},
+            {"PNRP_OZNAKA": "K1", "EUP_OZNAKA": "EUP-K1-1", "geometry": box(x0 + 360, y0, x0 + 450, y0 + 300)},
+        ],
+        crs="EPSG:3794",
+    )
+
+    bundle = {
+        "master_grid": mg,
+        "municipality": "Šempeter–Vrtojba",
+        "osm_available": True,
+        "dem_source": "Testni DMR 5 m (D96/TM)",
+        "flood_provenance": "Informativni model (DEM)",
+        "landslide_provenance": "Informativni model (DEM)",
+        "stats": {
+            "area_ha": round((nx * res * ny * res) / 10000.0, 2),
+            "elev_min_m": float(np.min(elev)),
+            "elev_max_m": float(np.max(elev)),
+            "elev_mean_m": float(np.mean(elev)),
+            "slope_mean_deg": float(np.mean(slope)),
+            "solar_mean": float(np.mean(solar_idx)),
+            "osm_roads": 14,
+            "osm_services": 9,
+            "osm_buildings": 18,
+            "dist_roads_median_m": 25.0,
+            "dist_services_median_m": 320.0,
+        },
+        "rasters": {
+            "elevation_m": _da(elev),
+            "slope_deg": _da(slope),
+            "solar_index": _da(solar_idx),
+            "flood_hazard_score": _da(zeros),
+            "landslide_hazard_score": _da(zeros),
+            "dist_roads_m": _da(dist_roads),
+            "dist_services_m": _da(dist_svc),
+            "dist_builtup_m": _da(dist_bu),
+        },
+        "vectors": {"buildings": [], "opn_gdf": opn_gdf},
+    }
+    return bundle, opn_gdf, x0, y0
+
+
+def test_01_py_compile_all_repo_files() -> None:
+    py_files = sorted(glob.glob(os.path.join(REPO_ROOT, "*.py")))
+    assert len(py_files) >= 10, "Expected >= 10 Python files in repo root"
+    for fp in py_files:
+        py_compile.compile(fp, doraise=True)
+    print(f"[PASS] 01. py_compile verified {len(py_files)} root Python files with 0 syntax errors.")
+
+
+def test_02_weights_presets_and_cost_scenarios() -> None:
+    assert len(pa.PARCEL_CRITERIA_KEYS) == 8
+    assert abs(sum(pa.DEFAULT_PARCEL_WEIGHTS.values()) - 100.0) < 1e-6
+    assert len(pa.PARCEL_PRESET_SCENARIOS) == 6
+    for pk, pv in pa.PARCEL_PRESET_SCENARIOS.items():
+        assert abs(sum(pv["weights"].values()) - 100.0) < 1e-6, f"Preset {pk} must sum to 100%"
+
+    # Missing OSM/GJI must strictly stay None / "Neznano"
+    c = pa.estimate_parcel_costs(
+        total_area_m2=800.0,
+        usable_area_m2=750.0,
+        cut_m3=110.0,
+        fill_m3=75.0,
+        mean_slope_deg=14.0,
+        max_cut_depth_m=1.8,
+        road_distance_m=None,
+        asking_price_eur=100000.0,
+        manual_utilities_eur=None,
+    )
+    assert c["base"]["driveway_eur"] is None and pa.fmt_eur(c["base"]["driveway_eur"]) == "Neznano"
+    assert c["base"]["utilities_eur"] is None and pa.fmt_eur(c["base"]["utilities_eur"]) == "Neznano"
+    assert c["retaining_wall_needed"] is True and c["base"]["retaining_wall_eur"] > 0.0
+    for fld in ("earthworks_cut_fill_eur", "soil_balance_haulage_eur", "retaining_wall_eur", "prep_cost_eur", "total_cost_eur"):
+        assert c["optimistic"][fld] <= c["base"][fld] <= c["pessimistic"][fld]
+    print("[PASS] 02. 8-criteria weights, 6 presets (100%), Neznano fallbacks, and 3-scenario cost monotonicity.")
+
+
+def test_03_edge_cases_small_narrow_irregular_steep() -> None:
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    hs = pa.HouseSpec(width_m=12.0, length_m=10.0, floors=2, height_m=7.5, setback_m=4.0)
+
+    # 1. Small parcel: 14x14m (196 m²) -> inner after 4m setback = 6x6m (36 m²) -> CANNOT FIT
+    p_small = box(x0 + 10, y0 + 20, x0 + 24, y0 + 34)
+    # 2. Narrow parcel: 14x60m (840 m²) -> inner width = 6m < 10m -> CANNOT FIT
+    p_narrow = box(x0 + 40, y0 + 20, x0 + 54, y0 + 80)
+    # 3. Irregular non-convex L-shaped parcel (large bottom wing 34x26m + narrow vertical arm 10x24m)
+    p_lshape = Polygon([
+        (x0 + 80, y0 + 20),
+        (x0 + 114, y0 + 20),
+        (x0 + 114, y0 + 46),
+        (x0 + 90, y0 + 46),
+        (x0 + 90, y0 + 70),
+        (x0 + 80, y0 + 70),
+        (x0 + 80, y0 + 20),
+    ])
+    # 4. Steep parcel (~21 deg) 30x30m cheaper (72,000 €) vs. flat L-shape (96,000 €)
+    p_steep = box(x0 + 240, y0 + 20, x0 + 270, y0 + 50)
+
+    parcels = [
+        {"name": "Majhna parcela", "polygon_d96": p_small, "asking_price_eur": 45000.0},
+        {"name": "Ozka parcela", "polygon_d96": p_narrow, "asking_price_eur": 68000.0},
+        {"name": "Nepravilna L-parcela (ravna)", "polygon_d96": p_lshape, "asking_price_eur": 96000.0},
+        {"name": "Strma parcela (pobočje)", "polygon_d96": p_steep, "asking_price_eur": 72000.0},
+    ]
+
+    res = pa.compare_parcels_2d_vs_3d(
+        parcels,
+        bundle,
+        weights=pa.PARCEL_PRESET_SCENARIOS["uravnotezena_izbira"]["weights"],
+        house_spec=hs,
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    by_n = {r["name"]: r for r in res["parcels_ordered_3d"]}
+
+    # Small & narrow MUST be rejected
+    assert by_n["Majhna parcela"]["placement_3d"]["fits"] is False
+    assert by_n["Majhna parcela"]["placement_3d"]["fit_status_sl"] == "Ni mogoče umestiti"
+    assert by_n["Majhna parcela"]["rank_3d"] is None
+
+    assert by_n["Ozka parcela"]["placement_3d"]["fits"] is False
+    assert by_n["Ozka parcela"]["placement_3d"]["fit_status_sl"] == "Ni mogoče umestiti"
+    assert by_n["Ozka parcela"]["rank_3d"] is None
+
+    # Irregular L-shape MUST fit STRICTLY inside valid interior polygon (never crossing cutout!)
+    l_res = by_n["Nepravilna L-parcela (ravna)"]
+    assert l_res["placement_3d"]["fits"] is True
+    h_poly = l_res["placement_3d"]["house_poly_d96"]
+    assert p_lshape.contains(h_poly), "House must lie strictly inside the non-convex L-shaped parcel!"
+    assert p_lshape.buffer(-hs.setback_m + 0.1).contains(h_poly), "House must respect 4 m setback inside L-shape!"
+
+    # Steep parcel MUST have significantly higher earthworks + retaining wall needed
+    s_res = by_n["Strma parcela (pobočje)"]
+    assert s_res["placement_3d"]["fits"] is True
+    assert s_res["placement_3d"]["total_earthworks_m3"] > l_res["placement_3d"]["total_earthworks_m3"] * 5.0
+    assert s_res["cost_3d"]["retaining_wall_needed"] is True
+    assert res["winner"]["name"] == "Nepravilna L-parcela (ravna)"
+
+    print("[PASS] 03. Edge cases verified: small (non-fit), narrow (non-fit), non-convex L-shape (strict interior fit), steep (high earthworks + retaining wall).")
+
+
+def test_04_no_parcel_fits_case() -> None:
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    hs = pa.HouseSpec(width_m=12.0, length_m=10.0, setback_m=4.0)
+    parcels = [
+        {"name": "Premajhna A", "polygon_d96": box(x0 + 10, y0 + 10, x0 + 22, y0 + 22), "asking_price_eur": 40000.0},
+        {"name": "Prepovedana K1", "polygon_d96": box(x0 + 380, y0 + 10, x0 + 410, y0 + 40), "asking_price_eur": 50000.0},
+    ]
+    res = pa.compare_parcels_2d_vs_3d(parcels, bundle, house_spec=hs, app_mode="compliant", opn_gdf=opn_gdf)
+    assert res["winner"] is None
+    assert res["recommendation"]["has_winner"] is False
+    assert "Nobena" in res["recommendation"]["headline_sl"]
+    assert "Premajhna A" in res["recommendation"]["narrative_md"]
+    assert "Prepovedana K1" in res["recommendation"]["narrative_md"]
+    print("[PASS] 04. Zero-feasible-parcels case handled with clear Slovenian explanation for every parcel.")
+
+
+def test_05_cross_output_consistency_and_pdf_export() -> None:
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    hs = pa.HouseSpec(width_m=12.0, length_m=10.0, floors=2, height_m=7.5, setback_m=4.0)
+    parcels = [
+        {"name": "Parcela Ravnina", "polygon_d96": box(x0 + 20, y0 + 40, x0 + 52, y0 + 72), "asking_price_eur": 105000.0},
+        {"name": "Parcela Pobočje", "polygon_d96": box(x0 + 240, y0 + 40, x0 + 272, y0 + 72), "asking_price_eur": 82000.0},
+    ]
+    res = pa.compare_parcels_2d_vs_3d(parcels, bundle, house_spec=hs, app_mode="compliant", opn_gdf=opn_gdf)
+
+    # Cross-output consistency between comparison_df, parcels_ordered_3d, house GeoJSON, and PDF payload
+    df = res["comparison_df"]
+    pdf_payload = kart.build_parcel_pdf_report_payload(res)
+    assert len(pdf_payload["summary_rows"]) == len(res["parcels_ordered_3d"]) == len(df)
+    assert pdf_payload["winner_name"] == res["winner"]["name"]
+    assert pdf_payload["winner_score_3d"] == res["winner"]["score_3d"]
+
+    for i, r in enumerate(res["parcels_ordered_3d"]):
+        row_df = df.iloc[i]
+        row_pdf = pdf_payload["summary_rows"][i]
+        assert row_df["Parcela"] == r["name"] == row_pdf[0]
+        assert abs(float(row_df["Površina parcele [m²]"]) - r["total_area_m2"]) < 1e-6
+        assert abs(float(row_df["Ocena 2D-analize"]) - r["score_2d"]) < 1e-6
+        assert abs(float(row_df["Ocena po 3D-modeliranju"]) - r["score_3d"]) < 1e-6
+        assert abs(float(row_df["Skupni ocenjeni stroški [€]"]) - r["cost_3d"]["base"]["total_cost_eur"]) < 1e-6
+        assert r["placement_3d"]["house_poly_wgs84"] is not None
+        assert f"{r['score_2d']:.1f} → {r['score_3d']:.1f}" == row_pdf[7]
+
+    # Generate full ReportLab PDF with parcel comparison section and verify valid %PDF output
+    pdf_bytes = kart.build_full_elaborat_pdf(
+        bundle,
+        parcel_comparison_result=res,
+        app_mode="compliant",
+    )
+    assert isinstance(pdf_bytes, (bytes, bytearray)) and pdf_bytes[:4] == b"%PDF" and len(pdf_bytes) > 15000
+    assert kart.get_elaborat_pdf_filename(bundle) == "geonaselje_3d_elaborat_sempeter_vrtojba.pdf"
+    print(f"[PASS] 05. Cross-output consistency verified + valid PDF generated ({len(pdf_bytes):,} bytes, dynamic slug).")
+
+
+def test_06_ai_assistant_5_parcel_prompts() -> None:
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    parcels = [
+        {"name": "Parcela A", "polygon_d96": box(x0 + 20, y0 + 40, x0 + 52, y0 + 72), "asking_price_eur": 98000.0},
+        {"name": "Parcela B", "polygon_d96": box(x0 + 240, y0 + 40, x0 + 272, y0 + 72), "asking_price_eur": 78000.0},
+        {"name": "Parcela C", "polygon_d96": box(x0 + 80, y0 + 40, x0 + 94, y0 + 100), "asking_price_eur": 72000.0},
+    ]
+
+    # Prompt 1: Find suitable parcel for family house in Šempeter–Vrtojba
+    r1 = ai._route_geonaselje_local("Poišči mi primerno parcelo za gradnjo družinske hiše v občini Šempeter–Vrtojba.")
+    assert r1["action"] == "run_mcda", f"Prompt 1 routed to {r1['action']}"
+    assert r1["building_typology"] == "A"
+    assert "empeter" in r1["place_name"].lower()
+
+    # Prompt 2: Compare these three parcels and find lowest total cost
+    p2_txt = "Primerjaj te tri parcele in ugotovi, katera ima najnižje skupne stroške."
+    r2 = ai._route_geonaselje_local(p2_txt, active_bundle=bundle)
+    assert r2["action"] == "compare_parcels", f"Prompt 2 routed to {r2['action']}"
+    assert r2["parcel_preset"] == "najnizji_skupni_stroski"
+    ex2 = ai.execute_geonaselje_plan(r2, active_bundle=bundle, active_parcels=parcels, opn_gdf=opn_gdf)
+    rep2 = ai.generate_geonaselje_reply(p2_txt, r2, bundle=bundle, parcel_result=ex2["parcel_result"])
+    assert "Parcela A" in rep2["reply_md"] and "Parcela B" in rep2["reply_md"] and "€" in rep2["reply_md"]
+
+    # Prompt 3: Can I place a 12 x 10 m house on this parcel?
+    p3_txt = "Ali lahko na tej parceli postavim hišo velikosti 12 × 10 metrov?"
+    r3 = ai._route_geonaselje_local(p3_txt, active_bundle=bundle)
+    assert r3["action"] == "check_house_fit", f"Prompt 3 routed to {r3['action']}"
+    assert r3["house_width_m"] == 12.0 and r3["house_length_m"] == 10.0
+    ex3 = ai.execute_geonaselje_plan(r3, active_bundle=bundle, active_parcels=[parcels[0]], opn_gdf=opn_gdf)
+    rep3 = ai.generate_geonaselje_reply(p3_txt, r3, bundle=bundle, parcel_result=ex3["parcel_result"])
+    assert "Da — hišo velikosti **12 × 10 m**" in rep3["reply_md"]
+    # Also test narrow parcel rejection via AI!
+    ex3_no = ai.execute_geonaselje_plan(r3, active_bundle=bundle, active_parcels=[parcels[2]], opn_gdf=opn_gdf)
+    rep3_no = ai.generate_geonaselje_reply(p3_txt, r3, bundle=bundle, parcel_result=ex3_no["parcel_result"])
+    assert "Ni mogoče umestiti" in rep3_no["reply_md"]
+
+    # Prompt 4: How should I orient the house for best solar exposure?
+    p4_txt = "Kako moram obrniti hišo, da bo najbolje osončena?"
+    r4 = ai._route_geonaselje_local(p4_txt, active_bundle=bundle)
+    assert r4["action"] == "optimize_house_orientation", f"Prompt 4 routed to {r4['action']}"
+    ex4 = ai.execute_geonaselje_plan(r4, active_bundle=bundle, active_parcels=[parcels[0]], opn_gdf=opn_gdf)
+    rep4 = ai.generate_geonaselje_reply(p4_txt, r4, bundle=bundle, parcel_result=ex4["parcel_result"])
+    assert "h/dan" in rep4["reply_md"] and "orientacija" in rep4["reply_md"].lower()
+
+    # Prompt 5: Cheaper parcel on slope vs. more expensive flat parcel?
+    p5_txt = "Ali se mi bolj splača kupiti cenejšo parcelo na pobočju ali dražjo na ravnini?"
+    r5 = ai._route_geonaselje_local(p5_txt, active_bundle=bundle)
+    assert r5["action"] == "compare_slope_vs_flat", f"Prompt 5 routed to {r5['action']}"
+    ex5 = ai.execute_geonaselje_plan(r5, active_bundle=bundle, active_parcels=parcels[:2], opn_gdf=opn_gdf)
+    rep5 = ai.generate_geonaselje_reply(p5_txt, r5, bundle=bundle, parcel_result=ex5["parcel_result"])
+    assert "Parcela A" in rep5["reply_md"] and "20.000 €" in rep5["reply_md"]
+
+    # Also verify graceful clarification when NO parcels are loaded yet
+    ex_empty = ai.execute_geonaselje_plan(r2, active_bundle=None, active_parcels=[])
+    assert ex_empty["parcel_result"]["needs_clarification"] is True
+    print("[PASS] 06. All 5 natural-language Slovenian AI prompts routed, executed on real data, and answered cleanly.")
+
+
+def test_07_zero_duplicate_widget_keys_in_app() -> None:
+    app_path = os.path.join(REPO_ROOT, "app.py")
+    with open(app_path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename="app.py")
+    keys = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "key" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    keys.append((kw.value.value, node.lineno))
+    cnt = Counter(k for k, _ in keys)
+    dups = {k: [ln for kk, ln in keys if kk == k] for k, c in cnt.items() if c > 1}
+    assert not dups, f"Duplicate static widget keys found in app.py: {dups}"
+    print(f"[PASS] 07. app.py widget key audit passed ({len(keys)} static keys, 0 duplicates).")
+
+
+if __name__ == "__main__":
+    tests = [
+        test_01_py_compile_all_repo_files,
+        test_02_weights_presets_and_cost_scenarios,
+        test_03_edge_cases_small_narrow_irregular_steep,
+        test_04_no_parcel_fits_case,
+        test_05_cross_output_consistency_and_pdf_export,
+        test_06_ai_assistant_5_parcel_prompts,
+        test_07_zero_duplicate_widget_keys_in_app,
+    ]
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+        except Exception as exc:
+            failed += 1
+            print(f"[FAIL] {fn.__name__}: {exc}")
+            import traceback
+
+            traceback.print_exc()
+    print(f"\nSUMMARY: {len(tests) - failed}/{len(tests)} parcel analysis test suites PASSED, {failed} FAILED.")
+    sys.exit(1 if failed else 0)

@@ -591,6 +591,8 @@ def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
     active_lod = str(st.session_state.get("ws5_lod_level") or "LoD 2")
     eff_mode = str(st.session_state.get("app_mode", "compliant"))
 
+    pa_res_sess = st.session_state.get("pa_last_result")
+    pa_sig_part = str(st.session_state.get("pa_last_sig") or bool(pa_res_sess))
     pdf_sig = (
         f"{st.session_state.get('bundle_id')}|{eff_mode}|"
         f"{st.session_state.get('mcda_run_id')}|{st.session_state.get('opn_run_id')}|"
@@ -598,7 +600,7 @@ def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
         f"{bool(st.session_state.get('permissibility_result'))}|"
         f"{bool(st.session_state.get('mcda_sensitivity_result'))}|"
         f"{bool(st.session_state.get('active_topology_report'))}|"
-        f"{bool(bench_latest)}|{bool(st.session_state.get('active_compliance_audit'))}"
+        f"{bool(bench_latest)}|{bool(st.session_state.get('active_compliance_audit'))}|{pa_sig_part}"
     )
     pdf_cache = st.session_state.setdefault("_elaborat_pdf_cache", {})
     if pdf_sig not in pdf_cache:
@@ -615,6 +617,7 @@ def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
             benchmark_result=bench_latest,
             cityjson_validation=st.session_state.get("active_cityjson_validation"),
             compliance_audit=st.session_state.get("active_compliance_audit"),
+            parcel_comparison_result=pa_res_sess if isinstance(pa_res_sess, dict) else None,
             app_mode=eff_mode,
             lod_level=active_lod,
         )
@@ -3978,6 +3981,7 @@ def _render_workspace_5_studio(
         benchmark_result=bench_res if len(cands_for_bench) >= 2 else None,
         cityjson_validation=cj_val,
         compliance_audit=comp_audit,
+        parcel_comparison_result=st.session_state.get("pa_last_result"),
         app_mode=_cur_mode_ws5,
         lod_level=active_lod,
     )
@@ -4628,9 +4632,36 @@ def _render_parcel_comparison_studio(
             ua["scenario_spread_pct"] = st.slider("Razpon scenarijev (± %)", min_value=5, max_value=35, value=int(round(float(ua["scenario_spread_pct"]))), step=1, key="pa_u_spread")
             st.session_state["pa_unit_assumptions"] = ua
 
-    # Run comparison automatically or on button click
+    # Signature-based in-memory caching: switching weights, presets, prices, or house specs recalculates
+    # immediately on cached spatial_bundle (zero DEM/OSM/OPN re-downloads); sorting/export reuses result instantly.
+    import json as _pa_json
+
+    pa_sig_obj = {
+        "bid": cur_bid,
+        "mode": cur_mode,
+        "typo": cur_typo,
+        "preset": chosen_preset,
+        "weights": {k: round(float(w_raw[k]), 3) for k in PARCEL_CRITERIA_KEYS},
+        "house": house_spec.to_dict(),
+        "units": st.session_state["pa_unit_assumptions"],
+        "parcels": [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "ap": p.get("asking_price_eur"),
+                "pm2": p.get("price_per_m2_eur"),
+                "pm": p.get("price_mode"),
+                "mr": p.get("manual_road_distance_m"),
+                "md": p.get("manual_driveway_eur"),
+                "mu": p.get("manual_utilities_eur"),
+            }
+            for p in parcels_list
+        ],
+    }
+    pa_sig = _pa_json.dumps(pa_sig_obj, sort_keys=True, default=str)
+
     run_pa = st.button("🚀 Izvedi 2D + 3D primerjavo parcel in finančno oceno", type="primary", use_container_width=True, key="pa_btn_run")
-    if run_pa or st.session_state.get("pa_last_result") is None:
+    if run_pa or st.session_state.get("pa_last_result") is None or st.session_state.get("pa_last_sig") != pa_sig:
         with st.spinner("Izvajam 2D ocenjevanje, 3D optimizacijo lege enake hiše na DMR in finančne scenarije …"):
             pa_res = compare_parcels_2d_vs_3d(
                 parcels_list,
@@ -4644,6 +4675,7 @@ def _render_parcel_comparison_studio(
                 opn_gdf=st.session_state.get("opn_uploaded_gdf"),
             )
             st.session_state["pa_last_result"] = pa_res
+            st.session_state["pa_last_sig"] = pa_sig
 
     pa_res = st.session_state.get("pa_last_result")
     if not pa_res or not pa_res.get("parcels_ordered_3d"):
@@ -4834,13 +4866,71 @@ def _render_parcel_comparison_studio(
             st.markdown(f"- {ch_item}")
 
     slug_pa = get_elaborat_municipality_slug(bundle)
-    st.download_button(
-        "💾 Izvozi primerjalno tabelo parcel (.csv)",
-        data=disp_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"geonaselje_primerjava_parcel_{slug_pa}.csv",
-        mime="text/csv",
-        key="pa_btn_dl_csv",
-    )
+    pa_pdf_bytes, _ = _build_session_elaborat_pdf(bundle)
+    pa_gj_feats: list[dict[str, Any]] = []
+    to_wgs_exp = _PyprojTransformer.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
+    for r in ordered_3d:
+        pa_gj_feats.append(
+            {
+                "type": "Feature",
+                "geometry": _shp_mapping(_shp_transform(to_wgs_exp, r["polygon_d96"])),
+                "properties": {
+                    "layer": "parcel",
+                    "name": r["name"],
+                    "rank_2d": r["rank_2d"],
+                    "rank_3d": r["rank_3d"],
+                    "score_2d": r["score_2d"],
+                    "score_3d": r["score_3d"],
+                    "fits_3d": r["placement_3d"]["fits"],
+                    "total_cost_base_eur": r["cost_3d"]["base"]["total_cost_eur"],
+                },
+            }
+        )
+        if r["placement_3d"]["fits"] and r["placement_3d"]["house_poly_wgs84"] is not None:
+            pa_gj_feats.append(
+                {
+                    "type": "Feature",
+                    "geometry": r["placement_3d"]["house_poly_wgs84"],
+                    "properties": {
+                        "layer": "placed_house_3d",
+                        "parcel_name": r["name"],
+                        "orientation_deg": r["placement_3d"]["orientation_deg"],
+                        "cut_m3": r["placement_3d"]["cut_m3"],
+                        "fill_m3": r["placement_3d"]["fill_m3"],
+                        "actual_solar_hours": r["placement_3d"]["actual_solar_hours"],
+                    },
+                }
+            )
+    pa_gj_bytes = _pa_json.dumps({"type": "FeatureCollection", "features": pa_gj_feats}, ensure_ascii=False, indent=2).encode("utf-8")
+
+    exp_c1, exp_c2, exp_c3 = st.columns(3)
+    with exp_c1:
+        st.download_button(
+            "💾 Primerjalna tabela parcel (.csv)",
+            data=disp_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"geonaselje_primerjava_parcel_{slug_pa}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="pa_btn_dl_csv",
+        )
+    with exp_c2:
+        st.download_button(
+            "🗺️ Parcele + 3D umestitve hiš (.geojson)",
+            data=pa_gj_bytes,
+            file_name=f"geonaselje_parcele_3d_{slug_pa}.geojson",
+            mime="application/geo+json",
+            use_container_width=True,
+            key="pa_btn_dl_geojson",
+        )
+    with exp_c3:
+        st.download_button(
+            "📄 Celoten PDF elaborat (.pdf)",
+            data=pa_pdf_bytes,
+            file_name=get_elaborat_pdf_filename(bundle),
+            mime="application/pdf",
+            use_container_width=True,
+            key="pa_btn_dl_pdf",
+        )
 
     st.info(f"ℹ️ **Omejitev odgovornosti:** {INFORMATIVE_DISCLAIMER_SL}")
 
@@ -5681,6 +5771,9 @@ if active_ws == WORKSPACES[0]:
                         pad_strategy=str(st.session_state.get("ws5_pad_strategy", "balanced")),
                     ),
                     active_lod_level=str(st.session_state.get("ws5_lod_level", "LoD 2")),
+                    active_parcels=st.session_state.get("pa_parcels_list"),
+                    active_parcel_result=st.session_state.get("pa_last_result"),
+                    active_unit_assumptions=st.session_state.get("pa_unit_assumptions"),
                     opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
@@ -5732,6 +5825,9 @@ if active_ws == WORKSPACES[0]:
                 elif exec_res.get("ran_topology") and exec_res.get("model_3d_result") is not None:
                     st.session_state["model_3d_result"] = exec_res["model_3d_result"]
 
+                if exec_res.get("ran_parcel_compare") and isinstance(exec_res.get("parcel_result"), dict) and exec_res["parcel_result"].get("comparison"):
+                    st.session_state["pa_last_result"] = exec_res["parcel_result"]["comparison"]
+
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
                     route,
@@ -5742,6 +5838,7 @@ if active_ws == WORKSPACES[0]:
                     sensitivity_result=exec_res.get("sensitivity_result"),
                     benchmark_result=exec_res.get("benchmark_result"),
                     topology_result=exec_res.get("topology_result"),
+                    parcel_result=exec_res.get("parcel_result"),
                     cityjson_export=exec_res.get("cityjson_export"),
                     module_note=exec_res.get("module_note", ""),
                     app_mode=str(st.session_state.get("app_mode", "compliant")),

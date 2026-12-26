@@ -44,6 +44,14 @@ from model_3d import (
     run_topological_validation,
 )
 from opn_primerjava import render_geonaselje_print_map, run_opn_comparison
+from parcelna_analiza import (
+    DEFAULT_UNIT_COST_ASSUMPTIONS,
+    INFORMATIVE_DISCLAIMER_SL,
+    PARCEL_PRESET_SCENARIOS,
+    HouseSpec,
+    compare_parcels_2d_vs_3d,
+    fmt_eur,
+)
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
@@ -461,6 +469,10 @@ VALID_GEONASELJE_ACTIONS: tuple[str, ...] = (
     "sensitivity_mcda",
     "compare_opn",
     "model_3d",
+    "compare_parcels",
+    "check_house_fit",
+    "optimize_house_orientation",
+    "compare_slope_vs_flat",
     "topological_check",
     "benchmark_top5_3d",
     "export_cityjson",
@@ -473,7 +485,7 @@ _GEONASELJE_ROUTER_PROMPT = """You are the intent router for **GeoNaselje 3D**, 
 
 Analyze the user's message, conversation context, and currently loaded municipality (if any), and return ONLY a strict JSON object with these exact keys:
 {
-  "action": "load_spatial_factors" | "run_mcda" | "sensitivity_mcda" | "compare_opn" | "model_3d" | "topological_check" | "benchmark_top5_3d" | "export_cityjson" | "generate_map" | "ask_clarification" | "chat_qa",
+  "action": "load_spatial_factors" | "run_mcda" | "sensitivity_mcda" | "compare_opn" | "model_3d" | "compare_parcels" | "check_house_fit" | "optimize_house_orientation" | "compare_slope_vs_flat" | "topological_check" | "benchmark_top5_3d" | "export_cityjson" | "generate_map" | "ask_clarification" | "chat_qa",
   "place_name": "<Slovenian municipality/town name if mentioned, else empty string>",
   "radius_m": <integer 1000..5000 or null if not specified>,
   "focus_layer": "elevation_m" | "slope_deg" | "aspect_deg" | "solar_index" | "ndvi" | "worldcover" | "dist_roads_m" | "dist_services_m" | "flood_hazard_score" | "landslide_hazard_score" | "rgb",
@@ -485,10 +497,14 @@ Analyze the user's message, conversation context, and currently loaded municipal
 
 Routing rules:
 - "load_spatial_factors": User asks to load, inspect, or analyze individual factors (terrain, elevation, slope, solar exposure, vegetation/land cover, roads/services accessibility, or flood/landslide constraints) without asking for combined suitability ranking.
-- "run_mcda": User asks for multi-criteria suitability analysis, finding the best locations for a new residential neighborhood, adjusting weights, or excluding forests/slopes and recalculating suitability (MCDA / večkriterijska analiza / primernost / najboljše lokacije / izključi gozdove).
+- "run_mcda": User asks for multi-criteria suitability analysis, finding the best locations or a suitable parcel for building a family house/neighborhood in a municipality, adjusting weights, or excluding forests/slopes and recalculating suitability (MCDA / večkriterijska analiza / primernost / poišči primerno parcelo / najboljše lokacije / izključi gozdove).
+- "compare_parcels": User asks to compare specific parcels (e.g. 2 or 3 parcels) and find which has the lowest total cost or highest overall score (primerjaj te tri parcele / primerjava parcel / najnižji skupni stroški).
+- "check_house_fit": User asks whether a concrete house size (e.g. 12 × 10 m) can fit on a parcel (ali lahko na tej parceli postavim hišo 12 x 10 m).
+- "optimize_house_orientation": User asks how to rotate/orient a house on a parcel for maximum solar exposure (kako moram obrniti hišo, da bo najbolje osončena).
+- "compare_slope_vs_flat": User asks whether it is better/cheaper to buy a cheaper parcel on a slope vs. a more expensive flat parcel (cenejša parcela na pobočju ali dražja na ravnini).
 - "sensitivity_mcda": User asks to run sensitivity analysis on MCDA weights or check rank stability (analiza občutljivosti / stabilnost ranga / OAT ±20%).
 - "compare_opn": User asks to compare results against municipal zoning (OPN / namenska raba prostora / stavbna zemljišča).
-- "model_3d": User asks to generate a 3D neighborhood layout, buildings, parcels, or 3D visualization (3D zasnova naselja / 3D model / postavitev stavb).
+- "model_3d": User asks to generate a 3D neighborhood layout, buildings, or 3D visualization (3D zasnova naselja / 3D model / postavitev stavb).
 - "topological_check": User asks to run topological validation on the 3D settlement (topološka kontrola / prekrivanje stavb / odmiki / dostop do ceste).
 - "benchmark_top5_3d": User asks to compare all Top-5 MCDA locations in 3D or test whether 2D #1 remains #1 after 3D placement (primerjaj vseh 5 lokacij v 3D / 2D vs 3D / dodana vrednost 3D).
 - "export_cityjson": User asks to export the 3D settlement model to CityJSON v2.0 (.city.json / Ninja).
@@ -729,6 +745,62 @@ def _route_geonaselje_local(
         "spremenimo utez",
     )
 
+    # Extract concrete house dimensions e.g. "12 × 10 metrov", "12x10 m", "12 krat 10"
+    m_hdim = re.search(
+        r"(\d+(?:[.,]\d+)?)\s*(?:×|x|\*|krat)\s*(\d+(?:[.,]\d+)?)\s*(?:m\b|metr\w*)?",
+        norm,
+    )
+    house_width_m: float | None = None
+    house_length_m: float | None = None
+    if m_hdim:
+        try:
+            w_v = float(m_hdim.group(1).replace(",", "."))
+            l_v = float(m_hdim.group(2).replace(",", "."))
+            if 4.0 <= w_v <= 35.0 and 4.0 <= l_v <= 35.0:
+                house_width_m = w_v
+                house_length_m = l_v
+        except Exception:
+            pass
+
+    # Detect 8-criteria parcel preset scenario if requested
+    parcel_preset = "uravnotezena_izbira"
+    if any(k in norm for k in ("najnizj", "strosk", "cenejs", "budget", "cena")):
+        parcel_preset = "najnizji_skupni_stroski"
+    elif any(k in norm for k in ("druzina z otrok", "otrok", "vrtec", "sola")):
+        parcel_preset = "druzina_z_otroki"
+    elif any(k in norm for k in ("najvecj", "osoncen", "sonc", "obrnit")):
+        parcel_preset = "najvecja_osoncenost"
+    elif any(k in norm for k in ("narav", "mir", "gozd")):
+        parcel_preset = "bivanje_v_naravi"
+    elif any(k in norm for k in ("sredisc", "center", "centr", "mestn")):
+        parcel_preset = "blizina_mestnega_sredisca"
+
+    is_slope_vs_flat = (
+        any(k in norm for k in ("pobocj", "breg", "strm"))
+        and any(k in norm for k in ("ravnin", "ravn"))
+        and any(k in norm for k in ("splaca", "cenejs", "drazj", "strosk", "boljs", "kupit"))
+    )
+    is_orient_solar = (
+        any(k in norm for k in ("obrnit", "obrnjen", "orientac", "smer his", "kako obrn"))
+        and any(k in norm for k in ("osoncen", "sonc", "his", "stavb", "objekt", "jug"))
+    )
+    is_house_fit = (
+        (house_width_m is not None and house_length_m is not None)
+        or (
+            any(k in norm for k in ("ali lahko", "ali gre", "ali pase", "postavim his", "umestim his"))
+            and any(k in norm for k in ("parcel", "his"))
+        )
+    )
+    is_compare_parcels = (
+        any(k in norm for k in ("parcel", "zemljisc"))
+        and any(k in norm for k in ("primerj", "tri ", "dve ", "katera ima", "katero parcel", "skupne strosk", "najnizje strosk"))
+        and not any(k in norm for k in ("opn", "namensk"))
+    )
+    is_find_parcel_in_muni = (
+        any(k in norm for k in ("poisci", "najdi", "primerno parcel", "primerna parcel", "kje kupit", "kje gradit"))
+        and any(k in norm for k in ("parcel", "his", "gradnj", "obcin", "kraj"))
+    )
+
     if any(k in norm for k in cityjson_triggers):
         action = "export_cityjson"
     elif any(k in norm for k in map_export_triggers):
@@ -739,7 +811,17 @@ def _route_geonaselje_local(
         action = "benchmark_top5_3d"
     elif any(k in norm for k in sensitivity_triggers):
         action = "sensitivity_mcda"
-    elif any(k in norm for k in ("3d", "zasnov", "postavit", "parcel", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
+    elif is_slope_vs_flat:
+        action = "compare_slope_vs_flat"
+    elif is_orient_solar:
+        action = "optimize_house_orientation"
+    elif is_house_fit:
+        action = "check_house_fit"
+    elif is_compare_parcels:
+        action = "compare_parcels"
+    elif is_find_parcel_in_muni:
+        action = "run_mcda"
+    elif any(k in norm for k in ("3d", "zasnov", "postavit", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
         action = "model_3d"
     elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "skladnost", "neizkoriscen", "konflikt")) or (
         "primerj" in norm and "lokacij" not in norm
@@ -789,6 +871,7 @@ def _route_geonaselje_local(
     if (
         active_bundle is None
         and detected_place is None
+        and action not in ("compare_parcels", "check_house_fit", "optimize_house_orientation", "compare_slope_vs_flat")
         and (
             any(k in norm for k in vague_triggers)
             or (action in ("load_spatial_factors", "run_mcda", "compare_opn", "model_3d") and len(norm.split()) <= 4)
@@ -837,7 +920,7 @@ def _route_geonaselje_local(
         building_typology = "B"
     elif any(k in norm for k in ("vila blok", "vilablok", "vecstanovan", "apartment", "blok", "zasnova c", "tip c", "tipologija c")):
         building_typology = "C"
-    elif any(k in norm for k in ("enodruzin", "prostostojec", "individualn", "detached", "single-family", "zasnova a", "tip a", "tipologija a")):
+    elif any(k in norm for k in ("enodruzin", "druzinsk", "prostostojec", "individualn", "detached", "single-family", "zasnova a", "tip a", "tipologija a")):
         building_typology = "A"
 
     preferred_concept: str | None = building_typology
@@ -870,6 +953,9 @@ def _route_geonaselje_local(
         "map_type": map_type,
         "focus_layer": focus_layer,
         "preset_name": preset_name,
+        "parcel_preset": parcel_preset,
+        "house_width_m": house_width_m,
+        "house_length_m": house_length_m,
         "weights_override": weights_override,
         "constraints_override": constraints_override,
         "suitability_threshold": suitability_threshold,
@@ -952,6 +1038,9 @@ def route_geonaselje_message(
         action = str(parsed.get("action") or local_route["action"]).strip()
         if action not in VALID_GEONASELJE_ACTIONS:
             action = local_route["action"]
+        # Preserve deterministic parcel-specific actions when local regex strongly matched them
+        if local_route["action"] in ("compare_parcels", "check_house_fit", "optimize_house_orientation", "compare_slope_vs_flat"):
+            action = local_route["action"]
 
         focus_layer = str(parsed.get("focus_layer") or local_route["focus_layer"]).strip()
         if focus_layer not in SPATIAL_LAYER_SPECS:
@@ -997,6 +1086,9 @@ def route_geonaselje_message(
             "radius_m": rad_int,
             "focus_layer": focus_layer,
             "preset_name": preset_name,
+            "parcel_preset": local_route.get("parcel_preset", "uravnotezena_izbira"),
+            "house_width_m": local_route.get("house_width_m"),
+            "house_length_m": local_route.get("house_length_m"),
             "weights_override": w_over,
             "constraints_override": c_over,
             "suitability_threshold": local_route["suitability_threshold"],
@@ -1034,6 +1126,9 @@ def execute_geonaselje_plan(
     active_benchmark: dict[str, Any] | None = None,
     active_design_params: SettlementDesignParams | dict[str, Any] | None = None,
     active_lod_level: str = "LoD 2",
+    active_parcels: list[dict[str, Any]] | None = None,
+    active_parcel_result: dict[str, Any] | None = None,
+    active_unit_assumptions: dict[str, Any] | None = None,
     opn_gdf: Any = None,
     uploaded_files: dict[str, tuple[str, bytes]] | None = None,
     default_radius_m: float = 2400.0,
@@ -1042,7 +1137,7 @@ def execute_geonaselje_plan(
     building_typology: str = "A",
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute a routed GeoNaselje 3D action reusing cached spatial, MCDA, OPN, and 3D data whenever possible."""
+    """Execute a routed GeoNaselje 3D action reusing cached spatial, MCDA, OPN, parcel, and 3D data whenever possible."""
     action = str(route.get("action") or "chat_qa")
     place = route.get("place")
 
@@ -1055,6 +1150,7 @@ def execute_geonaselje_plan(
             "sensitivity_result": active_sensitivity,
             "benchmark_result": active_benchmark,
             "topology_result": (active_model_3d or {}).get("topology_report") if isinstance(active_model_3d, dict) else None,
+            "parcel_result": active_parcel_result,
             "cityjson_export": None,
             "map_export": None,
             "loaded_new": False,
@@ -1064,6 +1160,124 @@ def execute_geonaselje_plan(
             "ran_model_3d": False,
             "ran_topology": False,
             "ran_benchmark": False,
+            "ran_parcel_compare": False,
+            "action": action,
+            "focus_layer": route.get("focus_layer", "solar_index"),
+            "module_note": "",
+        }
+
+    # Fast-path for parcel-level actions: strictly reuse loaded bundle & active parcels (no unnecessary downloads!)
+    if action in ("compare_parcels", "check_house_fit", "optimize_house_orientation", "compare_slope_vs_flat"):
+        eff_typo_pa = str(route.get("building_typology") or building_typology or "A").strip().upper()
+        if eff_typo_pa not in ("A", "B", "C"):
+            eff_typo_pa = "A"
+
+        # Resolve parcels list: prefer user's active parcels, fallback to top MCDA candidate sites if available
+        pa_list: list[dict[str, Any]] = list(active_parcels or [])
+        if not pa_list and active_bundle is not None and active_mcda and active_mcda.get("candidate_sites"):
+            from pyproj import Transformer as _Tf
+            from shapely.geometry import box as _sbox, shape as _sshape
+            from shapely.ops import transform as _stran
+
+            to_d96_p = _Tf.from_crs("EPSG:4326", "EPSG:3794", always_xy=True).transform
+            for idx_c, cand in enumerate((active_mcda.get("candidate_sites") or [])[:3]):
+                pw = cand.get("polygon_wgs84")
+                if not pw:
+                    continue
+                try:
+                    g_d = _stran(to_d96_p, _sshape(pw))
+                    if not g_d.is_valid:
+                        g_d = g_d.buffer(0)
+                    if float(g_d.area) > 20000.0:
+                        cx, cy = float(g_d.representative_point().x), float(g_d.representative_point().y)
+                        sub = g_d.intersection(_sbox(cx - 22.0, cy - 18.0, cx + 22.0, cy + 18.0))
+                        if not sub.is_empty and float(sub.area) >= 350.0:
+                            g_d = sub
+                    pa_list.append({"name": f"Parcela {chr(65 + idx_c)} (MCDA #{cand.get('rank', idx_c + 1)})", "polygon_d96": g_d})
+                except Exception:
+                    continue
+
+        pa_payload: dict[str, Any] = {"action": action, "needs_clarification": False}
+        ran_pa = False
+        if active_bundle is None or not pa_list:
+            pa_payload["needs_clarification"] = True
+            if active_bundle is None:
+                pa_payload["clarification_sl"] = (
+                    "Za konkreten izračun na resničnem DMR in OPN najprej naložite občino (npr. *»Poišči mi primerno parcelo v občini Šempeter–Vrtojba«*) "
+                    "in v **Zavihku 5 → Primerjava parcel** narišite ali uvozite eno ali več parcel."
+                )
+            else:
+                pa_payload["clarification_sl"] = (
+                    "V delovnem okolju trenutno ni izbranih parcel za primerjavo. Odprite **Zavihek 5 → 🏡 Primerjava parcel**, "
+                    "narišite ali uvozite želene parcele (ter po želji vnesite nakupne cene), nato ponovite vprašanje."
+                )
+        else:
+            preset_k = str(route.get("parcel_preset") or "uravnotezena_izbira")
+            if preset_k not in PARCEL_PRESET_SCENARIOS:
+                preset_k = "uravnotezena_izbira"
+            if action == "compare_parcels":
+                preset_k = "najnizji_skupni_stroski" if "strosk" in str(route.get("parcel_preset") or "") else preset_k
+
+            hw = float(route.get("house_width_m") or 12.0)
+            hl = float(route.get("house_length_m") or 10.0)
+            hs = HouseSpec(width_m=hw, length_m=hl, floors=2, height_m=7.5, setback_m=4.0, season=str(route.get("season") or "winter"))
+            eff_targets = pa_list[:1] if action in ("check_house_fit", "optimize_house_orientation") else pa_list
+
+            cmp_res = compare_parcels_2d_vs_3d(
+                eff_targets,
+                active_bundle,
+                weights=PARCEL_PRESET_SCENARIOS[preset_k]["weights"],
+                preset_key=preset_k,
+                house_spec=hs,
+                unit_assumptions=active_unit_assumptions or DEFAULT_UNIT_COST_ASSUMPTIONS,
+                app_mode=app_mode,
+                building_typology=eff_typo_pa,
+                opn_gdf=opn_gdf,
+            )
+            pa_payload["comparison"] = cmp_res
+            pa_payload["house_spec"] = hs.to_dict()
+            ran_pa = True
+
+            if action == "optimize_house_orientation":
+                # Also compute summer solar hours on the exact same parcel/house for full winter+summer guidance
+                hs_sum = HouseSpec(width_m=hw, length_m=hl, floors=2, height_m=7.5, setback_m=4.0, season="summer")
+                cmp_sum = compare_parcels_2d_vs_3d(
+                    eff_targets,
+                    active_bundle,
+                    weights=PARCEL_PRESET_SCENARIOS["najvecja_osoncenost"]["weights"],
+                    preset_key="najvecja_osoncenost",
+                    house_spec=hs_sum,
+                    unit_assumptions=active_unit_assumptions or DEFAULT_UNIT_COST_ASSUMPTIONS,
+                    app_mode=app_mode,
+                    building_typology=eff_typo_pa,
+                    opn_gdf=opn_gdf,
+                )
+                pa_payload["comparison_summer"] = cmp_sum
+
+        return {
+            "bundle": active_bundle,
+            "mcda_result": active_mcda,
+            "permissibility_result": active_mcda.get("permissibility_result") if isinstance(active_mcda, dict) else None,
+            "opn_result": active_opn,
+            "model_3d_result": active_model_3d,
+            "sensitivity_result": active_sensitivity,
+            "benchmark_result": active_benchmark,
+            "topology_result": (active_model_3d or {}).get("topology_report") if isinstance(active_model_3d, dict) else None,
+            "parcel_result": pa_payload,
+            "cityjson_export": None,
+            "map_export": None,
+            "loaded_new": False,
+            "ran_mcda": False,
+            "ran_sensitivity": False,
+            "ran_opn": False,
+            "ran_model_3d": False,
+            "ran_topology": False,
+            "ran_benchmark": False,
+            "ran_parcel_compare": ran_pa,
+            "blocked_by_mode1": False,
+            "app_mode": app_mode,
+            "building_typology": eff_typo_pa,
+            "target_units": route.get("target_units"),
             "action": action,
             "focus_layer": route.get("focus_layer", "solar_index"),
             "module_note": "",
@@ -1439,6 +1653,7 @@ def execute_geonaselje_plan(
         "sensitivity_result": sensitivity_result,
         "benchmark_result": benchmark_result,
         "topology_result": topology_result,
+        "parcel_result": active_parcel_result,
         "cityjson_export": cityjson_export,
         "map_export": map_export,
         "loaded_new": loaded_new,
@@ -1448,6 +1663,7 @@ def execute_geonaselje_plan(
         "ran_model_3d": ran_model_3d,
         "ran_topology": ran_topology,
         "ran_benchmark": ran_benchmark,
+        "ran_parcel_compare": False,
         "blocked_by_mode1": blocked_by_mode1,
         "app_mode": app_mode,
         "building_typology": eff_typology,
@@ -1699,6 +1915,149 @@ def _build_bundle_context_text(
     )
 
 
+def _format_parcel_action_reply_sl(
+    action: str,
+    parcel_result: dict[str, Any] | None,
+    route: dict[str, Any],
+    bundle: dict[str, Any] | None,
+) -> str:
+    """Format strictly data-grounded Slovenian replies for parcel comparison, fit check, solar orientation, and slope-vs-flat."""
+    pr = parcel_result or {}
+    if pr.get("needs_clarification") or not pr.get("comparison"):
+        clar = str(pr.get("clarification_sl") or "").strip()
+        if action == "compare_slope_vs_flat":
+            return (
+                "### ⚖️ Cenejša parcela na pobočju vs. dražja parcela na ravnini\n"
+                "Odločitev je odvisna od konkretne razlike v **nakupni ceni** in dejanskih **3D stroških priprave zemljišča** na vašem DMR:\n"
+                "- **Zemeljska dela (izkop/nasip):** Pri naklonu nad ~12° se volumen izkopa za tipično hišo (`12 × 10 m`) hitro poveča za 80–250 m³, kar prinese dodatnih nekaj tisoč evrov izkopa, nasipa in odvoza.\n"
+                "- **Podporne konstrukcije:** Ko globina vkopavanja preseže ~1,2 m, postane potreben oporni zid (`~260 €/m²` — uporabniško nastavljivo), kar pogosto izniči nižjo nakupno ceno strme parcele.\n"
+                "- **Osončenost in vrt:** Južno pobočje ima lahko boljši razgled in dobro zimsko osončenost, vendar manj ravne uporabne vrtne površine.\n\n"
+                f"#### Kako pridobiti točen izračun v € za vaši parceli?\n"
+                f"{clar or 'Odprite **Zavihek 5 → 🏡 Primerjava parcel**, narišite ali uvozite obe parceli ter vnesite nakupni ceni — GeoNaselje 3D bo samodejno izračunal natančno razliko skupnih stroškov (Optimistični / Srednji / Pesimistični) in 2D vs. 3D uvrstitev.'}\n\n"
+                f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}"
+            )
+        if action == "optimize_house_orientation":
+            return (
+                "### ☀️ Optimalna orientacija hiše za največjo osončenost v Sloveniji (~46° SŠ)\n"
+                "Ker v delovnem okolju še ni izbrane konkretne parcele, podajam osnovno astronomsko pravilo za Slovenijo:\n"
+                "- **Daljša glavna fasada z bivalnimi prostori:** obrnjena proti **jugu (azimut 180°, orientacija osi objekta V–Z = 0°)** ali rahlo proti **jugovzhodu / jugozahodu (±15°)**.\n"
+                "- **Zimski solsticij (21. dec.):** Sonce doseže največjo višino le ~20,5° nad južnim obzorjem — južni odmik pred sosednjimi objekti in pobočjem je ključen za pasivne solarne dobitke.\n\n"
+                f"#### Za natančen 3D izračun urne osončenosti (`h/dan`) na vaši parceli:\n"
+                f"{clar or 'Dodajte parcelo v **Zavihku 5 → 🏡 Primerjava parcel** in ponovite vprašanje.'}"
+            )
+        return (
+            "### 📍 Manjkajo podatki o parceli za natančen izračun\n"
+            f"{clar or 'Prosim naložite občino in v **Zavihku 5 → 🏡 Primerjava parcel** narišite ali uvozite želene parcele (ter po želji vnesite nakupne cene), da lahko izračunam resnične vrednosti brez ugibanja.'}\n\n"
+            "#### Predlagani naslednji koraki\n"
+            "- *»Poišči mi primerno parcelo za gradnjo družinske hiše v občini Šempeter–Vrtojba.«*\n"
+            "- Odprite **Zavihek 5 → 🏡 Primerjava parcel** in dodajte 2 ali 3 parcele."
+        )
+
+    cmp_res = pr["comparison"]
+    ordered_3d = cmp_res.get("parcels_ordered_3d") or []
+    rec = cmp_res.get("recommendation") or {}
+    hs = cmp_res.get("house_spec") or {}
+    h_dim = f"{float(hs.get('width_m', 12)):.0f} × {float(hs.get('length_m', 10)):.0f} m"
+
+    # 1. check_house_fit
+    if action == "check_house_fit" and ordered_3d:
+        r0 = ordered_3d[0]
+        p3 = r0["placement_3d"]
+        c3 = r0["cost_3d"]["base"]
+        if p3["fits"]:
+            lines = [
+                f"### ✅ Da — hišo velikosti **{h_dim}** je mogoče umestiti na **{r0['name']}**",
+                f"- **Površina / uporabna površina:** {r0['total_area_m2']:,.0f} m² / {r0['usable_area_m2']:,.0f} m² (dopustnost: **{r0['permissibility_label_sl']}**).",
+                f"- **Optimalna orientacija tlorisa:** **{p3['orientation_deg']:.0f}°** (odmik od mej: {float(hs.get('setback_m', 4.0)):.1f} m).",
+                f"- **3D zemeljska dela (DMR):** izkop **{p3['cut_m3']:.0f} m³**, nasip **{p3['fill_m3']:.0f} m³** (skupaj **{p3['total_earthworks_m3']:.0f} m³**, maks. globina izkopa {p3['max_cut_depth_m']:.2f} m).",
+                f"- **Tveganje podpornega zidu:** {p3['retaining_wall_risk_sl']}.",
+                f"- **Dejanska osončenost ({hs.get('season', 'winter')}):** **{p3['actual_solar_hours']:.1f} h/dan** ({p3['daily_unshaded_pct']:.0f} % neosenčeno).",
+                f"- **Preostali uporabni vrt:** **{p3['usable_garden_m2']:.0f} m²**.",
+                f"- **Okvirni stroški priprave (Srednji scenarij):** **{fmt_eur(c3['prep_cost_eur'])}** (skupni stroški z nakupom: **{fmt_eur(c3['total_cost_eur'])}**).",
+            ]
+        else:
+            reason = r0["legal_block_reason_sl"] if r0["is_legally_prohibited"] else p3["non_fit_reason_sl"]
+            lines = [
+                f"### 🚫 Ne — hiše velikosti **{h_dim}** na **{r0['name']}** ni mogoče umestiti",
+                f"- **Status umestitve:** `{p3['fit_status_sl']}`",
+                f"- **Razlog:** {reason}",
+                f"- **Površina parcele / uporabni del:** {r0['total_area_m2']:,.0f} m² / {r0['usable_area_m2']:,.0f} m² (najmanjša širina: {r0['min_width_m']:.1f} m).",
+                "- **Priporočilo:** Preverite možnost ožjega tlorisa hiše, manjšega odmika (če to dopušča občinski OPN/PIP) ali izberite drugo parcelo.",
+            ]
+        lines.extend(["", f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}"])
+        return "\n".join(lines)
+
+    # 2. optimize_house_orientation
+    if action == "optimize_house_orientation" and ordered_3d:
+        r0 = ordered_3d[0]
+        p3 = r0["placement_3d"]
+        sum_cmp = pr.get("comparison_summer") or {}
+        sum_r0 = (sum_cmp.get("parcels_ordered_3d") or [None])[0]
+        sum_h = (
+            f"{sum_r0['placement_3d']['actual_solar_hours']:.1f} h/dan"
+            if (sum_r0 and sum_r0["placement_3d"]["fits"])
+            else "ni izračunano"
+        )
+        if not p3["fits"]:
+            return (
+                f"### ☀️ Orientacija hiše na **{r0['name']}**\n"
+                f"Hiše velikosti **{h_dim}** na tej parceli ni bilo mogoče umestiti ({p3['non_fit_reason_sl'] or r0['legal_block_reason_sl']}). "
+                "Za splošno pravilo v Sloveniji velja orientacija daljše bivalne fasade proti **jugu (V–Z os = 0°)** z odmikom od severne meje."
+            )
+        ang = float(p3["orientation_deg"])
+        dev = min(ang, 180.0 - ang)
+        smer = "daljša fasada neposredno proti jugu (os V–Z)" if dev <= 15 else (
+            "daljša fasada proti JZ / JV (zmeren zasuk)" if dev <= 45 else "daljša fasada proti V / Z (pogojeno z obliko parcele ali nagibom terena)"
+        )
+        return "\n".join(
+            [
+                f"### ☀️ Optimalna 3D orientacija hiše ({h_dim}) na **{r0['name']}**",
+                f"- **Optimalni zasuk tlorisa:** **{ang:.0f}°** — {smer}.",
+                f"- **Zimska osončenost (21. dec.):** **{p3['actual_solar_hours']:.1f} h/dan** ({p3['daily_unshaded_pct']:.0f} % neosenčenosti ob upoštevanju reliefa DMR in sosednjih objektov).",
+                f"- **Poletna osončenost (21. jun.):** **{sum_h}**.",
+                f"- **Zemeljska dela pri tej legi:** izkop **{p3['cut_m3']:.0f} m³**, nasip **{p3['fill_m3']:.0f} m³** (skupaj {p3['total_earthworks_m3']:.0f} m³).",
+                f"- **Preostali sončni uporabni vrt:** **{p3['usable_garden_m2']:.0f} m²**.",
+                "",
+                "#### Praktični nasveti",
+                "- Glavne zastekljene bivalne prostore umestite na **južno fasado**, pomožne prostore (garaža, shramba, stopnišče) pa na **severno stran**.",
+                f"- {INFORMATIVE_DISCLAIMER_SL}",
+            ]
+        )
+
+    # 3. compare_parcels OR compare_slope_vs_flat with actual loaded parcels
+    missing_prices = [r["name"] for r in ordered_3d if r["cost_3d"]["base"]["purchase_price_eur"] is None]
+    lines = [f"### {rec.get('headline_sl', 'Primerjava parcel (2D vs. 3D)')}", ""]
+    lines.append(rec.get("narrative_md", ""))
+    lines.append("")
+    lines.append("#### Pregled primerjanih parcel (Srednji finančni scenarij)")
+    for r in ordered_3d:
+        c3 = r["cost_3d"]["base"]
+        p3 = r["placement_3d"]
+        rk_txt = f"#{r['rank_3d']}" if r["rank_3d"] is not None else "Ni mogoče umestiti"
+        slope_t = f"{r['mean_slope_deg']:.1f}°" if r["mean_slope_deg"] is not None else "Neznano"
+        ew_t = f"{p3['total_earthworks_m3']:.0f} m³" if p3["fits"] else "—"
+        lines.append(
+            f"- **{r['name']}** (2D: #{r['rank_2d'] or 'Izklj.'} → 3D: **{rk_txt}**, ocena 3D: {r['score_3d']:.1f}/100): "
+            f"naklon {slope_t}, izkop/nasip {ew_t}, nakup **{fmt_eur(c3['purchase_price_eur'])}**, "
+            f"priprava **{fmt_eur(c3['prep_cost_eur'])}**, skupaj **{fmt_eur(c3['total_cost_eur'])}**."
+        )
+    if missing_prices:
+        lines.extend(
+            [
+                "",
+                f"> ⚠️ **Manjkajoče nakupne cene ({', '.join(missing_prices)}):** Ker za navedene parcele nakupna cena ni vnesena, "
+                "so skupni stroški označeni kot **Neznano** (upoštevani so le znani stroški priprave zemljišča). "
+                "Vnesite cene v **Zavihku 5 → 🏡 Primerjava parcel** za točno primerjavo skupnih stroškov.",
+            ]
+        )
+    if rec.get("slabosti_sl"):
+        lines.extend(["", "#### Slabosti priporočene parcele"] + [f"- {s}" for s in rec["slabosti_sl"]])
+    if rec.get("preveritve_pred_nakupom_sl"):
+        lines.extend(["", "#### Ključne preveritve pred nakupom"] + [f"- {c}" for c in rec["preveritve_pred_nakupom_sl"][:4]])
+    lines.extend(["", f"> *Omejitev odgovornosti:* {INFORMATIVE_DISCLAIMER_SL}"])
+    return "\n".join(lines)
+
+
 def _generate_local_geonaselje_reply(
     route: dict[str, Any],
     bundle: dict[str, Any] | None,
@@ -1709,6 +2068,7 @@ def _generate_local_geonaselje_reply(
     sensitivity_result: dict[str, Any] | None = None,
     benchmark_result: dict[str, Any] | None = None,
     topology_result: dict[str, Any] | None = None,
+    parcel_result: dict[str, Any] | None = None,
     cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
     app_mode: str = "compliant",
@@ -1716,6 +2076,9 @@ def _generate_local_geonaselje_reply(
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
     action = str(route.get("action") or "chat_qa")
+
+    if action in ("compare_parcels", "check_house_fit", "optimize_house_orientation", "compare_slope_vs_flat"):
+        return _format_parcel_action_reply_sl(action, parcel_result, route, bundle)
 
     if blocked_by_mode1:
         place_b = (bundle or {}).get("master_grid", {}).get("municipality_label", "izbrano območje")
@@ -2073,6 +2436,7 @@ def generate_geonaselje_reply(
     sensitivity_result: dict[str, Any] | None = None,
     benchmark_result: dict[str, Any] | None = None,
     topology_result: dict[str, Any] | None = None,
+    parcel_result: dict[str, Any] | None = None,
     cityjson_export: dict[str, Any] | None = None,
     module_note: str = "",
     app_mode: str = "compliant",
@@ -2083,8 +2447,19 @@ def generate_geonaselje_reply(
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict[str, Any]:
     """Generate a crisp urban-planning narrative via Gemini (Free->Paid failover) or clean local report."""
-    # Short-circuit Mode 1 legal/spatial refusals & deterministic export/check actions cleanly without burning API quota
-    if blocked_by_mode1 or route.get("action") in ("ask_clarification", "generate_map", "export_cityjson", "topological_check", "sensitivity_mcda", "benchmark_top5_3d"):
+    # Short-circuit Mode 1 legal/spatial refusals & deterministic parcel/export/check actions so numbers are 100% exact
+    if blocked_by_mode1 or route.get("action") in (
+        "ask_clarification",
+        "generate_map",
+        "export_cityjson",
+        "topological_check",
+        "sensitivity_mcda",
+        "benchmark_top5_3d",
+        "compare_parcels",
+        "check_house_fit",
+        "optimize_house_orientation",
+        "compare_slope_vs_flat",
+    ):
         return {
             "reply_md": _generate_local_geonaselje_reply(
                 route,
@@ -2095,6 +2470,7 @@ def generate_geonaselje_reply(
                 sensitivity_result=sensitivity_result,
                 benchmark_result=benchmark_result,
                 topology_result=topology_result,
+                parcel_result=parcel_result,
                 cityjson_export=cityjson_export,
                 module_note=module_note,
                 app_mode=app_mode,
@@ -2120,6 +2496,7 @@ def generate_geonaselje_reply(
                 sensitivity_result=sensitivity_result,
                 benchmark_result=benchmark_result,
                 topology_result=topology_result,
+                parcel_result=parcel_result,
                 cityjson_export=cityjson_export,
                 module_note=module_note,
                 app_mode=app_mode,
