@@ -130,6 +130,8 @@ from parcelna_analiza import (
     PARCEL_PRESET_SCENARIOS,
     HouseSpec,
     build_parcel_criteria_impact_figure,
+    build_solstice_comparison_figure,
+    build_viewshed_polar_figure,
     compare_parcels_2d_vs_3d,
     fmt_eur,
     normalize_parcel_weights_pct,
@@ -4031,7 +4033,14 @@ def _pa_style_comparison_table(df_display: pd.DataFrame, raw_df: pd.DataFrame) -
     bad_css = "background-color: #FEE2E2; color: #991B1B; font-weight: 600;"
 
     # Higher is better columns
-    for col in ("Površina parcele [m²]", "Uporabna površina [m²]", "Ocena 2D-analize", "Ocena po 3D-modeliranju"):
+    for col in (
+        "Površina parcele [m²]",
+        "Uporabna površina [m²]",
+        "Zimsko sonce (21. 12.) [h]",
+        "Poletno sonce (21. 6.) [h]",
+        "Ocena 2D-analize",
+        "Ocena po 3D-modeliranju",
+    ):
         if col in raw_df.columns:
             s = pd.to_numeric(raw_df[col], errors="coerce").dropna()
             if not s.empty:
@@ -4711,6 +4720,7 @@ def _render_parcel_comparison_studio(
         "Nakupna cena (najnižja najprej)": ("Nakupna cena [€]", True),
         "Stroški priprave zemljišča (najnižji najprej)": ("Stroški priprave zemljišča [€]", True),
         "Povprečni naklon (najmanjši najprej)": ("Povprečni naklon [°]", True),
+        "Zimsko sonce 21. 12. (največ najprej)": ("Zimsko sonce (21. 12.) [h]", False),
         "Osončenost (največja najprej)": ("_solar_num", False),
         "Uporabna površina (največja najprej)": ("Uporabna površina [m²]", False),
         "Količina izkopa in nasipa (najmanjša najprej)": ("_ew_num", True),
@@ -4727,10 +4737,13 @@ def _render_parcel_comparison_studio(
         ("Površina parcele [m²]", "{:,.0f}"),
         ("Uporabna površina [m²]", "{:,.0f}"),
         ("Povprečni naklon [°]", "{:.1f}°"),
+        ("Zimsko sonce (21. 12.) [h]", "{:.1f} h"),
+        ("Poletno sonce (21. 6.) [h]", "{:.1f} h"),
         ("Ocena 2D-analize", "{:.1f}"),
         ("Ocena po 3D-modeliranju", "{:.1f}"),
     ):
-        disp_df[num_c] = disp_df[num_c].apply(lambda v: "Neznano" if pd.isna(v) else fmt_s.format(float(v)))
+        if num_c in disp_df.columns:
+            disp_df[num_c] = disp_df[num_c].apply(lambda v: "Neznano" if pd.isna(v) else fmt_s.format(float(v)))
 
     st.dataframe(_pa_style_comparison_table(disp_df, raw_sorted), use_container_width=True, hide_index=True)
 
@@ -4836,6 +4849,47 @@ def _render_parcel_comparison_studio(
 
     with st.expander("📐 Metodologija izračuna 2D in 3D ocen", expanded=False):
         st.markdown(pa_res["methodology_sl"])
+
+    # ------------------------------------------------------------------
+    # RESULT 3b: 3D Viewshed/Privacy Line-of-Sight & Winter vs. Summer Solstice
+    # ------------------------------------------------------------------
+    fitted_parcels = [r for r in ordered_3d if r["placement_3d"].get("fits")]
+    if fitted_parcels:
+        st.markdown("### 👁️ 3D razgled, zasebnost in solsticijska osončenost (21. 12. vs. 21. 6.)")
+        f_names = [r["name"] for r in fitted_parcels]
+        sel_vp_name = st.selectbox(
+            "Izberite parcelo za podroben 3D razgled in solsticijsko analizo",
+            options=f_names,
+            key="pa_viewshed_parcel_sel",
+        )
+        sel_r = next((r for r in fitted_parcels if r["name"] == sel_vp_name), fitted_parcels[0])
+        vw = sel_r["placement_3d"].get("viewshed") or {}
+        sol_st = sel_r["placement_3d"].get("solstice") or {}
+
+        vm1, vm2, vm3, vm4, vm5 = st.columns(5)
+        with vm1:
+            st.metric("Odprt razgled (> 150 m)", f"{vw.get('odprt_razgled_pct', 0.0):.0f} %", delta=vw.get("dominant_vista_sl", "—"))
+        with vm2:
+            st.metric("Južni razgled (J/JV/JZ)", f"{vw.get('juzni_razgled_pct', 0.0):.0f} %")
+        with vm3:
+            st.metric("Ocena zasebnosti", f"{vw.get('zasebnost_ocena', 0.0):.0f} / 100", delta=f"{vw.get('close_buildings_40m', 0)} stavb < 40 m")
+        with vm4:
+            st.metric("Zimsko sonce (21. 12.)", f"{sol_st.get('winter_sun_hours', 0.0):.1f} h")
+        with vm5:
+            st.metric("Poletno sonce (21. 6.)", f"{sol_st.get('summer_sun_hours', 0.0):.1f} h")
+
+        if sol_st.get("winter_shadow_warning_sl"):
+            st.warning(f"⚠️ {sol_st['winter_shadow_warning_sl']}")
+        if sol_st.get("summer_overheating_note_sl"):
+            st.caption(f"☀️ {sol_st['summer_overheating_note_sl']}")
+
+        vc1, vc2 = st.columns(2)
+        with vc1:
+            st.plotly_chart(build_viewshed_polar_figure(vw, parcel_name=sel_r["name"]), use_container_width=True)
+        with vc2:
+            st.plotly_chart(build_solstice_comparison_figure(sol_st, parcel_name=sel_r["name"]), use_container_width=True)
+        if vw.get("notes_sl"):
+            st.caption(f"ℹ️ {vw['notes_sl']}")
 
     # ------------------------------------------------------------------
     # RESULT 4: Comprehensive Human-Readable Slovenian Recommendation

@@ -335,6 +335,50 @@ def test_07_zero_duplicate_widget_keys_in_app() -> None:
     print(f"[PASS] 07. app.py widget key audit passed ({len(keys)} static keys, 0 duplicates).")
 
 
+def test_08_viewshed_privacy_and_solstice_solar() -> None:
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    cx, cy = x0 + 60.0, y0 + 120.0
+    house_poly = box(cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0)
+
+    # 1. Open-sky solstice test at lat 46.05° N: summer_sun_hours MUST exceed winter_sun_hours
+    sol_open = pa.compute_solstice_sun_hours(house_poly, 300.9, bundle, house_height_m=7.5)
+    assert sol_open["summer_sun_hours"] > sol_open["winter_sun_hours"] > 3.0, (
+        f"Expected summer > winter > 3h at 46.05N, got summer={sol_open['summer_sun_hours']}, winter={sol_open['winter_sun_hours']}"
+    )
+    assert len(sol_open["hourly_winter"]) == len(sol_open["hourly_summer"]) >= 15
+
+    # 2. Viewshed & privacy test: place a 12 m tall building 18 m directly South (azimuth 180°)
+    south_blocker = box(cx - 12.0, cy - 26.0, cx + 12.0, cy - 16.0)
+    bundle["vectors"]["buildings"] = [{"poly_d96": south_blocker, "height_m": 12.0}]
+
+    vw = pa.compute_parcel_viewshed_and_privacy((cx, cy), 300.9, bundle, house_poly_d96=house_poly)
+    az_180 = next(p for p in vw["azimuth_profile"] if p["azimuth_deg"] == 180)
+    assert az_180["blocker_type"] == "building", f"Expected southern azimuth blocked by building, got {az_180}"
+    assert az_180["unobstructed_dist_m"] <= 20.0, f"Expected close hit <= 20m, got {az_180['unobstructed_dist_m']}"
+    assert vw["juzni_razgled_pct"] < 100.0
+    assert vw["close_buildings_40m"] >= 1
+    assert vw["zasebnost_ocena"] < 100.0
+
+    # 3. Plotly figures & comparison_df solstice columns
+    fig_vw = pa.build_viewshed_polar_figure(vw, parcel_name="Testna parcela")
+    fig_sol = pa.build_solstice_comparison_figure(sol_open, parcel_name="Testna parcela")
+    assert len(fig_vw.data) >= 1 and len(fig_sol.data) == 2
+
+    res_cmp = pa.compare_parcels_2d_vs_3d(
+        [{"name": "Parcela S", "polygon_d96": box(cx - 18, cy - 18, cx + 18, cy + 18), "asking_price_eur": 90000.0}],
+        bundle,
+        house_spec=pa.HouseSpec(width_m=12.0, length_m=10.0, setback_m=4.0),
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    assert "Zimsko sonce (21. 12.) [h]" in res_cmp["comparison_df"].columns
+    assert "Poletno sonce (21. 6.) [h]" in res_cmp["comparison_df"].columns
+    print(
+        f"[PASS] 08. Viewshed & solstice verified: summer={sol_open['summer_sun_hours']}h > winter={sol_open['winter_sun_hours']}h; "
+        f"south blocker hit at {az_180['unobstructed_dist_m']}m, privacy={vw['zasebnost_ocena']}/100."
+    )
+
+
 if __name__ == "__main__":
     tests = [
         test_01_py_compile_all_repo_files,
@@ -344,6 +388,7 @@ if __name__ == "__main__":
         test_05_cross_output_consistency_and_pdf_export,
         test_06_ai_assistant_5_parcel_prompts,
         test_07_zero_duplicate_widget_keys_in_app,
+        test_08_viewshed_privacy_and_solstice_solar,
     ]
     failed = 0
     for fn in tests:

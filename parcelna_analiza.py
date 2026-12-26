@@ -18,11 +18,18 @@ import numpy as np
 import pandas as pd
 from pyproj import Transformer
 from shapely.affinity import rotate as shapely_rotate, translate as shapely_translate
-from shapely.geometry import MultiPolygon, Point, Polygon, box, mapping
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box, mapping, shape
 from shapely.ops import transform as shapely_transform, unary_union
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
-from model_3d import _build_dem_interpolator, _sample_dem_points, compute_hourly_solar_insolation
+from model_3d import (
+    _build_dem_interpolator,
+    _compute_terrain_horizon_factors,
+    _project_shadow_polygon,
+    _sample_dem_points,
+    compute_hourly_solar_insolation,
+    compute_sun_position,
+)
 from opn_primerjava import intersect_polygon_with_permissibility
 
 # ---------------------------------------------------------------------------
@@ -889,6 +896,21 @@ def place_house_on_parcel_3d(
     # Remaining usable garden area = usable area minus house footprint and ~35 m² parking/access apron
     usable_garden_m2 = max(0.0, usable_area_m2 - hs.footprint_m2 - min(35.0, usable_area_m2 * 0.1))
 
+    # 3D Line-of-Sight Viewshed, Privacy & Winter vs. Summer Solstice Solar Analysis
+    hc = best_choice["poly_d96"].centroid
+    viewshed_res = compute_parcel_viewshed_and_privacy(
+        (float(hc.x), float(hc.y)),
+        float(best_choice["pad_z_m"]),
+        spatial_bundle,
+        house_poly_d96=best_choice["poly_d96"],
+    )
+    solstice_res = compute_solstice_sun_hours(
+        best_choice["poly_d96"],
+        float(best_choice["pad_z_m"]),
+        spatial_bundle,
+        house_height_m=hs.height_m,
+    )
+
     to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
     house_wgs = mapping(shapely_transform(to_wgs, best_choice["poly_d96"]))
 
@@ -912,6 +934,8 @@ def place_house_on_parcel_3d(
         "daily_unshaded_pct": unshaded_pct,
         "hourly_solar_curve": hourly_curve,
         "usable_garden_m2": round(usable_garden_m2, 1),
+        "viewshed": viewshed_res,
+        "solstice": solstice_res,
     }
 
 
@@ -1355,6 +1379,9 @@ def compare_parcels_2d_vs_3d(
             if (p3["fits"] and r["mean_solar_2d"] is not None)
             else (f"{r['mean_solar_2d']:.0f}/100" if r["mean_solar_2d"] is not None else "Neznano")
         )
+        sol_d = p3.get("solstice") or {}
+        w_sun_h = sol_d.get("winter_sun_hours") if p3["fits"] else None
+        s_sun_h = sol_d.get("summer_sun_hours") if p3["fits"] else None
         table_rows.append(
             {
                 "Parcela": r["name"],
@@ -1363,6 +1390,8 @@ def compare_parcels_2d_vs_3d(
                 "Nakupna cena [€]": c3["purchase_price_eur"],
                 "Povprečni naklon [°]": r["mean_slope_deg"],
                 "Osončenost": solar_txt,
+                "Zimsko sonce (21. 12.) [h]": w_sun_h,
+                "Poletno sonce (21. 6.) [h]": s_sun_h,
                 "Dopustnost gradnje": r["permissibility_label_sl"],
                 "Št. dodatnih preveritev": r["extra_checks_count"],
                 "Količina izkopa in nasipa": ew_txt,
@@ -1654,4 +1683,446 @@ def build_parcel_criteria_impact_figure(comparison_result: dict[str, Any]) -> An
         plot_bgcolor="#F8FAFC",
     )
     return fig
+
+
+# ---------------------------------------------------------------------------
+# 8. 3D Line-of-Sight Viewshed, Privacy & Winter vs. Summer Solstice Solar
+# ---------------------------------------------------------------------------
+def _extract_existing_buildings_d96(
+    spatial_bundle: dict[str, Any],
+    center_xy: tuple[float, float],
+    max_radius_m: float,
+    *,
+    default_height_m: float = 8.0,
+    exclude_poly: Polygon | None = None,
+) -> tuple[list[tuple[Polygon, float, bool]], bool]:
+    """Return nearby existing OSM buildings in EPSG:3794 as (poly_d96, height_m, used_default_height)."""
+    raw_bldgs = (spatial_bundle.get("vectors") or {}).get("buildings") or []
+    if not raw_bldgs:
+        return [], False
+
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    search_box = box(cx - max_radius_m, cy - max_radius_m, cx + max_radius_m, cy + max_radius_m)
+    to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+
+    out: list[tuple[Polygon, float, bool]] = []
+    any_default_h = False
+    for eb in raw_bldgs:
+        ep = eb.get("poly_d96")
+        if ep is None and eb.get("geometry") is not None:
+            try:
+                g_raw = eb["geometry"]
+                ep = shape(g_raw) if isinstance(g_raw, dict) else g_raw
+                # Heuristic: if bounds look like WGS84 lon/lat, transform to D96/TM
+                if ep is not None and not ep.is_empty and abs(ep.bounds[0]) <= 180.0 and abs(ep.bounds[1]) <= 90.0:
+                    ep = shapely_transform(to_d96, ep)
+            except Exception:
+                ep = None
+        if ep is None and eb.get("polygon"):
+            try:
+                ep = Polygon([to_d96(pt[0], pt[1]) for pt in eb["polygon"]])
+            except Exception:
+                ep = None
+        if ep is None or ep.is_empty:
+            continue
+        if not ep.is_valid:
+            ep = ep.buffer(0)
+        if ep.is_empty or ep.geom_type not in ("Polygon", "MultiPolygon"):
+            continue
+        if not ep.intersects(search_box):
+            continue
+        if exclude_poly is not None and ep.intersects(exclude_poly) and ep.intersection(exclude_poly).area > 0.5 * ep.area:
+            continue
+
+        h_raw = eb.get("height_m")
+        used_def = False
+        if h_raw is not None and np.isfinite(float(h_raw)) and float(h_raw) > 1.5:
+            h_val = float(h_raw)
+        else:
+            h_val = float(default_height_m)
+            used_def = True
+            any_default_h = True
+        out.append((ep, h_val, used_def))
+    return out, any_default_h
+
+
+def compute_parcel_viewshed_and_privacy(
+    house_center_d96: tuple[float, float],
+    pad_z_m: float,
+    spatial_bundle: dict[str, Any],
+    *,
+    eye_height_m: float = 4.5,
+    max_dist_m: float = 400.0,
+    azimuth_step_deg: int = 5,
+    default_bldg_height_m: float = 8.0,
+    house_poly_d96: Polygon | None = None,
+) -> dict[str, Any]:
+    """Cast 3D radial line-of-sight rays (eye level ~4.5 m) across D96/TM DEM and nearby OSM buildings.
+
+    Computes open view share (> 150 m), southern open view share (135°–225°), privacy score
+    based on close buildings and direct sightline hits within 40 m, and dominant vista direction.
+    """
+    cx, cy = float(house_center_d96[0]), float(house_center_d96[1])
+    eye_z = float(pad_z_m) + float(eye_height_m)
+    mg = spatial_bundle["master_grid"]
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    interp, fb_z = _build_dem_interpolator(elev_arr, mg)
+
+    # Extract nearby OSM buildings + base DEM elevation for each
+    near_bldgs, any_default_h = _extract_existing_buildings_d96(
+        spatial_bundle,
+        (cx, cy),
+        max_dist_m + 25.0,
+        default_height_m=default_bldg_height_m,
+        exclude_poly=house_poly_d96,
+    )
+    bldg_items: list[tuple[Polygon, float, float]] = []  # (poly, top_z, dist_m)
+    center_pt = Point(cx, cy)
+    for bp, bh, _ud in near_bldgs:
+        bc = bp.centroid
+        b_base = float(_sample_dem_points(interp, np.array([bc.x]), np.array([bc.y]), fb_z)[0])
+        b_dist = float(center_pt.distance(bp))
+        bldg_items.append((bp, b_base + bh, b_dist))
+
+    close_40m = [b for b in bldg_items if b[2] <= 40.0]
+    nearest_bldg_m = round(min(b[2] for b in bldg_items), 1) if bldg_items else None
+
+    # Pre-sample radial distances for DEM horizon ray-marching
+    step_deg = max(5, min(15, int(azimuth_step_deg)))
+    azimuths = list(range(0, 360, step_deg))
+    ray_dists = np.arange(20.0, float(max_dist_m) + 0.1, 10.0, dtype=np.float64)
+    tan_thresh = math.tan(math.radians(2.0))  # Obstacles rising > 2° above eye level obstruct the view
+
+    profile: list[dict[str, Any]] = []
+    building_hits_40m = 0
+
+    for az in azimuths:
+        az_rad = math.radians(float(az))
+        ux = math.sin(az_rad)
+        uy = math.cos(az_rad)
+
+        # 1. DEM terrain occlusion along ray
+        rx = cx + ux * ray_dists
+        ry = cy + uy * ray_dists
+        zs = _sample_dem_points(interp, rx, ry, fb_z)
+        terr_blocked = np.where(zs > (eye_z + ray_dists * tan_thresh))[0]
+        terr_dist = float(ray_dists[int(terr_blocked[0])]) if terr_blocked.size > 0 else float(max_dist_m)
+
+        # 2. Existing OSM building occlusion along ray
+        bldg_dist = float(max_dist_m)
+        if bldg_items:
+            ray_line = LineString([(cx, cy), (cx + ux * max_dist_m, cy + uy * max_dist_m)])
+            for bp, b_top_z, _bd in bldg_items:
+                if not ray_line.intersects(bp):
+                    continue
+                inter = ray_line.intersection(bp)
+                if inter.is_empty:
+                    continue
+                d_hit = float(center_pt.distance(inter))
+                if d_hit < 1.0:
+                    continue
+                blocks_view = (b_top_z > eye_z + d_hit * tan_thresh) or (d_hit <= 40.0 and b_top_z >= eye_z - 0.5)
+                if blocks_view and d_hit < bldg_dist:
+                    bldg_dist = d_hit
+
+        if bldg_dist < terr_dist and bldg_dist < max_dist_m:
+            eff_dist = round(bldg_dist, 1)
+            blocker = "building"
+            if eff_dist <= 40.0:
+                building_hits_40m += 1
+        elif terr_dist < max_dist_m:
+            eff_dist = round(terr_dist, 1)
+            blocker = "terrain"
+        else:
+            eff_dist = round(float(max_dist_m), 1)
+            blocker = "open"
+
+        profile.append(
+            {
+                "azimuth_deg": az,
+                "unobstructed_dist_m": eff_dist,
+                "blocker_type": blocker,
+                "is_open_150m": eff_dist >= 150.0,
+            }
+        )
+
+    n_az = max(1, len(profile))
+    open_pct = round(100.0 * sum(1 for p in profile if p["is_open_150m"]) / n_az, 1)
+    south_pts = [p for p in profile if 135 <= p["azimuth_deg"] <= 225]
+    south_open_pct = round(100.0 * sum(1 for p in south_pts if p["is_open_150m"]) / max(1, len(south_pts)), 1)
+
+    # Privacy score (0–100): penalizes close buildings (<= 40 m) and direct sightline hits
+    priv_sc = 100.0
+    priv_sc -= min(45.0, len(close_40m) * 10.0)
+    priv_sc -= min(35.0, (building_hits_40m / n_az) * 140.0)
+    if nearest_bldg_m is not None and nearest_bldg_m < 20.0:
+        priv_sc -= (20.0 - nearest_bldg_m) * 1.2
+    priv_sc = round(max(0.0, min(100.0, priv_sc)), 1)
+    if priv_sc >= 80.0:
+        priv_lbl = "Visoka zasebnost"
+    elif priv_sc >= 55.0:
+        priv_lbl = "Srednja zasebnost"
+    else:
+        priv_lbl = "Znižana zasebnost (blizu sosednjih stavb)"
+
+    # Dominant unobstructed compass octants (Slovenian compass abbreviations)
+    octants = [
+        ("S", 337.5, 22.5),
+        ("SV", 22.5, 67.5),
+        ("V", 67.5, 112.5),
+        ("JV", 112.5, 157.5),
+        ("J", 157.5, 202.5),
+        ("JZ", 202.5, 247.5),
+        ("Z", 247.5, 292.5),
+        ("SZ", 292.5, 337.5),
+    ]
+    oct_scores: list[tuple[str, float]] = []
+    for name_o, lo, hi in octants:
+        if lo > hi:
+            pts_o = [p["unobstructed_dist_m"] for p in profile if p["azimuth_deg"] >= lo or p["azimuth_deg"] < hi]
+        else:
+            pts_o = [p["unobstructed_dist_m"] for p in profile if lo <= p["azimuth_deg"] < hi]
+        oct_scores.append((name_o, float(np.mean(pts_o)) if pts_o else 0.0))
+    open_octs = [o for o in sorted(oct_scores, key=lambda t: t[1], reverse=True) if o[1] >= 150.0]
+    if open_octs:
+        dominant_vista = " / ".join(o[0] for o in open_octs[:2])
+    else:
+        dominant_vista = "Omejen razgled (< 150 m)"
+
+    note_parts = [f"Višina oči: {eye_height_m:.1f} m nad koto pritličja (doseg {max_dist_m:.0f} m, korak {step_deg}°)."]
+    if any_default_h:
+        note_parts.append(f"Za sosednje OSM stavbe brez podatka o višini je uporabljena privzeta višina {default_bldg_height_m:.1f} m.")
+    elif not bldg_items:
+        note_parts.append("V radiju 400 m ni evidentiranih OSM stavb (upoštevan je relief DMR).")
+
+    return {
+        "odprt_razgled_pct": open_pct,
+        "juzni_razgled_pct": south_open_pct,
+        "zasebnost_ocena": priv_sc,
+        "zasebnost_opis_sl": priv_lbl,
+        "dominant_vista_sl": dominant_vista,
+        "close_buildings_40m": len(close_40m),
+        "building_hits_40m": building_hits_40m,
+        "nearest_bldg_dist_m": nearest_bldg_m,
+        "azimuth_profile": profile,
+        "max_dist_m": float(max_dist_m),
+        "eye_height_m": float(eye_height_m),
+        "default_bldg_height_used_m": float(default_bldg_height_m) if any_default_h else None,
+        "notes_sl": " ".join(note_parts),
+    }
+
+
+def compute_solstice_sun_hours(
+    house_poly_d96: Polygon,
+    pad_z_m: float,
+    spatial_bundle: dict[str, Any],
+    *,
+    house_height_m: float = 7.5,
+    step_hours: float = 0.5,
+) -> dict[str, Any]:
+    """Compute half-hourly (06:00–20:00) direct sun availability for Winter (21. 12.) and Summer (21. 6.) solstices.
+
+    Accounts for true astronomical sun elevation/azimuth at parcel latitude (~46° N), D96/TM DEM terrain
+    horizon masking, and shadow projection from nearby existing OSM buildings.
+    """
+    mg = spatial_bundle["master_grid"]
+    lat_deg = float(mg.get("center_lat", 46.05))
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+
+    hc = house_poly_d96.centroid
+    center_arr = np.array([[float(hc.x), float(hc.y)]], dtype=np.float64)
+    mid_z_arr = np.array([float(pad_z_m) + 0.5 * float(house_height_m)], dtype=np.float64)
+    house_area = max(1.0, float(house_poly_d96.area))
+
+    near_bldgs, _any_def = _extract_existing_buildings_d96(
+        spatial_bundle,
+        (float(hc.x), float(hc.y)),
+        180.0,
+        default_height_m=8.0,
+        exclude_poly=house_poly_d96,
+    )
+
+    dt = max(0.25, min(1.0, float(step_hours)))
+    hours = np.arange(6.0, 20.0 + 1e-6, dt, dtype=np.float64)
+
+    def _run_season(season_key: str) -> tuple[float, float, list[dict[str, Any]]]:
+        total_sun = 0.0
+        max_possible = 0.0
+        curve: list[dict[str, Any]] = []
+        for hr in hours:
+            hr_f = float(hr)
+            h_int = int(math.floor(hr_f))
+            m_int = int(round((hr_f - h_int) * 60.0))
+            lbl = f"{h_int:02d}:{m_int:02d}"
+            alt_d, az_d = compute_sun_position(season_key, hr_f, lat_deg)
+            if alt_d <= 3.0:
+                curve.append(
+                    {
+                        "hour": round(hr_f, 2),
+                        "hour_label": lbl,
+                        "sun_alt_deg": round(float(alt_d), 1),
+                        "sun_az_deg": round(float(az_d), 1),
+                        "unshaded_pct": 0.0,
+                        "direct_sun": False,
+                    }
+                )
+                continue
+
+            max_possible += dt
+            terr_f = float(_compute_terrain_horizon_factors(center_arr, mid_z_arr, alt_d, az_d, elev_arr, mg)[0])
+
+            bldg_shadows: list[Polygon] = []
+            for ep, eh, _ud in near_bldgs:
+                sh = _project_shadow_polygon(ep, eh, alt_d, az_d, max_len_m=150.0)
+                if sh is not None and not sh.is_empty and sh.intersects(house_poly_d96):
+                    bldg_shadows.append(sh)
+            if bldg_shadows:
+                sh_u = unary_union(bldg_shadows)
+                shaded_frac = min(1.0, float(house_poly_d96.intersection(sh_u).area) / house_area)
+            else:
+                shaded_frac = 0.0
+
+            unshaded = max(0.0, min(1.0, terr_f * (1.0 - shaded_frac)))
+            total_sun += unshaded * dt
+            curve.append(
+                {
+                    "hour": round(hr_f, 2),
+                    "hour_label": lbl,
+                    "sun_alt_deg": round(float(alt_d), 1),
+                    "sun_az_deg": round(float(az_d), 1),
+                    "unshaded_pct": round(unshaded * 100.0, 1),
+                    "direct_sun": unshaded >= 0.5,
+                }
+            )
+        return round(total_sun, 2), round(max_possible, 2), curve
+
+    w_hrs, w_max, w_curve = _run_season("winter")
+    s_hrs, s_max, s_curve = _run_season("summer")
+
+    winter_warn = (
+        f"Opozorilo: na zimski solsticij (21. 12.) ima parcela le {w_hrs:.1f} h neposrednega sonca (< 2,0 h) — "
+        "okoliški relief ali sosednji objekti povzročajo izrazito zimsko senčenje."
+        if w_hrs < 2.0
+        else ""
+    )
+    summer_note = (
+        f"Poleti (21. 6.) parcela prejme {s_hrs:.1f} h sonca — priporočljiva so zunanja senčila na J/JZ fasadi za preprečevanje pregrevanja."
+        if s_hrs >= 10.5
+        else ""
+    )
+
+    return {
+        "lat_deg": round(lat_deg, 3),
+        "winter_sun_hours": w_hrs,
+        "summer_sun_hours": s_hrs,
+        "winter_max_possible_hours": w_max,
+        "summer_max_possible_hours": s_max,
+        "hourly_winter": w_curve,
+        "hourly_summer": s_curve,
+        "winter_shadow_warning_sl": winter_warn,
+        "summer_overheating_note_sl": summer_note,
+    }
+
+
+def build_viewshed_polar_figure(viewshed_res: dict[str, Any], parcel_name: str = "") -> Any:
+    """Build a compact Plotly polar rose chart showing open view vs. terrain/building occlusion by azimuth."""
+    import plotly.graph_objects as go
+
+    prof = viewshed_res.get("azimuth_profile") or []
+    max_d = float(viewshed_res.get("max_dist_m", 400.0))
+
+    fig = go.Figure()
+    color_map = {
+        "open": ("Odprt razgled", "#10B981"),
+        "terrain": ("Zastor reliefa (DMR)", "#F59E0B"),
+        "building": ("Zastor sosednjih stavb", "#EF4444"),
+    }
+    for btype, (lbl, col) in color_map.items():
+        pts = [p for p in prof if p["blocker_type"] == btype]
+        if not pts:
+            continue
+        fig.add_trace(
+            go.Barpolar(
+                r=[p["unobstructed_dist_m"] for p in pts],
+                theta=[p["azimuth_deg"] for p in pts],
+                name=lbl,
+                marker_color=col,
+                opacity=0.85,
+                hovertemplate="Azimut %{theta}°<br>Vidljivost: %{r:.0f} m<br>" + lbl + "<extra></extra>",
+            )
+        )
+
+    title_s = f"3D razgled in zastori — {parcel_name}" if parcel_name else "3D razgled in zastori"
+    fig.update_layout(
+        title=title_s,
+        polar={
+            "angularaxis": {
+                "direction": "clockwise",
+                "rotation": 90,
+                "tickmode": "array",
+                "tickvals": [0, 45, 90, 135, 180, 225, 270, 315],
+                "ticktext": ["S", "SV", "V", "JV", "J", "JZ", "Z", "SZ"],
+            },
+            "radialaxis": {"range": [0, max_d], "ticksuffix": " m", "tickfont": {"size": 9}},
+            "bgcolor": "#F8FAFC",
+        },
+        height=360,
+        margin={"l": 24, "r": 24, "t": 48, "b": 48},
+        legend={"orientation": "h", "yanchor": "bottom", "y": -0.22, "x": 0.0},
+        paper_bgcolor="#FFFFFF",
+    )
+    return fig
+
+
+def build_solstice_comparison_figure(solstice_res: dict[str, Any], parcel_name: str = "") -> Any:
+    """Plot Winter (21. 12.) vs. Summer (21. 6.) solstice direct solar curves side by side in Plotly."""
+    import plotly.graph_objects as go
+
+    hw = solstice_res.get("hourly_winter") or []
+    hs = solstice_res.get("hourly_summer") or []
+    w_h = float(solstice_res.get("winter_sun_hours", 0.0))
+    s_h = float(solstice_res.get("summer_sun_hours", 0.0))
+
+    fig = go.Figure()
+    if hs:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["hour_label"] for p in hs],
+                y=[p["unshaded_pct"] for p in hs],
+                mode="lines+markers",
+                name=f"Poletni solsticij 21. 6. ({s_h:.1f} h)",
+                line={"color": "#F59E0B", "width": 2.6},
+                fill="tozeroy",
+                fillcolor="rgba(245, 158, 11, 0.16)",
+                hovertemplate="Ura %{x}<br>Poletje neosenčeno: %{y:.0f} %<extra></extra>",
+            )
+        )
+    if hw:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["hour_label"] for p in hw],
+                y=[p["unshaded_pct"] for p in hw],
+                mode="lines+markers",
+                name=f"Zimski solsticij 21. 12. ({w_h:.1f} h)",
+                line={"color": "#2563EB", "width": 2.6},
+                fill="tozeroy",
+                fillcolor="rgba(37, 99, 235, 0.22)",
+                hovertemplate="Ura %{x}<br>Zima neosenčeno: %{y:.0f} %<extra></extra>",
+            )
+        )
+
+    title_s = f"Zimski vs. poletni solsticij — {parcel_name}" if parcel_name else "Zimski vs. poletni solsticij"
+    fig.update_layout(
+        title=title_s,
+        xaxis_title="Ura dneva",
+        yaxis_title="Neposredna osončenost [%]",
+        yaxis={"range": [0, 108]},
+        height=360,
+        margin={"l": 16, "r": 16, "t": 48, "b": 48},
+        legend={"orientation": "h", "yanchor": "bottom", "y": -0.26, "x": 0.0},
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+    )
+    return fig
+
 
