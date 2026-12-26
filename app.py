@@ -121,6 +121,19 @@ from opn_primerjava import (
     resolve_site_pip_rule,
     run_opn_comparison,
 )
+from parcelna_analiza import (
+    DEFAULT_PARCEL_WEIGHTS,
+    DEFAULT_UNIT_COST_ASSUMPTIONS,
+    INFORMATIVE_DISCLAIMER_SL,
+    PARCEL_CRITERIA_KEYS,
+    PARCEL_CRITERIA_META,
+    PARCEL_PRESET_SCENARIOS,
+    HouseSpec,
+    build_parcel_criteria_impact_figure,
+    compare_parcels_2d_vs_3d,
+    fmt_eur,
+    normalize_parcel_weights_pct,
+)
 from prostorski_podatki import (
     MUNICIPALITY_PROFILES,
     SLOVENIA_PRESETS,
@@ -500,11 +513,21 @@ def _init_session_state() -> None:
         "permissibility_result": None,
         "active_topology_report": None,
         "mcda_sensitivity_result": None,
+        # Workspace 5 Submode & Modular Parcel Comparison (8 criteria, costs, 2D vs 3D)
+        "ws5_submode": "settlement",
+        "pa_parcels_list": [],
+        "pa_parcels_bundle_id": None,
+        "pa_draw_map_nonce": 0,
+        "pa_preset_key": "uravnotezena_izbira",
+        "pa_last_result": None,
+        "pa_unit_assumptions": dict(DEFAULT_UNIT_COST_ASSUMPTIONS),
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
     for ck, cv in DEFAULT_CONSTRAINTS.items():
         defaults[f"mcda_c_{ck}"] = cv
+    for pk in PARCEL_CRITERIA_KEYS:
+        defaults[f"pa_w_{pk}"] = int(round(DEFAULT_PARCEL_WEIGHTS[pk]))
 
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -531,6 +554,7 @@ def _clear_mode_dependent_caches() -> None:
     st.session_state["mcda_sensitivity_key"] = None
     st.session_state["selected_candidate_site"] = None
     st.session_state["overlay_cache"] = {}
+    st.session_state["pa_last_result"] = None
 
 
 def _switch_app_mode(new_mode: str) -> None:
@@ -3987,6 +4011,840 @@ def _render_workspace_5_studio(
         )
 
 
+def _pa_next_parcel_letter(existing: list[dict[str, Any]]) -> str:
+    used = {str(p.get("name", "")).strip() for p in existing}
+    for i in range(26):
+        cand = f"Parcela {chr(65 + i)}"
+        if cand not in used:
+            return cand
+    return f"Parcela #{len(existing) + 1}"
+
+
+def _pa_style_comparison_table(df_display: pd.DataFrame, raw_df: pd.DataFrame) -> Any:
+    """Highlight best values per indicator in green and prohibited/non-fit cells in soft red."""
+    styles = pd.DataFrame("", index=df_display.index, columns=df_display.columns)
+    best_css = "background-color: #DCFCE7; color: #14532D; font-weight: 700;"
+    bad_css = "background-color: #FEE2E2; color: #991B1B; font-weight: 600;"
+
+    # Higher is better columns
+    for col in ("Površina parcele [m²]", "Uporabna površina [m²]", "Ocena 2D-analize", "Ocena po 3D-modeliranju"):
+        if col in raw_df.columns:
+            s = pd.to_numeric(raw_df[col], errors="coerce").dropna()
+            if not s.empty:
+                best_val = s.max()
+                for idx in s[s == best_val].index:
+                    if idx in styles.index and col in styles.columns:
+                        styles.loc[idx, col] = best_css
+
+    # Lower is better columns
+    for col in (
+        "Nakupna cena [€]",
+        "Povprečni naklon [°]",
+        "Št. dodatnih preveritev",
+        "Stroški priprave zemljišča [€]",
+        "Skupni ocenjeni stroški [€]",
+    ):
+        if col in raw_df.columns:
+            s = pd.to_numeric(raw_df[col], errors="coerce").dropna()
+            if not s.empty:
+                best_val = s.min()
+                for idx in s[s == best_val].index:
+                    if idx in styles.index and col in styles.columns:
+                        styles.loc[idx, col] = best_css
+
+    # Helper numeric columns for Solar (max) & Earthworks (min)
+    if "_solar_num" in raw_df.columns and "Osončenost" in styles.columns:
+        s = pd.to_numeric(raw_df["_solar_num"], errors="coerce").dropna()
+        if not s.empty:
+            best_val = s.max()
+            for idx in s[s == best_val].index:
+                if idx in styles.index:
+                    styles.loc[idx, "Osončenost"] = best_css
+
+    if "_ew_num" in raw_df.columns and "Količina izkopa in nasipa" in styles.columns:
+        s = pd.to_numeric(raw_df["_ew_num"], errors="coerce").dropna()
+        if not s.empty:
+            best_val = s.min()
+            for idx in s[s == best_val].index:
+                if idx in styles.index:
+                    styles.loc[idx, "Količina izkopa in nasipa"] = best_css
+
+    # Text status highlights
+    for idx in df_display.index:
+        if "Končna uvrstitev" in df_display.columns:
+            val = str(df_display.loc[idx, "Končna uvrstitev"])
+            if val == "#1":
+                styles.loc[idx, "Končna uvrstitev"] = best_css
+            elif "Ni mogoče" in val:
+                styles.loc[idx, "Končna uvrstitev"] = bad_css
+        if "Možnost umestitve želene hiše" in df_display.columns:
+            val = str(df_display.loc[idx, "Možnost umestitve želene hiše"])
+            if val.startswith("Da"):
+                styles.loc[idx, "Možnost umestitve želene hiše"] = best_css
+            elif "Ni mogoče" in val:
+                styles.loc[idx, "Možnost umestitve želene hiše"] = bad_css
+        if "Dopustnost gradnje" in df_display.columns:
+            val = str(df_display.loc[idx, "Dopustnost gradnje"])
+            if val.startswith("ZELENA"):
+                styles.loc[idx, "Dopustnost gradnje"] = best_css
+            elif "RDEČA" in val:
+                styles.loc[idx, "Dopustnost gradnje"] = bad_css
+
+    return df_display.style.apply(lambda _: styles, axis=None)
+
+
+@st.fragment
+def _render_parcel_comparison_studio(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
+) -> None:
+    """Interactive 8-Criteria Parcel Comparison, 3-Scenario Financial Estimator & 2D-vs-3D House Re-Ranking Studio."""
+    from pyproj import Transformer as _PyprojTransformer
+    from shapely.geometry import mapping as _shp_mapping, shape as _shp_shape
+    from shapely.ops import transform as _shp_transform
+
+    cur_mode = str(st.session_state.get("app_mode", "compliant"))
+    cur_typo = str(st.session_state.get("building_typology", "A"))
+    cur_bid = st.session_state.get("bundle_id")
+
+    _render_active_mode_badge(
+        "Pravne prepovedi (RDEČA/SIVA v Načinu 1) so trde izključitve — visoka ocena ostalih kriterijev jih ne more preseči."
+        if cur_mode == "compliant"
+        else "Način 2: raziskovalna primerjava parcel neodvisno od veljavnega OPN."
+    )
+
+    # Reset parcel list automatically when switching municipality/bundle
+    if st.session_state.get("pa_parcels_bundle_id") != cur_bid:
+        st.session_state["pa_parcels_list"] = []
+        st.session_state["pa_parcels_bundle_id"] = cur_bid
+        st.session_state["pa_last_result"] = None
+
+    # Auto-seed up to 3 parcels from MCDA candidates if list is empty and candidates exist
+    parcels_list: list[dict[str, Any]] = st.session_state.setdefault("pa_parcels_list", [])
+    mcda_cands = (mcda_res or {}).get("candidate_sites") or []
+    if not parcels_list and mcda_cands:
+        to_d96 = _PyprojTransformer.from_crs("EPSG:4326", "EPSG:3794", always_xy=True).transform
+        for idx, c in enumerate(mcda_cands[:3]):
+            poly_wgs = c.get("polygon_wgs84")
+            if poly_wgs:
+                try:
+                    p_d96 = _shp_transform(to_d96, _shp_shape(poly_wgs))
+                    if not p_d96.is_valid:
+                        p_d96 = p_d96.buffer(0)
+                    # Cap huge candidate patches to a realistic ~1000–2500 m² comparison plot around centroid if > 2 ha
+                    if float(p_d96.area) > 20000.0:
+                        cx, cy = float(p_d96.representative_point().x), float(p_d96.representative_point().y)
+                        from shapely.geometry import box as _shp_box
+
+                        sub = p_d96.intersection(_shp_box(cx - 22.0, cy - 18.0, cx + 22.0, cy + 18.0))
+                        if not sub.is_empty and float(sub.area) >= 350.0:
+                            p_d96 = sub
+                    parcels_list.append(
+                        {
+                            "id": uuid.uuid4().hex[:8],
+                            "name": f"Parcela {chr(65 + idx)} (MCDA #{c.get('rank', idx + 1)})",
+                            "source": "mcda",
+                            "polygon_d96": p_d96,
+                            "asking_price_eur": None,
+                            "price_per_m2_eur": None,
+                            "price_mode": "total",
+                            "manual_road_distance_m": None,
+                            "manual_driveway_eur": None,
+                            "manual_utilities_eur": None,
+                        }
+                    )
+                except Exception:
+                    continue
+
+    # ------------------------------------------------------------------
+    # STEP 1: Parcel Manager (Add from MCDA, Draw on Map, or Upload)
+    # ------------------------------------------------------------------
+    st.markdown(
+        """
+        <div class="gn-card">
+          <h3 style="margin-bottom:0.25rem;">🏡 Primerjava parcel (8 kriterijev · stroški · 2D vs. 3D umestitev hiše)</h3>
+          <p style="color:#475569;font-size:0.9rem;margin-bottom:0;">
+            Primerjajte 2 ali več konkretnih parcel (Parcela A, B, C …) v <strong>D96/TM (EPSG:3794)</strong>:
+            določite nakupne cene, prilagodite 8 uteži ali scenarij, na vsako parcelo 3D umestite <strong>enako želeno hišo</strong>
+            in preverite, kako 3D relief, izkopi, osončenost in uporabni vrt spremenijo končno uvrstitev.
+          </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.expander(f"📍 1. Izbor in dodajanje parcel za primerjavo (trenutno: {len(parcels_list)})", expanded=(len(parcels_list) < 2)):
+        src_tabs = st.tabs(
+            [
+                "✏️ Nariši parcelo na karti",
+                "📁 Uvozi parcele (.geojson / .gpkg / .zip)",
+                "🎯 Dodaj iz MCDA kandidatov",
+            ]
+        )
+
+        # Tab A: Draw parcel polygon on interactive map
+        with src_tabs[0]:
+            mg = bundle["master_grid"]
+            c_lat, c_lon = float(mg["center_lat"]), float(mg["center_lon"])
+            if parcels_list:
+                try:
+                    to_wgs = _PyprojTransformer.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
+                    pt0 = _shp_transform(to_wgs, parcels_list[-1]["polygon_d96"].centroid)
+                    c_lat, c_lon = float(pt0.y), float(pt0.x)
+                except Exception:
+                    pass
+            dm = folium.Map(location=[c_lat, c_lon], zoom_start=16, tiles=None, control_scale=True)
+            folium.TileLayer(
+                tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                attr="Esri World Imagery",
+                name="🛰️ Satelitska podlaga (Esri)",
+                max_zoom=19,
+                show=True,
+            ).add_to(dm)
+            folium.WmsTileLayer(
+                url=GURS_WMS_ENDPOINT,
+                layers="SI.GURS.ZPD:DOF025",
+                fmt="image/jpeg",
+                transparent=False,
+                version="1.1.1",
+                attr="© GURS — DOF 0,25 m",
+                name="🇸🇮 GURS Ortofoto (DOF 0,25 m)",
+                overlay=False,
+                control=True,
+                show=False,
+            ).add_to(dm)
+            folium.WmsTileLayer(
+                url=GURS_WMS_ENDPOINT,
+                layers=GURS_KN_LAYERS,
+                fmt="image/png",
+                transparent=True,
+                version="1.1.1",
+                attr="© GURS — Kataster nepremičnin",
+                name="📐 GURS Kataster nepremičnin (parcele)",
+                overlay=True,
+                control=True,
+                show=True,
+            ).add_to(dm)
+
+            # Show already added parcels on the draw map
+            to_wgs_fn = _PyprojTransformer.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
+            all_bounds: list[list[float]] = []
+            for p_item in parcels_list:
+                try:
+                    g_w = _shp_transform(to_wgs_fn, p_item["polygon_d96"])
+                    minx, miny, maxx, maxy = g_w.bounds
+                    all_bounds.extend([[miny, minx], [maxy, maxx]])
+                    folium.GeoJson(
+                        {"type": "Feature", "geometry": _shp_mapping(g_w), "properties": {"name": p_item["name"]}},
+                        name=p_item["name"],
+                        tooltip=p_item["name"],
+                        style_function=lambda _f: {
+                            "color": "#0F766E",
+                            "weight": 2.5,
+                            "fillColor": "#14B8A6",
+                            "fillOpacity": 0.22,
+                        },
+                    ).add_to(dm)
+                except Exception:
+                    continue
+            if all_bounds:
+                dm.fit_bounds(all_bounds, padding=(28, 28))
+
+            Draw(
+                export=False,
+                draw_options={
+                    "polygon": True,
+                    "rectangle": True,
+                    "circle": False,
+                    "polyline": False,
+                    "marker": False,
+                    "circlemarker": False,
+                },
+                edit_options={"edit": False, "remove": False},
+            ).add_to(dm)
+            Fullscreen(position="topleft").add_to(dm)
+            folium.LayerControl(collapsed=True).add_to(dm)
+
+            draw_out = st_folium(
+                dm,
+                height=380,
+                use_container_width=True,
+                returned_objects=["last_active_drawing"],
+                key=f"pa_draw_map_{st.session_state.get('pa_draw_map_nonce', 0)}",
+            )
+            last_feat = (draw_out or {}).get("last_active_drawing")
+            dc1, dc2 = st.columns([2.2, 1.2])
+            with dc1:
+                new_draw_name = st.text_input(
+                    "Ime nove narisane parcele",
+                    value=_pa_next_parcel_letter(parcels_list),
+                    key="pa_new_draw_name",
+                )
+            with dc2:
+                st.markdown("<div style='height:1.75rem;'></div>", unsafe_allow_html=True)
+                if st.button("➕ Dodaj narisano parcelo", type="primary", use_container_width=True, key="pa_btn_add_drawn"):
+                    if isinstance(last_feat, dict) and isinstance(last_feat.get("geometry"), dict):
+                        try:
+                            to_d96_fn = _PyprojTransformer.from_crs("EPSG:4326", "EPSG:3794", always_xy=True).transform
+                            g_d96 = _shp_transform(to_d96_fn, _shp_shape(last_feat["geometry"]))
+                            if not g_d96.is_valid:
+                                g_d96 = g_d96.buffer(0)
+                            if not g_d96.is_empty and float(g_d96.area) >= 80.0:
+                                parcels_list.append(
+                                    {
+                                        "id": uuid.uuid4().hex[:8],
+                                        "name": new_draw_name.strip() or _pa_next_parcel_letter(parcels_list),
+                                        "source": "draw",
+                                        "polygon_d96": g_d96,
+                                        "asking_price_eur": None,
+                                        "price_per_m2_eur": None,
+                                        "price_mode": "total",
+                                        "manual_road_distance_m": None,
+                                        "manual_driveway_eur": None,
+                                        "manual_utilities_eur": None,
+                                    }
+                                )
+                                st.session_state["pa_draw_map_nonce"] = int(st.session_state.get("pa_draw_map_nonce", 0)) + 1
+                                st.session_state["pa_last_result"] = None
+                                st.rerun()
+                            else:
+                                st.warning("Narisana parcela je premajhna (< 80 m²).")
+                        except Exception as exc:
+                            st.warning(f"Napaka pri branju poligona: {exc}")
+                    else:
+                        st.info("Najprej na karti z orodjem za poligon ali pravokotnik narišite mejo parcele.")
+
+        # Tab B: Upload GeoJSON / GPKG / ZIP parcels
+        with src_tabs[1]:
+            up_pa = st.file_uploader(
+                "Naložite več parcel v eni datoteki (.geojson, .gpkg, .zip)",
+                type=["geojson", "json", "gpkg", "zip"],
+                key="pa_parcel_uploader",
+            )
+            if up_pa is not None and st.button("📥 Uvozi parcele v primerjavo", type="primary", key="pa_btn_import_up"):
+                gdf_up = _load_vector_from_source(up_pa.getvalue(), up_pa.name)
+                if gdf_up is not None and not gdf_up.empty:
+                    poly_gdf = gdf_up[gdf_up.geometry.notnull() & gdf_up.geometry.geom_type.isin(["Polygon", "MultiPolygon"])].copy()
+                    id_cols = [c for c in poly_gdf.columns if str(c).lower() in ("parc_st", "parcela", "st_parcele", "oznaka", "ime", "name", "id")]
+                    added_n = 0
+                    for idx_r, row in poly_gdf.head(12).iterrows():
+                        geom = row.geometry.buffer(0) if not row.geometry.is_valid else row.geometry
+                        if geom.is_empty or float(geom.area) < 80.0:
+                            continue
+                        lbl = _pa_next_parcel_letter(parcels_list)
+                        if id_cols and row.get(id_cols[0]) is not None and str(row.get(id_cols[0])).strip():
+                            lbl = f"Parcela {row.get(id_cols[0])}"
+                        parcels_list.append(
+                            {
+                                "id": uuid.uuid4().hex[:8],
+                                "name": lbl,
+                                "source": "upload",
+                                "polygon_d96": geom,
+                                "asking_price_eur": None,
+                                "price_per_m2_eur": None,
+                                "price_mode": "total",
+                                "manual_road_distance_m": None,
+                                "manual_driveway_eur": None,
+                                "manual_utilities_eur": None,
+                            }
+                        )
+                        added_n += 1
+                    if added_n > 0:
+                        st.session_state["pa_last_result"] = None
+                        st.success(f"Uvoženih {added_n} parcel.")
+                        st.rerun()
+                    else:
+                        st.warning("V datoteki ni veljavnih poligonskih parcel (≥ 80 m²).")
+                else:
+                    st.warning("Datoteke ni bilo mogoče prebrati.")
+
+        # Tab C: Add from MCDA candidates
+        with src_tabs[2]:
+            if not mcda_cands:
+                st.info("Za to območje/način trenutno ni MCDA kandidatov — parcele lahko narišete ali uvozite v sosednjih zavihkih.")
+            else:
+                cand_opts = [
+                    f"#{c.get('rank', i + 1)} — {c.get('area_ha', 0):.2f} ha (ocena {c.get('mean_score', 0):.1f}/100)"
+                    for i, c in enumerate(mcda_cands)
+                ]
+                mc1, mc2 = st.columns([2.2, 1.2])
+                with mc1:
+                    sel_c = st.selectbox("Izberi MCDA kandidata", options=cand_opts, key="pa_mcda_cand_sel")
+                with mc2:
+                    st.markdown("<div style='height:1.75rem;'></div>", unsafe_allow_html=True)
+                    if st.button("➕ Dodaj kandidata", use_container_width=True, key="pa_btn_add_mcda"):
+                        ci = cand_opts.index(sel_c)
+                        c_obj = mcda_cands[ci]
+                        if c_obj.get("polygon_wgs84"):
+                            to_d96_fn = _PyprojTransformer.from_crs("EPSG:4326", "EPSG:3794", always_xy=True).transform
+                            p_d96 = _shp_transform(to_d96_fn, _shp_shape(c_obj["polygon_wgs84"]))
+                            if not p_d96.is_valid:
+                                p_d96 = p_d96.buffer(0)
+                            if float(p_d96.area) > 20000.0:
+                                from shapely.geometry import box as _shp_box
+
+                                cx, cy = float(p_d96.representative_point().x), float(p_d96.representative_point().y)
+                                sub = p_d96.intersection(_shp_box(cx - 22.0, cy - 18.0, cx + 22.0, cy + 18.0))
+                                if not sub.is_empty and float(sub.area) >= 350.0:
+                                    p_d96 = sub
+                            parcels_list.append(
+                                {
+                                    "id": uuid.uuid4().hex[:8],
+                                    "name": f"{_pa_next_parcel_letter(parcels_list)} (MCDA #{c_obj.get('rank', ci + 1)})",
+                                    "source": "mcda",
+                                    "polygon_d96": p_d96,
+                                    "asking_price_eur": None,
+                                    "price_per_m2_eur": None,
+                                    "price_mode": "total",
+                                    "manual_road_distance_m": None,
+                                    "manual_driveway_eur": None,
+                                    "manual_utilities_eur": None,
+                                }
+                            )
+                            st.session_state["pa_last_result"] = None
+                            st.rerun()
+
+    if len(parcels_list) < 2:
+        st.info(
+            f"Trenutno imate v primerjavi **{len(parcels_list)}** parcel. Za smiselno primerjavo dodajte vsaj **2 parceli** "
+            "(narišite jih na karti zgoraj, uvozite GeoJSON/GPKG/ZIP ali jih dodajte iz MCDA kandidatov)."
+        )
+        if not parcels_list:
+            return
+
+    # ------------------------------------------------------------------
+    # STEP 2: Per-Parcel Asking Prices & Optional Manual Overrides
+    # ------------------------------------------------------------------
+    st.markdown("#### 💶 2. Nakupne cene in neobvezni ročni vnosi po parcelah")
+    st.caption(
+        "Vnesite skupno ceno [€] ali ceno na m² [€/m²] (samodejno sinhronizirano). "
+        "Prazno / 0 pomeni **Neznano** — aplikacija nikoli ne izmišlja skritih tržnih cen."
+    )
+    remove_ids: list[str] = []
+    cols_per_row = min(3, max(1, len(parcels_list)))
+    for row_start in range(0, len(parcels_list), cols_per_row):
+        row_items = parcels_list[row_start : row_start + cols_per_row]
+        pcols = st.columns(len(row_items))
+        for col_ui, p_item in zip(pcols, row_items):
+            pid = p_item["id"]
+            area_m2 = round(float(p_item["polygon_d96"].area), 1)
+            with col_ui:
+                with st.container(border=True):
+                    h1, h2 = st.columns([3.5, 1.0])
+                    with h1:
+                        p_item["name"] = st.text_input(
+                            "Naziv parcele",
+                            value=str(p_item["name"]),
+                            key=f"pa_name_{pid}",
+                            label_visibility="collapsed",
+                        )
+                    with h2:
+                        if st.button("🗑️", key=f"pa_del_{pid}", help="Odstrani parcelo"):
+                            remove_ids.append(pid)
+                    st.caption(f"Površina: **{area_m2:,.0f} m²** ({area_m2 / 10000.0:.3f} ha)")
+
+                    pmode_opts = ["total", "per_m2"]
+                    cur_pm = p_item.get("price_mode", "total")
+                    sel_pm = st.pills(
+                        "Vnos cene",
+                        options=pmode_opts,
+                        default=cur_pm if cur_pm in pmode_opts else "total",
+                        format_func=lambda m: "Skupna cena [€]" if m == "total" else "Cena na m² [€/m²]",
+                        key=f"pa_pmode_{pid}",
+                    ) or cur_pm
+                    p_item["price_mode"] = sel_pm
+
+                    if sel_pm == "total":
+                        cur_tot = float(p_item.get("asking_price_eur") or 0.0)
+                        val_tot = st.number_input(
+                            "Nakupna cena [€] (0 = Neznano)",
+                            min_value=0.0,
+                            max_value=5000000.0,
+                            value=cur_tot,
+                            step=5000.0,
+                            key=f"pa_ptot_{pid}",
+                        )
+                        p_item["asking_price_eur"] = val_tot if val_tot > 0 else None
+                        p_item["price_per_m2_eur"] = round(val_tot / area_m2, 2) if (val_tot > 0 and area_m2 > 0) else None
+                        if p_item["price_per_m2_eur"] is not None:
+                            st.caption(f"≈ **{p_item['price_per_m2_eur']:.1f} €/m²**")
+                    else:
+                        cur_m2 = float(p_item.get("price_per_m2_eur") or 0.0)
+                        val_m2 = st.number_input(
+                            "Cena [€/m²] (0 = Neznano)",
+                            min_value=0.0,
+                            max_value=5000.0,
+                            value=cur_m2,
+                            step=10.0,
+                            key=f"pa_pm2_{pid}",
+                        )
+                        p_item["price_per_m2_eur"] = val_m2 if val_m2 > 0 else None
+                        p_item["asking_price_eur"] = round(val_m2 * area_m2, 2) if val_m2 > 0 else None
+                        if p_item["asking_price_eur"] is not None:
+                            st.caption(f"Skupaj ≈ **{fmt_eur(p_item['asking_price_eur'])}**")
+
+                    with st.expander("⚙️ Manjkajoči podatki (dovoz / komunala)", expanded=False):
+                        m_road = st.number_input(
+                            "Ročna razdalja do ceste [m] (0 = samodejno OSM / Neznano)",
+                            min_value=0.0,
+                            max_value=2000.0,
+                            value=float(p_item.get("manual_road_distance_m") or 0.0),
+                            step=10.0,
+                            key=f"pa_mroad_{pid}",
+                        )
+                        p_item["manual_road_distance_m"] = m_road if m_road > 0 else None
+                        m_drv = st.number_input(
+                            "Ročni strošek dovoza [€] (0 = samodejno / Neznano)",
+                            min_value=0.0,
+                            max_value=500000.0,
+                            value=float(p_item.get("manual_driveway_eur") or 0.0),
+                            step=1000.0,
+                            key=f"pa_mdrv_{pid}",
+                        )
+                        p_item["manual_driveway_eur"] = m_drv if m_drv > 0 else None
+                        m_utl = st.number_input(
+                            "Ročni strošek komunalnih priključkov [€] (0 = Neznano brez GJI)",
+                            min_value=0.0,
+                            max_value=500000.0,
+                            value=float(p_item.get("manual_utilities_eur") or 0.0),
+                            step=1000.0,
+                            key=f"pa_mutl_{pid}",
+                        )
+                        p_item["manual_utilities_eur"] = m_utl if m_utl > 0 else None
+
+    if remove_ids:
+        st.session_state["pa_parcels_list"] = [p for p in parcels_list if p["id"] not in remove_ids]
+        st.session_state["pa_last_result"] = None
+        st.rerun()
+
+    # ------------------------------------------------------------------
+    # STEP 3: 8-Criteria Weights, 6 Preset Scenarios, Unit Costs & House Spec
+    # ------------------------------------------------------------------
+    st.markdown("#### ⚖️ 3. Uteži (8 kriterijev), prednastavljeni scenariji in enaka želena hiša za 3D")
+
+    preset_keys = list(PARCEL_PRESET_SCENARIOS.keys())
+    cur_preset = str(st.session_state.get("pa_preset_key", "uravnotezena_izbira"))
+    if cur_preset not in preset_keys:
+        cur_preset = "uravnotezena_izbira"
+
+    chosen_preset = st.pills(
+        "Izberite prednastavljeni scenarij uporabnika (6 scenarijev)",
+        options=preset_keys,
+        default=cur_preset,
+        format_func=lambda k: PARCEL_PRESET_SCENARIOS[k]["short_sl"],
+        key="pa_preset_pills",
+    ) or cur_preset
+
+    if chosen_preset != cur_preset:
+        st.session_state["pa_preset_key"] = chosen_preset
+        for pk, pv in PARCEL_PRESET_SCENARIOS[chosen_preset]["weights"].items():
+            st.session_state[f"pa_w_{pk}"] = int(round(pv))
+        st.session_state["pa_last_result"] = None
+        st.rerun()
+
+    st.caption(f"Aktivni scenarij: **{PARCEL_PRESET_SCENARIOS[chosen_preset]['label_sl']}** — {PARCEL_PRESET_SCENARIOS[chosen_preset]['desc_sl']}")
+
+    w_raw: dict[str, float] = {}
+    with st.expander("🎚️ Prilagodi uteži vseh 8 kriterijev (samodejna normalizacija na 100 %)", expanded=False):
+        wc1, wc2 = st.columns(2)
+        for i_k, pk in enumerate(PARCEL_CRITERIA_KEYS):
+            meta = PARCEL_CRITERIA_META[pk]
+            target_col = wc1 if i_k < 4 else wc2
+            with target_col:
+                w_raw[pk] = float(
+                    st.slider(
+                        f"{meta['label_sl']} [%]",
+                        min_value=0,
+                        max_value=50,
+                        value=int(st.session_state.get(f"pa_w_{pk}", int(round(DEFAULT_PARCEL_WEIGHTS[pk])))),
+                        step=1,
+                        help=meta["desc_sl"],
+                        key=f"pa_w_{pk}",
+                    )
+                )
+    if not w_raw:
+        w_raw = {pk: float(st.session_state.get(f"pa_w_{pk}", DEFAULT_PARCEL_WEIGHTS[pk])) for pk in PARCEL_CRITERIA_KEYS}
+
+    w_norm_pct = normalize_parcel_weights_pct(w_raw)
+    st.caption(
+        "Normalizirane uteži (vsota = 100 %): "
+        + " · ".join(f"{PARCEL_CRITERIA_META[k]['short_sl']} **{w_norm_pct[k]:.1f} %**" for k in PARCEL_CRITERIA_KEYS)
+    )
+
+    c_house, c_costs = st.columns([1.35, 1.0])
+    with c_house:
+        with st.expander("🏠 Parametri enake želene hiše za 3D umestitev na vse parcele", expanded=True):
+            hc1, hc2, hc3, hc4 = st.columns(4)
+            with hc1:
+                h_w = st.number_input("Širina [m]", min_value=6.0, max_value=24.0, value=12.0, step=0.5, key="pa_house_w")
+            with hc2:
+                h_l = st.number_input("Dolžina [m]", min_value=6.0, max_value=24.0, value=10.0, step=0.5, key="pa_house_l")
+            with hc3:
+                h_fl = st.selectbox("Etaže", options=[1, 2, 3], index=1, key="pa_house_fl")
+            with hc4:
+                h_sb = st.number_input("Odmik od mej [m]", min_value=1.5, max_value=10.0, value=4.0, step=0.5, key="pa_house_sb")
+            hc5, hc6, hc7 = st.columns(3)
+            with hc5:
+                h_roof = st.selectbox(
+                    "Oblika strehe",
+                    options=["gable", "hip", "shed", "flat_parapet"],
+                    format_func=lambda r: {"gable": "Dvokapnica", "hip": "Štirikapnica", "shed": "Enokapnica", "flat_parapet": "Ravna streha"}[r],
+                    key="pa_house_roof",
+                )
+            with hc6:
+                h_pad = st.selectbox(
+                    "Izravnava terena",
+                    options=["balanced", "cut_only", "fill_min"],
+                    format_func=lambda p: {"balanced": "Uravnotežen izkop/nasip", "cut_only": "Samo izkop", "fill_min": "Min. nasip"}[p],
+                    key="pa_house_pad",
+                )
+            with hc7:
+                h_seas = st.selectbox(
+                    "Osončenost (letni čas)",
+                    options=["winter", "equinox", "summer"],
+                    format_func=lambda s: {"winter": "Zima (21. dec.)", "equinox": "Enakonočje", "summer": "Poletje (21. jun.)"}[s],
+                    key="pa_house_seas",
+                )
+            house_spec = HouseSpec(
+                width_m=float(h_w),
+                length_m=float(h_l),
+                floors=int(h_fl),
+                height_m=round(float(h_fl) * 3.0 + (1.5 if h_roof != "flat_parapet" else 0.5), 1),
+                roof_form=str(h_roof),
+                setback_m=float(h_sb),
+                pad_strategy=str(h_pad),
+                season=str(h_seas),
+            )
+
+    with c_costs:
+        with st.expander("🧾 Uporabniške predpostavke enotnih cen (ne uradne tržne cene!)", expanded=False):
+            st.caption("Privzete vrednosti so zgolj nastavljiva izhodišča — prilagodite jih svojim ponudbam.")
+            ua = dict(st.session_state.get("pa_unit_assumptions") or DEFAULT_UNIT_COST_ASSUMPTIONS)
+            ua["excavation_eur_m3"] = st.number_input("Izkop zemljine [€/m³]", min_value=5.0, max_value=120.0, value=float(ua["excavation_eur_m3"]), step=1.0, key="pa_u_exc")
+            ua["fill_eur_m3"] = st.number_input("Nasip in utrjevanje [€/m³]", min_value=5.0, max_value=120.0, value=float(ua["fill_eur_m3"]), step=1.0, key="pa_u_fill")
+            ua["soil_haulage_eur_m3"] = st.number_input("Odvoz/dovoz zemljine [€/m³]", min_value=2.0, max_value=80.0, value=float(ua["soil_haulage_eur_m3"]), step=1.0, key="pa_u_haul")
+            ua["retaining_wall_eur_m2"] = st.number_input("Podporni zid [€/m²]", min_value=80.0, max_value=800.0, value=float(ua["retaining_wall_eur_m2"]), step=10.0, key="pa_u_wall")
+            ua["driveway_eur_m"] = st.number_input("Ureditev dovoza [€/m]", min_value=30.0, max_value=600.0, value=float(ua["driveway_eur_m"]), step=10.0, key="pa_u_drv")
+            ua["scenario_spread_pct"] = st.slider("Razpon scenarijev (± %)", min_value=5, max_value=35, value=int(round(float(ua["scenario_spread_pct"]))), step=1, key="pa_u_spread")
+            st.session_state["pa_unit_assumptions"] = ua
+
+    # Run comparison automatically or on button click
+    run_pa = st.button("🚀 Izvedi 2D + 3D primerjavo parcel in finančno oceno", type="primary", use_container_width=True, key="pa_btn_run")
+    if run_pa or st.session_state.get("pa_last_result") is None:
+        with st.spinner("Izvajam 2D ocenjevanje, 3D optimizacijo lege enake hiše na DMR in finančne scenarije …"):
+            pa_res = compare_parcels_2d_vs_3d(
+                parcels_list,
+                bundle,
+                weights=w_raw,
+                preset_key=chosen_preset,
+                house_spec=house_spec,
+                unit_assumptions=st.session_state["pa_unit_assumptions"],
+                app_mode=cur_mode,
+                building_typology=cur_typo,
+                opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+            )
+            st.session_state["pa_last_result"] = pa_res
+
+    pa_res = st.session_state.get("pa_last_result")
+    if not pa_res or not pa_res.get("parcels_ordered_3d"):
+        return
+
+    ordered_3d = pa_res["parcels_ordered_3d"]
+    rec = pa_res["recommendation"]
+
+    # Data reliability badge strip (worst/overall across compared parcels)
+    confs = [r["data_confidence"] for r in ordered_3d]
+    min_conf = min(confs, key=lambda c: c["score_pct"])
+    st.markdown(
+        f"<div style='padding:0.55rem 0.9rem;border-radius:10px;background:#F8FAFC;border:1px solid #CBD5E1;margin:0.4rem 0 0.7rem 0;"
+        f"display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;'>"
+        f"<div><b>📊 Zanesljivost vhodnih podatkov:</b> "
+        f"<span style='padding:2px 10px;border-radius:999px;background:{min_conf['color']}20;color:{min_conf['color']};"
+        f"border:1px solid {min_conf['color']}55;font-weight:700;font-size:0.84rem;'>{min_conf['badge_sl']} ({min_conf['score_pct']:.0f} %)</span></div>"
+        f"<div style='font-size:0.8rem;color:#64748B;'>Manjkajoči sloji: {', '.join(min_conf['missing_items_sl'][:4]) or 'Brez'}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    # ------------------------------------------------------------------
+    # RESULT 1: Interactive Sortable & Highlighted Comparison Table (14 Indicators)
+    # ------------------------------------------------------------------
+    st.markdown("### 📋 Primerjalna tabela parcel (vseh 14 kazalnikov)")
+    raw_df: pd.DataFrame = pa_res["comparison_df"].copy()
+    sort_options = {
+        "Končna uvrstitev (3D)": ("_rank_num", True),
+        "Ocena po 3D-modeliranju (najvišja najprej)": ("Ocena po 3D-modeliranju", False),
+        "Ocena 2D-analize (najvišja najprej)": ("Ocena 2D-analize", False),
+        "Skupni ocenjeni stroški (najnižji najprej)": ("Skupni ocenjeni stroški [€]", True),
+        "Nakupna cena (najnižja najprej)": ("Nakupna cena [€]", True),
+        "Stroški priprave zemljišča (najnižji najprej)": ("Stroški priprave zemljišča [€]", True),
+        "Povprečni naklon (najmanjši najprej)": ("Povprečni naklon [°]", True),
+        "Osončenost (največja najprej)": ("_solar_num", False),
+        "Uporabna površina (največja najprej)": ("Uporabna površina [m²]", False),
+        "Količina izkopa in nasipa (najmanjša najprej)": ("_ew_num", True),
+    }
+    sel_sort = st.selectbox("Razvrsti tabelo po kriteriju", options=list(sort_options.keys()), key="pa_sort_col")
+    sort_col, sort_asc = sort_options[sel_sort]
+    raw_sorted = raw_df.sort_values(by=sort_col, ascending=sort_asc, na_position="last").reset_index(drop=True)
+
+    visible_cols = [c for c in raw_sorted.columns if not c.startswith("_")]
+    disp_df = raw_sorted[visible_cols].copy()
+    for eur_c in ("Nakupna cena [€]", "Stroški priprave zemljišča [€]", "Skupni ocenjeni stroški [€]"):
+        disp_df[eur_c] = disp_df[eur_c].apply(lambda v: fmt_eur(None if pd.isna(v) else float(v)))
+    for num_c, fmt_s in (
+        ("Površina parcele [m²]", "{:,.0f}"),
+        ("Uporabna površina [m²]", "{:,.0f}"),
+        ("Povprečni naklon [°]", "{:.1f}°"),
+        ("Ocena 2D-analize", "{:.1f}"),
+        ("Ocena po 3D-modeliranju", "{:.1f}"),
+    ):
+        disp_df[num_c] = disp_df[num_c].apply(lambda v: "Neznano" if pd.isna(v) else fmt_s.format(float(v)))
+
+    st.dataframe(_pa_style_comparison_table(disp_df, raw_sorted), use_container_width=True, hide_index=True)
+
+    # ------------------------------------------------------------------
+    # RESULT 2: 3-Scenario Financial Breakdown (Optimistični / Srednji / Pesimistični)
+    # ------------------------------------------------------------------
+    st.markdown("### 💶 Predhodna finančna primerjava parcel (3 scenariji)")
+    fin_rows: list[dict[str, Any]] = []
+    for r in ordered_3d:
+        c3 = r["cost_3d"]
+        for sc_key in ("optimistic", "base", "pessimistic"):
+            sc = c3[sc_key]
+            fin_rows.append(
+                {
+                    "Parcela": r["name"],
+                    "Scenarij": sc["label_sl"],
+                    "Nakupna cena": fmt_eur(sc["purchase_price_eur"]),
+                    "Izkop in nasip": fmt_eur(sc["earthworks_cut_fill_eur"]),
+                    "Odvoz/dovoz zemljine": fmt_eur(sc["soil_balance_haulage_eur"]),
+                    "Podporne konstrukcije": fmt_eur(sc["retaining_wall_eur"]),
+                    "Ureditev dovoza": fmt_eur(sc["driveway_eur"]),
+                    "Komunalni priključki": fmt_eur(sc["utilities_eur"]),
+                    "Priprava skupaj": fmt_eur(sc["prep_cost_eur"]),
+                    "Skupni ocenjeni stroški": fmt_eur(sc["total_cost_eur"]),
+                    "Cena / m² uporabne": (f"{sc['cost_per_usable_m2_eur']:,.0f} €/m²".replace(",", ".") if sc["cost_per_usable_m2_eur"] is not None else "Neznano"),
+                }
+            )
+    st.dataframe(pd.DataFrame(fin_rows), use_container_width=True, hide_index=True)
+
+    if pa_res.get("cost_differences"):
+        cd_cols = st.columns(min(3, len(pa_res["cost_differences"])))
+        for col_cd, cd in zip(cd_cols, pa_res["cost_differences"][:3]):
+            with col_cd:
+                st.metric(cd["primerjava"], fmt_eur(abs(cd["razlika_eur"])), delta=cd["opis_sl"])
+
+    # ------------------------------------------------------------------
+    # RESULT 3: True 2D-vs-3D Re-Ranking + Placement Map + Criteria Chart
+    # ------------------------------------------------------------------
+    st.markdown("### 🔄 Primerjava uvrstitev: 2D analiza vs. 3D umestitev enake hiše")
+    if pa_res.get("rank_flipped") and pa_res.get("winner"):
+        w = pa_res["winner"]
+        st.success(
+            f"📌 **3D modeliranje je spremenilo zmagovalno parcelo!** "
+            f"**{w['name']}** se je povzpela z **#{w['rank_2d']} mesta (2D)** na **#1 mesto (3D)**."
+        )
+
+    st.dataframe(pa_res["rank_changes_df"], use_container_width=True, hide_index=True)
+
+    viz_c1, viz_c2 = st.columns([1.15, 1.0])
+    with viz_c1:
+        st.plotly_chart(build_parcel_criteria_impact_figure(pa_res), use_container_width=True)
+    with viz_c2:
+        # Overview Folium map of parcels + placed identical 3D house footprints
+        to_wgs_map = _PyprojTransformer.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
+        res_bounds: list[list[float]] = []
+        pm = folium.Map(location=[float(bundle["master_grid"]["center_lat"]), float(bundle["master_grid"]["center_lon"])], zoom_start=16, tiles=None, control_scale=True)
+        folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            attr="Esri World Imagery",
+            name="🛰️ Satelitska podlaga (Esri)",
+            max_zoom=19,
+            show=True,
+        ).add_to(pm)
+        folium.WmsTileLayer(
+            url=GURS_WMS_ENDPOINT,
+            layers=GURS_KN_LAYERS,
+            fmt="image/png",
+            transparent=True,
+            version="1.1.1",
+            attr="© GURS — Kataster nepremičnin",
+            name="📐 GURS Kataster nepremičnin",
+            overlay=True,
+            control=True,
+            show=True,
+        ).add_to(pm)
+        for r in ordered_3d:
+            g_w = _shp_transform(to_wgs_map, r["polygon_d96"])
+            minx, miny, maxx, maxy = g_w.bounds
+            res_bounds.extend([[miny, minx], [maxy, maxx]])
+            p_col = "#16A34A" if r["rank_3d"] == 1 else ("#0EA5E9" if r["eligible_3d"] else "#DC2626")
+            folium.GeoJson(
+                {"type": "Feature", "geometry": _shp_mapping(g_w), "properties": {"name": r["name"]}},
+                name=f"Parcela: {r['name']}",
+                tooltip=f"{r['name']} · 3D rang: #{r['rank_3d']}" if r["rank_3d"] else f"{r['name']} · Ni mogoče umestiti",
+                style_function=lambda _f, c=p_col: {"color": c, "weight": 3, "fillColor": c, "fillOpacity": 0.18},
+            ).add_to(pm)
+            if r["placement_3d"]["fits"] and r["placement_3d"]["house_poly_wgs84"] is not None:
+                folium.GeoJson(
+                    {"type": "Feature", "geometry": r["placement_3d"]["house_poly_wgs84"], "properties": {"name": r["name"]}},
+                    name=f"Hiša 3D ({r['name']})",
+                    tooltip=(
+                        f"Hiša na {r['name']} · Orientacija {r['placement_3d']['orientation_deg']:.0f}° · "
+                        f"Izkop/nasip {r['placement_3d']['total_earthworks_m3']:.0f} m³ · "
+                        f"Sonce {r['placement_3d']['actual_solar_hours']:.1f} h/dan"
+                    ),
+                    style_function=lambda _f: {"color": "#0F172A", "weight": 2.5, "fillColor": "#F59E0B", "fillOpacity": 0.72},
+                ).add_to(pm)
+        if res_bounds:
+            pm.fit_bounds(res_bounds, padding=(28, 28))
+        Fullscreen(position="topleft").add_to(pm)
+        folium.LayerControl(collapsed=True).add_to(pm)
+        st_folium(pm, height=380, use_container_width=True, returned_objects=[], key="pa_result_map")
+
+    with st.expander("📐 Metodologija izračuna 2D in 3D ocen", expanded=False):
+        st.markdown(pa_res["methodology_sl"])
+
+    # ------------------------------------------------------------------
+    # RESULT 4: Comprehensive Human-Readable Slovenian Recommendation
+    # ------------------------------------------------------------------
+    st.markdown("### 🧭 Končno priporočilo uporabniku")
+    box_border = "#16A34A" if rec["has_winner"] else "#DC2626"
+    box_bg = "#F0FDF4" if rec["has_winner"] else "#FEF2F2"
+    st.markdown(
+        f"<div style='padding:1.0rem 1.15rem;border-radius:12px;background:{box_bg};border:1.5px solid {box_border};margin-bottom:0.8rem;'>"
+        f"<h4 style='margin:0 0 0.45rem 0;color:#0F172A;'>{rec['headline_sl']}</h4>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(rec["narrative_md"])
+
+    rc1, rc2, rc3 = st.columns(3)
+    with rc1:
+        st.markdown("#### ⚠️ Slabosti priporočene parcele")
+        for s_item in rec["slabosti_sl"]:
+            st.markdown(f"- {s_item}")
+    with rc2:
+        st.markdown("#### ❓ Manjkajoči podatki")
+        for m_item in rec["manjkajoci_podatki_sl"]:
+            st.markdown(f"- {m_item}")
+    with rc3:
+        st.markdown("#### ✅ Seznam preveritev pred nakupom")
+        for ch_item in rec["preveritve_pred_nakupom_sl"]:
+            st.markdown(f"- {ch_item}")
+
+    slug_pa = get_elaborat_municipality_slug(bundle)
+    st.download_button(
+        "💾 Izvozi primerjalno tabelo parcel (.csv)",
+        data=disp_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"geonaselje_primerjava_parcel_{slug_pa}.csv",
+        mime="text/csv",
+        key="pa_btn_dl_csv",
+    )
+
+    st.info(f"ℹ️ **Omejitev odgovornosti:** {INFORMATIVE_DISCLAIMER_SL}")
+
+
 # ---------------------------------------------------------------------------
 # Sidebar — Decluttered AOI Selector, Official Uploaders & Gemini Config
 # ---------------------------------------------------------------------------
@@ -5142,14 +6000,14 @@ elif active_ws == WORKSPACES[3]:
 # WORKSPACE 5: 🏙️ 5. 3D Zasnova naselja — Live Interactive 3D Studio
 # ---------------------------------------------------------------------------
 elif active_ws == WORKSPACES[4]:
-    if active_bundle is None or st.session_state["mcda_result"] is None:
+    if active_bundle is None:
         st.markdown(
             f"""
             <div class="gn-card">
-              <h3>🏙️ Interaktivna 3D zasnova stanovanjskega naselja</h3>
+              <h3>🏙️ Interaktivna 3D zasnova stanovanjskega naselja in primerjava parcel</h3>
               <p style="color:#475569;font-size:0.93rem;margin-bottom:0.2rem;">
-                Za generiranje in 3D primerjavo 3 urbanističnih zasnov (hiše, vrstne hiše, vila bloki)
-                na resničnem reliefu v <strong>D96/TM (EPSG:3794)</strong> zaženite prostorsko analizo in MCDA
+                Za generiranje 3D zasnov naselja (hiše, vrstne hiše, vila bloki) ali 2D-vs-3D primerjavo
+                konkretnih parcel v <strong>D96/TM (EPSG:3794)</strong> zaženite prostorsko analizo in MCDA
                 za <strong>{st.session_state['aoi_label']}</strong>.
               </p>
             </div>
@@ -5157,16 +6015,15 @@ elif active_ws == WORKSPACES[4]:
             unsafe_allow_html=True,
         )
         if st.button("🚀 Zaženi prostorsko analizo + MCDA in odpri 3D zasnovo", type="primary"):
-            if active_bundle is None:
-                _trigger_load_spatial_bundle(
-                    lat=float(st.session_state["aoi_lat"]),
-                    lon=float(st.session_state["aoi_lon"]),
-                    radius_m=int(st.session_state["aoi_radius_m"]),
-                    resolution_m=int(st.session_state["aoi_resolution_m"]),
-                    municipality_key=st.session_state["aoi_municipality_key"],
-                    place_label=str(st.session_state["aoi_label"]),
-                    uploaded_files=uploaded_files,
-                )
+            _trigger_load_spatial_bundle(
+                lat=float(st.session_state["aoi_lat"]),
+                lon=float(st.session_state["aoi_lon"]),
+                radius_m=int(st.session_state["aoi_radius_m"]),
+                resolution_m=int(st.session_state["aoi_resolution_m"]),
+                municipality_key=st.session_state["aoi_municipality_key"],
+                place_label=str(st.session_state["aoi_label"]),
+                uploaded_files=uploaded_files,
+            )
             cur_b = st.session_state["spatial_bundle"]
             if cur_b is not None:
                 mcda_auto = run_mcda_analysis(
@@ -5180,8 +6037,55 @@ elif active_ws == WORKSPACES[4]:
                     st.session_state["permissibility_result"] = mcda_auto["permissibility_result"]
             st.rerun()
     else:
-        _render_workspace_5_studio(
-            active_bundle,
-            st.session_state["mcda_result"],
-            st.session_state.get("opn_result"),
-        )
+        sub_opts = ["settlement", "parcel_compare"]
+        cur_sub = str(st.session_state.get("ws5_submode", "settlement"))
+        if cur_sub not in sub_opts:
+            cur_sub = "settlement"
+        sel_sub = st.pills(
+            "Način 3D delovnega okolja",
+            options=sub_opts,
+            default=cur_sub,
+            format_func=lambda s: (
+                "🏘️ 3D zasnova naselja (A / B / C)"
+                if s == "settlement"
+                else "🏡 Primerjava parcel (8 kriterijev · stroški · 2D vs. 3D)"
+            ),
+            key="ws5_submode_pills",
+        ) or cur_sub
+        st.session_state["ws5_submode"] = sel_sub
+
+        if sel_sub == "parcel_compare":
+            _render_parcel_comparison_studio(
+                active_bundle,
+                st.session_state.get("mcda_result"),
+            )
+        elif st.session_state["mcda_result"] is None:
+            st.markdown(
+                f"""
+                <div class="gn-card">
+                  <h3>🏙️ Interaktivna 3D zasnova stanovanjskega naselja</h3>
+                  <p style="color:#475569;font-size:0.93rem;margin-bottom:0.2rem;">
+                    Za generiranje 3D zasnov naselja najprej zaženite MCDA analizo za <strong>{st.session_state['aoi_label']}</strong>
+                    (ali pa zgoraj izberite <strong>Primerjava parcel</strong> za neposredno primerjavo narisanih/uvoženih parcel).
+                  </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button("🚀 Zaženi MCDA in odpri 3D zasnovo", type="primary", key="ws5_btn_run_mcda_only"):
+                mcda_auto = run_mcda_analysis(
+                    active_bundle,
+                    mode=str(st.session_state.get("app_mode", "compliant")),
+                    building_typology=str(st.session_state.get("building_typology", "A")),
+                    opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                )
+                _sync_mcda_state_from_result(mcda_auto)
+                if mcda_auto.get("permissibility_result") is not None:
+                    st.session_state["permissibility_result"] = mcda_auto["permissibility_result"]
+                st.rerun()
+        else:
+            _render_workspace_5_studio(
+                active_bundle,
+                st.session_state["mcda_result"],
+                st.session_state.get("opn_result"),
+            )
