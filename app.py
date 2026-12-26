@@ -129,10 +129,13 @@ from parcelna_analiza import (
     PARCEL_CRITERIA_META,
     PARCEL_PRESET_SCENARIOS,
     HouseSpec,
+    build_breakeven_figure,
+    build_driveway_profile_figure,
     build_parcel_criteria_impact_figure,
     build_solstice_comparison_figure,
     build_viewshed_polar_figure,
     compare_parcels_2d_vs_3d,
+    compute_parcel_breakeven,
     fmt_eur,
     normalize_parcel_weights_pct,
 )
@@ -4779,6 +4782,30 @@ def _render_parcel_comparison_studio(
             with col_cd:
                 st.metric(cd["primerjava"], fmt_eur(abs(cd["razlika_eur"])), delta=cd["opis_sl"])
 
+    # Pragmatic "Točka preloma" (Cost Break-Even) Calculator when >= 2 parcels are compared
+    if len(ordered_3d) >= 2:
+        with st.expander("⚖️ Točka preloma (Break-Even) — Kdaj dražja ravna parcela postane skupno cenejša?", expanded=True):
+            be_param = st.pills(
+                "Parameter občutljivosti stroškov",
+                options=["excavation", "retaining_wall"],
+                default="excavation",
+                format_func=lambda k: "🚧 Cena izkopa / zemeljskih del [€/m³]" if k == "excavation" else "🧱 Cena podpornega zidu [€/m²]",
+                key="pa_breakeven_param_pills",
+            ) or "excavation"
+            be_res = compute_parcel_breakeven(
+                pa_res,
+                parameter=be_param,
+                unit_assumptions=st.session_state.get("pa_unit_assumptions"),
+            )
+            if be_res.get("status") == "ok":
+                if be_res.get("crossings"):
+                    st.success(f"📌 **Točka preloma:** {be_res['summary_sl']}")
+                else:
+                    st.info(f"ℹ️ {be_res['summary_sl']}")
+                st.plotly_chart(build_breakeven_figure(be_res), use_container_width=True)
+            else:
+                st.info(f"ℹ️ {be_res.get('summary_sl')}")
+
     # ------------------------------------------------------------------
     # RESULT 3: True 2D-vs-3D Re-Ranking + Placement Map + Criteria Chart
     # ------------------------------------------------------------------
@@ -4796,7 +4823,7 @@ def _render_parcel_comparison_studio(
     with viz_c1:
         st.plotly_chart(build_parcel_criteria_impact_figure(pa_res), use_container_width=True)
     with viz_c2:
-        # Overview Folium map of parcels + placed identical 3D house footprints
+        # Overview Folium map of parcels + placed identical 3D house footprints + DEM least-cost driveways
         to_wgs_map = _PyprojTransformer.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
         res_bounds: list[list[float]] = []
         pm = folium.Map(location=[float(bundle["master_grid"]["center_lat"]), float(bundle["master_grid"]["center_lon"])], zoom_start=16, tiles=None, control_scale=True)
@@ -4840,6 +4867,21 @@ def _render_parcel_comparison_studio(
                         f"Sonce {r['placement_3d']['actual_solar_hours']:.1f} h/dan"
                     ),
                     style_function=lambda _f: {"color": "#0F172A", "weight": 2.5, "fillColor": "#F59E0B", "fillOpacity": 0.72},
+                ).add_to(pm)
+            drv_r = r.get("driveway_route") or {}
+            if drv_r.get("status") == "ok" and drv_r.get("route_coords_wgs84"):
+                d_col = "#DC2626" if drv_r.get("slope_warning_level") == "critical" else (
+                    "#D97706" if drv_r.get("slope_warning_level") == "warning" else "#0F766E"
+                )
+                folium.PolyLine(
+                    locations=drv_r["route_coords_wgs84"],
+                    color=d_col,
+                    weight=3.2,
+                    dash_array="6, 6",
+                    tooltip=(
+                        f"Dovoz ({r['name']}): {drv_r['route_length_m']:.0f} m · "
+                        f"povpr. {drv_r['avg_slope_pct']:.1f} % · maks. {drv_r['max_slope_pct']:.1f} %"
+                    ),
                 ).add_to(pm)
         if res_bounds:
             pm.fit_bounds(res_bounds, padding=(28, 28))
@@ -4890,6 +4932,27 @@ def _render_parcel_comparison_studio(
             st.plotly_chart(build_solstice_comparison_figure(sol_st, parcel_name=sel_r["name"]), use_container_width=True)
         if vw.get("notes_sl"):
             st.caption(f"ℹ️ {vw['notes_sl']}")
+
+        # DEM Least-Cost Driveway Profile for selected parcel
+        sel_drv = sel_r.get("driveway_route") or {}
+        st.markdown(f"#### 🛣️ Optimalna trasa dovoza po DMR ({sel_r['name']})")
+        if sel_drv.get("status") == "ok":
+            dm1, dm2, dm3 = st.columns(3)
+            with dm1:
+                st.metric("Dolžina trase dovoza", f"{sel_drv['route_length_m']:.0f} m", delta=f"Zračna razdalja: {sel_drv['straight_line_m']:.0f} m")
+            with dm2:
+                st.metric("Povprečni naklon dovoza", f"{sel_drv['avg_slope_pct']:.1f} %")
+            with dm3:
+                st.metric("Maksimalni naklon dovoza", f"{sel_drv['max_slope_pct']:.1f} %")
+            if sel_drv.get("slope_warning_level") == "critical":
+                st.error(f"🚨 {sel_drv['slope_warning_sl']}")
+            elif sel_drv.get("slope_warning_level") == "warning":
+                st.warning(f"⚠️ {sel_drv['slope_warning_sl']}")
+            else:
+                st.success(f"✅ {sel_drv['slope_warning_sl']}")
+            st.plotly_chart(build_driveway_profile_figure(sel_drv, parcel_name=sel_r["name"]), use_container_width=True)
+        else:
+            st.info(f"ℹ️ **Dovozna pot:** {sel_drv.get('slope_warning_sl', 'Ni podatka (OSM cestno omrežje ni dosegljivo)')}.")
 
     # ------------------------------------------------------------------
     # RESULT 4: Comprehensive Human-Readable Slovenian Recommendation

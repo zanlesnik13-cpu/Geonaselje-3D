@@ -2147,6 +2147,7 @@ def fetch_osm_infrastructure(
         ),
         "buildings_records": buildings_records,
         "services_records": services_records,
+        "roads_d96": roads_d96,
         "counts": {
             "roads": len(roads_d96),
             "railways": len(railways_d96),
@@ -2768,6 +2769,7 @@ def load_all_spatial_factors(
         "vectors": {
             "buildings": osm["buildings_records"],
             "services": osm["services_records"],
+            "roads": osm.get("roads_d96") or [],
             "opn_gdf": hazards["opn_gdf"],
         },
         "stats": stats,

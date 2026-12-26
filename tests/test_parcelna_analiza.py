@@ -379,6 +379,68 @@ def test_08_viewshed_privacy_and_solstice_solar() -> None:
     )
 
 
+def test_09_driveway_least_cost_and_breakeven() -> None:
+    from shapely.geometry import LineString
+
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+
+    # 1. Build a DEM with a 18 m tall steep wall directly between road (x0+30, y0+150) and house (x0+130, y0+150)
+    # Wall sits at x in [x0+70..x0+95], y in [y0+130..y0+170] — flat ground around y < y0+125 or y > y0+175!
+    mg = bundle["master_grid"]
+    XX, YY = np.meshgrid(mg["x_coords"], mg["y_coords"])
+    wall_elev = np.full_like(XX, 300.0, dtype=np.float32)
+    in_wall = (XX >= x0 + 70.0) & (XX <= x0 + 95.0) & (YY >= y0 + 130.0) & (YY <= y0 + 170.0)
+    wall_elev[in_wall] = 318.0
+    b_wall = dict(bundle)
+    b_wall["rasters"] = dict(bundle["rasters"])
+    b_wall["rasters"]["elevation_m"] = xr.DataArray(wall_elev, dims=("y", "x"), coords={"y": mg["y_coords"], "x": mg["x_coords"]})
+    b_wall["vectors"] = dict(bundle["vectors"])
+    b_wall["vectors"]["roads"] = [LineString([(x0 + 30.0, y0 + 100.0), (x0 + 30.0, y0 + 200.0)])]
+
+    drv = pa.compute_driveway_route((x0 + 130.0, y0 + 150.0), b_wall)
+    assert drv["status"] == "ok", f"Expected status='ok', got {drv['status']}"
+    assert drv["route_length_m"] > drv["straight_line_m"] + 3.0, (
+        f"Route should detour around steep wall: len={drv['route_length_m']} vs straight={drv['straight_line_m']}"
+    )
+    assert drv["max_slope_pct"] < 15.0, f"Detoured route should avoid 18m wall, got max_slope_pct={drv['max_slope_pct']}%"
+    assert len(drv["route_coords_wgs84"]) >= 4
+    fig_drv = pa.build_driveway_profile_figure(drv, parcel_name="Testna parcela")
+    assert len(fig_drv.data) == 1
+
+    # 2. OSM unavailable -> honest missing_data
+    b_no_osm = dict(b_wall)
+    b_no_osm["osm_available"] = False
+    drv_miss = pa.compute_driveway_route((x0 + 130.0, y0 + 150.0), b_no_osm)
+    assert drv_miss["status"] == "missing_data" and drv_miss["route_length_m"] is None
+
+    # 3. Break-Even calculator: cheaper steep parcel (90,000 €) vs. pricier flat parcel (96,000 €)
+    # Steep parcel has ~100 m³ more earthworks -> crossing should occur around ~50-70 €/m³!
+    parcels = [
+        {"name": "Ravna parcela", "polygon_d96": box(x0 + 20, y0 + 40, x0 + 52, y0 + 72), "asking_price_eur": 96000.0},
+        {"name": "Strma parcela", "polygon_d96": box(x0 + 240, y0 + 40, x0 + 272, y0 + 72), "asking_price_eur": 89000.0},
+    ]
+    cmp_res = pa.compare_parcels_2d_vs_3d(
+        parcels,
+        bundle,
+        house_spec=pa.HouseSpec(width_m=12.0, length_m=10.0, setback_m=4.0),
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    be = pa.compute_parcel_breakeven(cmp_res, parameter="excavation")
+    assert be["status"] == "ok" and len(be["crossings"]) == 1, f"Expected exact crossing, got {be}"
+    bx = be["crossings"][0]["breakeven_x"]
+    s0, s1 = be["series"][0], be["series"][1]
+    c0_at_bx = s0["fixed_eur"] + s0["coeff"] * bx
+    c1_at_bx = s1["fixed_eur"] + s1["coeff"] * bx
+    assert abs(c0_at_bx - c1_at_bx) < 5.0, f"Break-even math mismatch: {c0_at_bx} vs {c1_at_bx}"
+    fig_be = pa.build_breakeven_figure(be)
+    assert len(fig_be.data) >= 3
+    print(
+        f"[PASS] 09. Driveway & break-even verified: detour len={drv['route_length_m']}m (straight {drv['straight_line_m']}m, "
+        f"max slope {drv['max_slope_pct']}%); break-even at {bx:.1f} €/m³."
+    )
+
+
 if __name__ == "__main__":
     tests = [
         test_01_py_compile_all_repo_files,
@@ -389,6 +451,7 @@ if __name__ == "__main__":
         test_06_ai_assistant_5_parcel_prompts,
         test_07_zero_duplicate_widget_keys_in_app,
         test_08_viewshed_privacy_and_solstice_solar,
+        test_09_driveway_least_cost_and_breakeven,
     ]
     failed = 0
     for fn in tests:

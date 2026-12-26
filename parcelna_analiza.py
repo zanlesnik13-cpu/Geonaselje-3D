@@ -1169,7 +1169,20 @@ def compare_parcels_2d_vs_3d(
             app_mode=app_mode,
         )
 
-        # Recompute financial costs with exact 3D DEM cut/fill & retaining wall depth
+        # 4b. DEM least-cost driveway route from nearest OSM road (honestly 'missing_data' if OSM offline)
+        ent_pt = place_3d["house_poly_d96"].centroid if place_3d["fits"] else poly_d96.representative_point()
+        driveway_route = compute_driveway_route((float(ent_pt.x), float(ent_pt.y)), spatial_bundle)
+        eff_road_dist_3d = (
+            float(p_in["manual_road_distance_m"])
+            if p_in.get("manual_road_distance_m") is not None
+            else (
+                float(driveway_route["route_length_m"])
+                if (driveway_route.get("status") == "ok" and driveway_route.get("route_length_m") is not None)
+                else dist_roads
+            )
+        )
+
+        # Recompute financial costs with exact 3D DEM cut/fill, retaining wall depth & least-cost driveway length
         cost_3d = estimate_parcel_costs(
             total_area_m2=total_area_m2,
             usable_area_m2=usable_area_m2,
@@ -1178,7 +1191,7 @@ def compare_parcels_2d_vs_3d(
             mean_slope_deg=mean_slope,
             max_cut_depth_m=place_3d["max_cut_depth_m"] if place_3d["fits"] else None,
             house_width_m=hs.width_m,
-            road_distance_m=dist_roads,
+            road_distance_m=eff_road_dist_3d,
             asking_price_eur=p_in.get("asking_price_eur"),
             price_per_m2_eur=p_in.get("price_per_m2_eur"),
             price_mode=str(p_in.get("price_mode") or "total"),
@@ -1223,7 +1236,7 @@ def compare_parcels_2d_vs_3d(
                 "min_width_m": min_width_m,
                 "mean_slope_deg": round(float(mean_slope), 1) if mean_slope is not None else None,
                 "mean_solar_2d": round(float(mean_solar), 1) if mean_solar is not None else None,
-                "dist_roads_m": round(float(dist_roads), 0) if dist_roads is not None else None,
+                "dist_roads_m": round(float(eff_road_dist_3d), 0) if eff_road_dist_3d is not None else None,
                 "dist_services_m": round(float(dist_services), 0) if dist_services is not None else None,
                 "dist_builtup_m": round(float(dist_builtup), 0) if dist_builtup is not None else None,
                 "permissibility_label_sl": perm_label,
@@ -1235,6 +1248,7 @@ def compare_parcels_2d_vs_3d(
                 "cost_2d": cost_2d,
                 "cost_3d": cost_3d,
                 "placement_3d": place_3d,
+                "driveway_route": driveway_route,
                 "data_confidence": conf,
                 "criteria_2d": {
                     "slope": slope_2d_sc,
@@ -2124,5 +2138,464 @@ def build_solstice_comparison_figure(solstice_res: dict[str, Any], parcel_name: 
         plot_bgcolor="#F8FAFC",
     )
     return fig
+
+
+# ---------------------------------------------------------------------------
+# 9. DEM-Based Least-Cost Driveway / Access Route (Dijkstra) & Break-Even
+# ---------------------------------------------------------------------------
+def _find_nearest_osm_road_point_d96(
+    target_pt: Point,
+    spatial_bundle: dict[str, Any],
+    max_search_m: float = 800.0,
+) -> Point | None:
+    """Find nearest point on an OSM road geometry in EPSG:3794; return None if OSM roads are unavailable."""
+    from shapely.ops import nearest_points
+
+    stats = spatial_bundle.get("stats") or {}
+    osm_ok = (
+        spatial_bundle.get("osm_available", spatial_bundle.get("osm_ok", True)) is not False
+        and stats.get("osm_roads", stats.get("roads_count", 1)) > 0
+    )
+    if not osm_ok:
+        return None
+
+    raw_roads = (spatial_bundle.get("vectors") or {}).get("roads") or []
+    best_pt: Point | None = None
+    best_d = float(max_search_m)
+
+    if raw_roads:
+        to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
+        for item in raw_roads:
+            g = item.get("geom_d96", item.get("geometry", item)) if isinstance(item, dict) else item
+            if isinstance(g, dict):
+                try:
+                    g = shape(g)
+                except Exception:
+                    continue
+            if g is None or getattr(g, "is_empty", True):
+                continue
+            try:
+                if abs(g.bounds[0]) <= 180.0 and abs(g.bounds[1]) <= 90.0:
+                    g = shapely_transform(to_d96, g)
+                d = float(target_pt.distance(g))
+                if d < best_d:
+                    best_d = d
+                    best_pt = nearest_points(target_pt, g)[1]
+            except Exception:
+                continue
+        return best_pt
+
+    # Fallback ONLY if OSM is available & roads_carriageway_mask raster exists with road pixels
+    rasters = spatial_bundle.get("rasters") or {}
+    rmask = rasters.get("roads_carriageway_mask")
+    if rmask is not None:
+        arr = np.asarray(rmask.values, dtype=np.float32)
+        ys_idx, xs_idx = np.where(arr > 0.5)
+        if xs_idx.size > 0:
+            mg = spatial_bundle["master_grid"]
+            xs = np.asarray(mg["x_coords"], dtype=np.float64)[xs_idx]
+            ys = np.asarray(mg["y_coords"], dtype=np.float64)[ys_idx]
+            d2 = (xs - float(target_pt.x)) ** 2 + (ys - float(target_pt.y)) ** 2
+            j = int(np.argmin(d2))
+            if math.sqrt(float(d2[j])) <= max_search_m:
+                return Point(float(xs[j]), float(ys[j]))
+    return None
+
+
+def compute_driveway_route(
+    target_xy_d96: tuple[float, float],
+    spatial_bundle: dict[str, Any],
+    *,
+    max_search_m: float = 800.0,
+) -> dict[str, Any]:
+    """Compute a least-cost / gentlest-slope driveway path on the D96/TM DEM from nearest OSM road to house entrance.
+
+    Uses ``scipy.sparse.csgraph.dijkstra`` on an 8-connected local DEM sub-grid with strong steep-slope
+    penalties so the route naturally winds around steep walls/embankments. Returns ``status='missing_data'``
+    honestly when OSM road data is unavailable.
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    tx, ty = float(target_xy_d96[0]), float(target_xy_d96[1])
+    target_pt = Point(tx, ty)
+    road_pt = _find_nearest_osm_road_point_d96(target_pt, spatial_bundle, max_search_m=max_search_m)
+
+    if road_pt is None:
+        return {
+            "status": "missing_data",
+            "route_coords_d96": [],
+            "route_coords_wgs84": [],
+            "route_geojson_wgs84": None,
+            "route_length_m": None,
+            "straight_line_m": None,
+            "avg_slope_pct": None,
+            "max_slope_pct": None,
+            "profile_dist_m": [],
+            "profile_elev_m": [],
+            "profile_slope_pct": [],
+            "slope_warning_level": "missing_data",
+            "slope_warning_sl": "Ni podatka (OSM cestno omrežje ni dosegljivo ali ceste ni v radiju 800 m)",
+        }
+
+    rx, ry = float(road_pt.x), float(road_pt.y)
+    straight_m = math.hypot(tx - rx, ty - ry)
+
+    mg = spatial_bundle["master_grid"]
+    elev_arr = np.asarray(spatial_bundle["rasters"]["elevation_m"].values, dtype=np.float32)
+    interp, fb_z = _build_dem_interpolator(elev_arr, mg)
+
+    # Very short driveway (< 8 m): direct segment
+    if straight_m < 8.0:
+        pts_d96 = [(rx, ry), (tx, ty)]
+    else:
+        pad_m = max(35.0, min(90.0, straight_m * 0.45))
+        minx = min(rx, tx) - pad_m
+        maxx = max(rx, tx) + pad_m
+        miny = min(ry, ty) - pad_m
+        maxy = max(ry, ty) + pad_m
+
+        span_x = max(10.0, maxx - minx)
+        span_y = max(10.0, maxy - miny)
+        step = max(3.0, min(8.0, max(span_x, span_y) / 48.0))
+        nx = max(5, min(64, int(math.ceil(span_x / step)) + 1))
+        ny = max(5, min(64, int(math.ceil(span_y / step)) + 1))
+        gx = np.linspace(minx, maxx, nx, dtype=np.float64)
+        gy = np.linspace(miny, maxy, ny, dtype=np.float64)
+        XX, YY = np.meshgrid(gx, gy)  # shape (ny, nx)
+        ZZ = _sample_dem_points(interp, XX.ravel(), YY.ravel(), fb_z).reshape((ny, nx))
+
+        # Build 8-connected sparse graph weighted by distance + steep slope penalty
+        n_nodes = ny * nx
+        row_list: list[np.ndarray] = []
+        col_list: list[np.ndarray] = []
+        w_list: list[np.ndarray] = []
+
+        dx_step = float(gx[1] - gx[0])
+        dy_step = float(gy[1] - gy[0])
+        r_idx = np.arange(ny, dtype=np.int32)[:, None]
+        c_idx = np.arange(nx, dtype=np.int32)[None, :]
+        node_ids = r_idx * nx + c_idx
+
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            r0 = max(0, -dr)
+            r1 = ny - max(0, dr)
+            c0 = max(0, -dc)
+            c1 = nx - max(0, dc)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            u = node_ids[r0:r1, c0:c1].ravel()
+            v = node_ids[r0 + dr : r1 + dr, c0 + dc : c1 + dc].ravel()
+            dist_e = math.hypot(dc * dx_step, dr * dy_step)
+            dz = np.abs(ZZ[r0 + dr : r1 + dr, c0 + dc : c1 + dc] - ZZ[r0:r1, c0:c1]).ravel()
+            slope_f = dz / max(1e-6, dist_e)
+            # Strong non-linear penalty for steep grades (> 10% and > 15% walls)
+            excess_10 = np.maximum(0.0, slope_f - 0.10)
+            excess_15 = np.maximum(0.0, slope_f - 0.15)
+            cost_e = dist_e * (1.0 + 22.0 * (slope_f ** 2) + 180.0 * (excess_10 ** 2) + 900.0 * (excess_15 ** 2))
+            row_list.append(u)
+            col_list.append(v)
+            w_list.append(cost_e)
+
+        graph = csr_matrix((np.concatenate(w_list), (np.concatenate(row_list), np.concatenate(col_list))), shape=(n_nodes, n_nodes))
+        sr = int(np.argmin(np.abs(gy - ry)))
+        sc = int(np.argmin(np.abs(gx - rx)))
+        er = int(np.argmin(np.abs(gy - ty)))
+        ec = int(np.argmin(np.abs(gx - tx)))
+        start_id = sr * nx + sc
+        end_id = er * nx + ec
+
+        _dists, preds = dijkstra(graph, directed=True, indices=start_id, return_predecessors=True)
+        path_ids: list[int] = []
+        cur = end_id
+        guard = 0
+        while cur != -9999 and cur != start_id and guard <= n_nodes:
+            path_ids.append(int(cur))
+            cur = int(preds[cur])
+            guard += 1
+        if cur == start_id:
+            path_ids.append(start_id)
+            path_ids.reverse()
+            raw_pts = [(float(gx[nid % nx]), float(gy[nid // nx])) for nid in path_ids]
+            # Snap exact endpoints
+            pts_d96 = [(rx, ry)] + raw_pts[1:-1] + [(tx, ty)]
+        else:
+            pts_d96 = [(rx, ry), (tx, ty)]
+
+    # Compute exact cumulative distance, DEM elevation & segment slope [%]
+    arr_x = np.array([p[0] for p in pts_d96], dtype=np.float64)
+    arr_y = np.array([p[1] for p in pts_d96], dtype=np.float64)
+    arr_z = _sample_dem_points(interp, arr_x, arr_y, fb_z)
+
+    seg_dx = np.diff(arr_x)
+    seg_dy = np.diff(arr_y)
+    seg_dz = np.diff(arr_z)
+    seg_len = np.hypot(seg_dx, seg_dy)
+    valid_seg = seg_len > 0.25
+    seg_slope_pct = np.where(valid_seg, (np.abs(seg_dz) / np.maximum(seg_len, 1e-6)) * 100.0, 0.0)
+
+    cum_dist = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total_len_m = round(float(cum_dist[-1]), 1)
+    avg_slope_pct = (
+        round(float(np.sum(seg_slope_pct * seg_len) / max(1e-6, float(np.sum(seg_len)))), 1)
+        if seg_len.size > 0
+        else 0.0
+    )
+    max_slope_pct = round(float(np.max(seg_slope_pct)), 1) if seg_slope_pct.size > 0 else 0.0
+
+    if max_slope_pct > 15.0:
+        warn_lvl = "critical"
+        warn_sl = f"Kritičen naklon dovoza ({max_slope_pct:.1f} % > 15 %) — otežen dostop, potrebna serpentina ali vkop!"
+    elif max_slope_pct > 12.0:
+        warn_lvl = "warning"
+        warn_sl = f"Strm zimski dovoz ({max_slope_pct:.1f} % > 12 %) — priporočljivo ogrevanje/posipanje ali daljša trasa."
+    else:
+        warn_lvl = "ok"
+        warn_sl = f"Ugoden naklon dovoza (maks. {max_slope_pct:.1f} % ≤ 12 %)."
+
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    coords_wgs_latlon: list[list[float]] = []
+    coords_wgs_lonlat: list[list[float]] = []
+    for px, py in pts_d96:
+        lon, lat = to_wgs(px, py)
+        coords_wgs_latlon.append([round(float(lat), 6), round(float(lon), 6)])
+        coords_wgs_lonlat.append([round(float(lon), 6), round(float(lat), 6)])
+
+    prof_slopes = [0.0] + [round(float(v), 1) for v in seg_slope_pct]
+    return {
+        "status": "ok",
+        "route_coords_d96": [[round(float(x), 2), round(float(y), 2)] for x, y in pts_d96],
+        "route_coords_wgs84": coords_wgs_latlon,
+        "route_geojson_wgs84": {"type": "LineString", "coordinates": coords_wgs_lonlat},
+        "route_length_m": total_len_m,
+        "straight_line_m": round(float(straight_m), 1),
+        "avg_slope_pct": avg_slope_pct,
+        "max_slope_pct": max_slope_pct,
+        "profile_dist_m": [round(float(d), 1) for d in cum_dist],
+        "profile_elev_m": [round(float(z), 2) for z in arr_z],
+        "profile_slope_pct": prof_slopes,
+        "slope_warning_level": warn_lvl,
+        "slope_warning_sl": warn_sl,
+    }
+
+
+def build_driveway_profile_figure(driveway_res: dict[str, Any], parcel_name: str = "") -> Any:
+    """Plot DEM elevation and gradient [%] profile along the least-cost driveway route in Plotly."""
+    import plotly.graph_objects as go
+
+    dists = driveway_res.get("profile_dist_m") or []
+    elevs = driveway_res.get("profile_elev_m") or []
+    slopes = driveway_res.get("profile_slope_pct") or []
+
+    fig = go.Figure()
+    if dists and elevs:
+        fig.add_trace(
+            go.Scatter(
+                x=dists,
+                y=elevs,
+                mode="lines+markers",
+                name="Nadmorska višina dovoza [m]",
+                line={"color": "#0F766E", "width": 2.8},
+                fill="tozeroy",
+                fillcolor="rgba(15, 118, 110, 0.14)",
+                customdata=slopes,
+                hovertemplate="Razdalja: %{x:.1f} m<br>Višina: %{y:.2f} m<br>Naklon odseka: %{customdata:.1f} %<extra></extra>",
+            )
+        )
+    max_s = driveway_res.get("max_slope_pct")
+    len_m = driveway_res.get("route_length_m")
+    sub_s = f" ({len_m:.0f} m · maks. naklon {max_s:.1f} %)" if (len_m is not None and max_s is not None) else ""
+    fig.update_layout(
+        title=f"Vzdolžni profil dovoza — {parcel_name}{sub_s}",
+        xaxis_title="Razdalja od javne ceste [m]",
+        yaxis_title="Nadmorska višina DMR [m]",
+        height=300,
+        margin={"l": 16, "r": 16, "t": 44, "b": 40},
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+    )
+    return fig
+
+
+def compute_parcel_breakeven(
+    comparison_result: dict[str, Any],
+    *,
+    parameter: str = "excavation",
+    unit_assumptions: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute exact cost break-even ('Točka preloma') across compared parcels as a function of earthworks or retaining wall unit cost.
+
+    - ``parameter='excavation'``: varies earthworks unit cost ``x`` [€/m³] (5–120 €/m³) applied to ``cut_m3 + fill_m3``.
+    - ``parameter='retaining_wall'``: varies retaining wall unit cost ``x`` [€/m²] (80–700 €/m²) applied to ``retaining_wall_m2``.
+    """
+    cfg = dict(DEFAULT_UNIT_COST_ASSUMPTIONS)
+    if unit_assumptions:
+        cfg.update(unit_assumptions)
+
+    is_wall = parameter == "retaining_wall"
+    x_min, x_max = (80.0, 700.0) if is_wall else (5.0, 120.0)
+    cur_x = float(cfg["retaining_wall_eur_m2"] if is_wall else cfg["excavation_eur_m3"])
+    unit_lbl = "€/m²" if is_wall else "€/m³"
+    param_lbl_sl = "Cena podpornega zidu [€/m²]" if is_wall else "Cena izkopa / zemeljskih del [€/m³]"
+
+    ordered = comparison_result.get("parcels_ordered_3d") or []
+    x_grid = np.linspace(x_min, x_max, 48, dtype=np.float64)
+
+    series: list[dict[str, Any]] = []
+    for r in ordered:
+        c3 = r["cost_3d"]
+        b = c3["base"]
+        if b["purchase_price_eur"] is None:
+            continue
+        p3 = r["placement_3d"]
+        if is_wall:
+            coeff = float(c3.get("retaining_wall_m2") or 0.0)
+            var_base = float(b["retaining_wall_eur"] or 0.0)
+        else:
+            ew_m3 = float(p3["total_earthworks_m3"]) if (p3["fits"] and p3.get("total_earthworks_m3") is not None) else 0.0
+            coeff = ew_m3
+            var_base = float(b["earthworks_cut_fill_eur"] or 0.0)
+
+        fixed_eur = float(b["total_cost_eur"] or b["purchase_price_eur"]) - var_base
+        y_vals = [round(fixed_eur + coeff * float(x), 1) for x in x_grid]
+        series.append(
+            {
+                "name": r["name"],
+                "fixed_eur": round(fixed_eur, 2),
+                "coeff": round(coeff, 2),
+                "purchase_price_eur": float(b["purchase_price_eur"]),
+                "y_vals": y_vals,
+            }
+        )
+
+    if len(series) < 2:
+        return {
+            "status": "insufficient_data",
+            "parameter": parameter,
+            "param_label_sl": param_lbl_sl,
+            "unit_label": unit_lbl,
+            "current_x": cur_x,
+            "x_grid": [round(float(x), 1) for x in x_grid],
+            "series": series,
+            "crossings": [],
+            "summary_sl": "Za izračun točke preloma vnesite nakupno ceno vsaj za 2 primerjani parceli.",
+        }
+
+    # Exact analytical pairwise crossings x* = (fixed_a - fixed_b) / (coeff_b - coeff_a)
+    crossings: list[dict[str, Any]] = []
+    for i in range(len(series)):
+        for j in range(i + 1, len(series)):
+            sa, sb = series[i], series[j]
+            dc = sb["coeff"] - sa["coeff"]
+            if abs(dc) < 1e-6:
+                continue
+            x_star = (sa["fixed_eur"] - sb["fixed_eur"]) / dc
+            if x_min <= x_star <= x_max:
+                y_star = sa["fixed_eur"] + sa["coeff"] * x_star
+                # Identify which parcel has lower coeff (flatter / becomes cheaper above x_star)
+                flatter, steeper = (sa, sb) if sa["coeff"] < sb["coeff"] else (sb, sa)
+                noun = "podpornega zidu" if is_wall else "izkopa / zemeljskih del"
+                msg = (
+                    f"Pri ceni {noun} nad **{x_star:.1f} {unit_lbl}** postane dražja ravnejša **{flatter['name']}** "
+                    f"skupno cenejša od cenejše strmejše **{steeper['name']}** (presečišče pri {fmt_eur(y_star)})."
+                )
+                crossings.append(
+                    {
+                        "parcel_flatter": flatter["name"],
+                        "parcel_steeper": steeper["name"],
+                        "breakeven_x": round(float(x_star), 2),
+                        "breakeven_cost_eur": round(float(y_star), 1),
+                        "message_sl": msg,
+                    }
+                )
+
+    crossings.sort(key=lambda c: c["breakeven_x"])
+    if crossings:
+        summary_sl = crossings[0]["message_sl"]
+    else:
+        # Check which parcel is cheapest across the entire range
+        mid_idx = len(x_grid) // 2
+        cheapest = min(series, key=lambda s: s["y_vals"][mid_idx])
+        summary_sl = (
+            f"V celotnem realističnem razponu ({x_min:.0f}–{x_max:.0f} {unit_lbl}) ostaja **{cheapest['name']}** "
+            "skupno najcenejša izbira (liniji stroškov se v tem razponu ne sekata)."
+        )
+
+    return {
+        "status": "ok",
+        "parameter": parameter,
+        "param_label_sl": param_lbl_sl,
+        "unit_label": unit_lbl,
+        "current_x": cur_x,
+        "x_grid": [round(float(x), 1) for x in x_grid],
+        "series": series,
+        "crossings": crossings,
+        "summary_sl": summary_sl,
+    }
+
+
+def build_breakeven_figure(breakeven_res: dict[str, Any]) -> Any:
+    """Build an interactive Plotly break-even chart showing total parcel cost vs. earthworks or retaining wall unit price."""
+    import plotly.graph_objects as go
+
+    x_grid = breakeven_res.get("x_grid") or []
+    series = breakeven_res.get("series") or []
+    crossings = breakeven_res.get("crossings") or []
+    unit_lbl = breakeven_res.get("unit_label", "€/m³")
+    cur_x = breakeven_res.get("current_x")
+
+    palette = ["#0F766E", "#2563EB", "#D97706", "#7C3AED", "#DC2626"]
+    fig = go.Figure()
+    for idx, s in enumerate(series):
+        fig.add_trace(
+            go.Scatter(
+                x=x_grid,
+                y=s["y_vals"],
+                mode="lines",
+                name=s["name"],
+                line={"color": palette[idx % len(palette)], "width": 2.8},
+                hovertemplate=f"{s['name']}<br>%{{x:.1f}} {unit_lbl} → %{{y:,.0f}} €<extra></extra>",
+            )
+        )
+
+    if cur_x is not None and x_grid and x_grid[0] <= float(cur_x) <= x_grid[-1]:
+        fig.add_vline(
+            x=float(cur_x),
+            line_dash="dot",
+            line_color="#64748B",
+            annotation_text=f"Trenutna predpostavka ({cur_x:.0f} {unit_lbl})",
+            annotation_position="top right",
+            annotation_font_size=10,
+        )
+
+    for cr in crossings[:2]:
+        bx = float(cr["breakeven_x"])
+        by = float(cr["breakeven_cost_eur"])
+        fig.add_vline(x=bx, line_dash="dash", line_color="#DC2626")
+        fig.add_trace(
+            go.Scatter(
+                x=[bx],
+                y=[by],
+                mode="markers+text",
+                name=f"Točka preloma ({bx:.1f} {unit_lbl})",
+                marker={"color": "#DC2626", "size": 11, "symbol": "diamond"},
+                text=[f"Prelom: {bx:.1f} {unit_lbl}"],
+                textposition="top center",
+                hovertemplate=f"Točka preloma<br>{bx:.1f} {unit_lbl}<br>{fmt_eur(by)}<extra></extra>",
+            )
+        )
+
+    fig.update_layout(
+        title=f"Točka preloma — Skupni ocenjeni stroški glede na {breakeven_res.get('param_label_sl', '').lower()}",
+        xaxis_title=breakeven_res.get("param_label_sl", "Enotna cena"),
+        yaxis_title="Skupni ocenjeni stroški [€]",
+        height=350,
+        margin={"l": 16, "r": 16, "t": 48, "b": 48},
+        legend={"orientation": "h", "yanchor": "bottom", "y": -0.26, "x": 0.0},
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F8FAFC",
+    )
+    return fig
+
 
 
