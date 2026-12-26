@@ -46,6 +46,11 @@ from kartografija import (
     build_full_elaborat_pdf,
     get_elaborat_municipality_slug,
     get_elaborat_pdf_filename,
+    render_field_parcel_card_pdf,
+)
+from sky_photo import (
+    analyze_sky_photo,
+    build_sky_horizon_profile_figure,
 )
 from map_overlay import (
     GURS_KN_LAYERS,
@@ -4953,6 +4958,97 @@ def _render_parcel_comparison_studio(
             st.plotly_chart(build_driveway_profile_figure(sel_drv, parcel_name=sel_r["name"]), use_container_width=True)
         else:
             st.info(f"ℹ️ **Dovozna pot:** {sel_drv.get('slope_warning_sl', 'Ni podatka (OSM cestno omrežje ni dosegljivo)')}.")
+
+    # ------------------------------------------------------------------
+    # RESULT 3c: 1-Page Printable Field Parcel Card PDF & On-Site Sky Photo Checker
+    # ------------------------------------------------------------------
+    st.markdown("### 📋 Terenska priprava za ogled parcele")
+    card_col1, card_col2 = st.columns([1.4, 1.2])
+    with card_col1:
+        all_p_names = [r["name"] for r in ordered_3d]
+        card_parcel_name = st.selectbox(
+            "Parcela za 1-stransko terensko kartico (A4 PDF)",
+            options=all_p_names,
+            key="pa_field_card_parcel_sel",
+        )
+        card_rec = next((r for r in ordered_3d if r["name"] == card_parcel_name), ordered_3d[0])
+    with card_col2:
+        st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+        card_pdf_bytes = render_field_parcel_card_pdf(card_rec, bundle)
+        card_slug = slugify_municipality_name(card_rec["name"]) or "parcela"
+        st.download_button(
+            "📋 Prenesi 1-stransko terensko kartico parcele (.pdf)",
+            data=card_pdf_bytes,
+            file_name=f"geonaselje_terenska_kartica_{card_slug}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key="pa_btn_field_card_pdf",
+        )
+
+    with st.expander("📷 Terenska fotografija neba (preveritev dejanskih ovir / dreves)", expanded=False):
+        st.caption(
+            "Naložite fotografijo s terena (običajna fotografija s telefonom proti južnemu obzorju ali 360° ribje oko navzgor). "
+            "Analiza dopolnjuje satelitski model DMR (30 m), saj zazna lokalna drevesa, napušče in sosednje zidove."
+        )
+        up_sky = st.file_uploader(
+            "Naložite terensko fotografijo neba (.jpg, .jpeg, .png, .webp)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="pa_sky_photo_uploader",
+        )
+        sc1, sc2, sc3 = st.columns([1.15, 1.0, 1.15])
+        with sc1:
+            sky_mode = st.selectbox(
+                "Tip fotografije",
+                options=["horizon", "fisheye"],
+                format_func=lambda m: "Običajna fotografija obzorja" if m == "horizon" else "Ribje oko 360° (navzgor)",
+                key="pa_sky_mode_sel",
+            )
+        with sc2:
+            sky_az = st.number_input(
+                "Azimut pogleda [°] (180° = Jug)",
+                min_value=0,
+                max_value=359,
+                value=180,
+                step=5,
+                key="pa_sky_az_in",
+            )
+        with sc3:
+            sky_sens = st.slider(
+                "Občutljivost zaznave neba",
+                min_value=-1.0,
+                max_value=1.0,
+                value=0.0,
+                step=0.05,
+                help="Pozitivne vrednosti vključijo več svetlih oblakov kot nebo; negativne strožje izločijo ovire.",
+                key="pa_sky_sens_sl",
+            )
+
+        if up_sky is not None:
+            sky_res = analyze_sky_photo(
+                up_sky.getvalue(),
+                sensitivity=float(sky_sens),
+                view_azimuth_deg=float(sky_az),
+                photo_mode=str(sky_mode),
+            )
+            sm1, sm2, sm3 = st.columns(3)
+            with sm1:
+                st.metric("Odprto nebo v kadru", f"{sky_res['open_sky_pct']:.1f} %")
+            with sm2:
+                st.metric("Povprečna višina ovir", f"{sky_res['mean_horizon_elev_deg']:.1f}°")
+            with sm3:
+                st.metric("Najvišja lokalna ovira", f"{sky_res['max_obstacle_elev_deg']:.1f}°")
+
+            img_c1, img_c2 = st.columns([1.05, 1.0])
+            with img_c1:
+                st.image(
+                    sky_res["overlay_png_bytes"],
+                    caption="Preveritev segmentacije (zeleno = odprto nebo · rdeče = zaznane ovire · oranžna črta = obzorje)",
+                    use_container_width=True,
+                )
+            with img_c2:
+                st.plotly_chart(build_sky_horizon_profile_figure(sky_res), use_container_width=True)
+            st.info(f"ℹ️ {sky_res['interpretation_sl']}")
 
     # ------------------------------------------------------------------
     # RESULT 4: Comprehensive Human-Readable Slovenian Recommendation

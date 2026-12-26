@@ -4401,3 +4401,344 @@ def build_full_elaborat_pdf(
     gc.collect()
     return pdf_bytes
 
+
+# ---------------------------------------------------------------------------
+# 1-Page Printable Field Parcel Card PDF (A4 Portrait, UTF-8 Slovenian)
+# ---------------------------------------------------------------------------
+def _render_field_card_minimap_fig(
+    parcel_record: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+) -> plt.Figure:
+    """Render a crisp DEM/hillshade mini-map of the parcel, placed house footprint, and driveway route."""
+    poly = parcel_record["polygon_d96"]
+    p3 = parcel_record.get("placement_3d") or {}
+    drv = parcel_record.get("driveway_route") or {}
+
+    minx, miny, maxx, maxy = poly.bounds
+    if drv.get("status") == "ok" and drv.get("route_coords_d96"):
+        rx = [p[0] for p in drv["route_coords_d96"]]
+        ry = [p[1] for p in drv["route_coords_d96"]]
+        minx, maxx = min(minx, min(rx)), max(maxx, max(rx))
+        miny, maxy = min(miny, min(ry)), max(maxy, max(ry))
+
+    span = max(40.0, maxx - minx, maxy - miny)
+    pad = max(18.0, 0.25 * span)
+    vx0, vx1 = minx - pad, maxx + pad
+    vy0, vy1 = miny - pad, maxy + pad
+
+    fig, ax = plt.subplots(figsize=(6.8, 2.55), dpi=180)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#F8FAFC")
+
+    # Background DEM elevation + hillshade cropped to parcel neighborhood
+    mg = spatial_bundle.get("master_grid") or {}
+    rasters = spatial_bundle.get("rasters") or {}
+    if rasters.get("elevation_m") is not None and mg.get("bbox_3794"):
+        elev_arr = np.asarray(rasters["elevation_m"].values, dtype=np.float32)
+        bx0, by0, bx1, by1 = [float(v) for v in mg["bbox_3794"]]
+        ax.imshow(
+            elev_arr,
+            extent=[bx0, bx1, by0, by1],
+            origin="upper",
+            cmap="terrain",
+            alpha=0.55,
+            interpolation="bilinear",
+            zorder=1,
+        )
+
+    # Parcel polygon
+    geoms = list(poly.geoms) if poly.geom_type == "MultiPolygon" else [poly]
+    for g in geoms:
+        gx, gy = g.exterior.xy
+        ax.fill(gx, gy, facecolor="#10B981", alpha=0.28, edgecolor="#065F46", linewidth=2.0, zorder=3, label="Meja parcele")
+
+    # Placed 3D house footprint
+    if p3.get("fits") and p3.get("house_poly_d96") is not None:
+        hx, hy = p3["house_poly_d96"].exterior.xy
+        ax.fill(hx, hy, facecolor="#F59E0B", alpha=0.88, edgecolor="#0F172A", linewidth=1.6, zorder=4, label="Predvidena hiša")
+
+    # Least-cost driveway polyline
+    if drv.get("status") == "ok" and drv.get("route_coords_d96"):
+        dx = [p[0] for p in drv["route_coords_d96"]]
+        dy = [p[1] for p in drv["route_coords_d96"]]
+        ax.plot(dx, dy, color="#DC2626", linewidth=2.2, linestyle="--", zorder=5, label=f"Dovoz ({drv['route_length_m']:.0f} m)")
+        ax.scatter([dx[0]], [dy[0]], color="#DC2626", s=26, zorder=6)
+
+    ax.set_xlim(vx0, vx1)
+    ax.set_ylim(vy0, vy1)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_title("Pregledna situacija parcele, tlorisa hiše in dovoza (D96/TM · EPSG:3794)", fontsize=8.0, fontweight="bold", color="#0F172A", pad=6)
+    ax.set_xlabel("D96/TM Vzhod (E) [m]", fontsize=6.8)
+    ax.set_ylabel("D96/TM Sever (N) [m]", fontsize=6.8)
+    ax.tick_params(labelsize=6.2)
+    ax.grid(True, linestyle=":", alpha=0.45, zorder=2)
+
+    # Compact North Arrow (top-right)
+    ax.annotate(
+        "S",
+        xy=(0.95, 0.92),
+        xytext=(0.95, 0.72),
+        xycoords="axes fraction",
+        ha="center",
+        va="center",
+        fontsize=7.5,
+        fontweight="bold",
+        color="#0F172A",
+        arrowprops={"arrowstyle": "-|>", "color": "#0F172A", "lw": 1.3},
+    )
+
+    # Deduplicated legend
+    handles, labels = ax.get_legend_handles_labels()
+    by_lbl = dict(zip(labels, handles))
+    if by_lbl:
+        ax.legend(by_lbl.values(), by_lbl.keys(), loc="lower left", fontsize=6.4, framealpha=0.9)
+
+    fig.tight_layout(pad=0.6)
+    return fig
+
+
+def render_field_parcel_card_pdf(
+    parcel_record: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    municipality_label: str | None = None,
+) -> bytes:
+    """Generate a crisp, strictly 1-page printable A4 Field Parcel Card PDF (UTF-8 Slovenian)."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        Flowable,
+        Image as RLImage,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+    from parcelna_analiza import INFORMATIVE_DISCLAIMER_SL, fmt_eur
+
+    font_name, font_bold = _register_rl_dejavu_fonts()
+    page_w, _page_h = A4
+    margin_x = 13 * mm
+    avail_w = page_w - 2 * margin_x
+
+    poly = parcel_record["polygon_d96"]
+    c_d96 = poly.representative_point()
+    e_coord, n_coord = float(c_d96.x), float(c_d96.y)
+    to_wgs = Transformer.from_crs(EPSG_D96TM, CRS_WGS84, always_xy=True).transform
+    lon, lat = to_wgs(e_coord, n_coord)
+    gmaps_url = f"https://maps.google.com/?q={lat:.6f},{lon:.6f}"
+
+    muni = str(municipality_label or (spatial_bundle.get("master_grid") or {}).get("municipality_label") or "Slovenija")
+    p_name = str(parcel_record.get("name") or "Izbrana parcela")
+    today_s = date.today().strftime("%d. %m. %Y")
+
+    # Styles
+    title_st = ParagraphStyle("fc_title", fontName=font_bold, fontSize=12.5, leading=15, textColor=colors.HexColor("#FFFFFF"))
+    sub_st = ParagraphStyle("fc_sub", fontName=font_name, fontSize=7.8, leading=10.5, textColor=colors.HexColor("#E2E8F0"))
+    sec_st = ParagraphStyle("fc_sec", fontName=font_bold, fontSize=9.0, leading=11.5, textColor=colors.HexColor("#0F766E"), spaceBefore=4, spaceAfter=2)
+    cell_st = ParagraphStyle("fc_cell", fontName=font_name, fontSize=7.4, leading=9.6, textColor=colors.HexColor("#0F172A"))
+    cell_b_st = ParagraphStyle("fc_cell_b", fontName=font_bold, fontSize=7.4, leading=9.6, textColor=colors.HexColor("#0F172A"))
+    chk_st = ParagraphStyle("fc_chk", fontName=font_name, fontSize=7.5, leading=10.2, textColor=colors.HexColor("#1E293B"))
+    foot_st = ParagraphStyle("fc_foot", fontName=font_name, fontSize=6.4, leading=8.4, textColor=colors.HexColor("#64748B"))
+
+    story: list[Any] = []
+
+    # 1. Header Banner (with optional QR code if qrcode package is installed)
+    hdr_left = Paragraph(
+        f"<b>TERENSKA KARTICA PARCELE: {html.escape(p_name)}</b><br/>"
+        f"<font size='8'>Občina: {html.escape(muni)}  ·  Datum: {today_s}</font><br/>"
+        f"<font size='7.6'>D96/TM (EPSG:3794): E = {e_coord:,.1f} m, N = {n_coord:,.1f} m  |  "
+        f"WGS84: φ = {lat:.5f}° N, λ = {lon:.5f}° E</font><br/>"
+        f"<font size='7.2'>Google Maps: {html.escape(gmaps_url)}</font>",
+        title_st,
+    )
+    qr_flowable: Any = None
+    try:
+        import qrcode  # type: ignore[import-untyped]
+
+        qr_img = qrcode.make(gmaps_url)
+        qbuf = io.BytesIO()
+        qr_img.save(qbuf, format="PNG")
+        qbuf.seek(0)
+        qr_flowable = RLImage(qbuf, width=18 * mm, height=18 * mm)
+    except Exception:
+        qr_flowable = Paragraph(f"<b>Navigacija</b><br/>{lat:.5f}<br/>{lon:.5f}", sub_st)
+
+    hdr_tbl = Table([[hdr_left, qr_flowable]], colWidths=[avail_w - 22 * mm, 22 * mm])
+    hdr_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#0F766E")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(hdr_tbl)
+    story.append(Spacer(1, 5))
+
+    # 2. Compact Mini-Map
+    with plt.rc_context({"font.family": "DejaVu Sans"}):
+        fig_mm = _render_field_card_minimap_fig(parcel_record, spatial_bundle)
+        try:
+            story.append(_fig_to_rl_image(fig_mm, width_pt=avail_w * 0.98, dpi=180))
+        finally:
+            plt.close(fig_mm)
+    story.append(Spacer(1, 5))
+
+    # 3. Key Metrics Strip (2-row wrapped table)
+    p3 = parcel_record.get("placement_3d") or {}
+    c3_b = (parcel_record.get("cost_3d") or {}).get("base") or {}
+    sol_st = p3.get("solstice") or {}
+    vw = p3.get("viewshed") or {}
+    drv = parcel_record.get("driveway_route") or {}
+
+    area_s = f"{float(parcel_record.get('total_area_m2', 0)):,.0f} m²".replace(",", ".")
+    usab_s = f"{float(parcel_record.get('usable_area_m2', 0)):,.0f} m²".replace(",", ".")
+    slope_s = f"{parcel_record['mean_slope_deg']:.1f}°" if parcel_record.get("mean_slope_deg") is not None else "Neznano"
+    sol_s = (
+        f"{sol_st['winter_sun_hours']:.1f} h / {sol_st['summer_sun_hours']:.1f} h"
+        if (sol_st.get("winter_sun_hours") is not None and sol_st.get("summer_sun_hours") is not None)
+        else "Neznano"
+    )
+    vw_s = (
+        f"{vw['odprt_razgled_pct']:.0f} % ({vw.get('dominant_vista_sl', '—')})"
+        if vw.get("odprt_razgled_pct") is not None
+        else "Neznano"
+    )
+    opn_s = str(parcel_record.get("permissibility_label_sl") or "Neznano")
+    cost_s = fmt_eur(c3_b.get("total_cost_eur"))
+    drv_s = f"{drv['route_length_m']:.0f} m (maks. {drv['max_slope_pct']:.1f} %)" if drv.get("status") == "ok" else "Neznano"
+
+    story.append(Paragraph("Ključni prostorski in finančni kazalniki", sec_st))
+    m_rows = [
+        [
+            Paragraph("<b>Površina</b>", cell_b_st),
+            Paragraph("<b>Uporabna povr.</b>", cell_b_st),
+            Paragraph("<b>Povp. naklon</b>", cell_b_st),
+            Paragraph("<b>Zimsko / Poletno sonce</b>", cell_b_st),
+        ],
+        [
+            Paragraph(html.escape(area_s), cell_st),
+            Paragraph(html.escape(usab_s), cell_st),
+            Paragraph(html.escape(slope_s), cell_st),
+            Paragraph(html.escape(sol_s), cell_st),
+        ],
+        [
+            Paragraph("<b>Odprt razgled (>150 m)</b>", cell_b_st),
+            Paragraph("<b>Dopustnost OPN</b>", cell_b_st),
+            Paragraph("<b>Dovozna pot (DMR)</b>", cell_b_st),
+            Paragraph("<b>Skupni ocenjeni stroški</b>", cell_b_st),
+        ],
+        [
+            Paragraph(html.escape(vw_s), cell_st),
+            Paragraph(html.escape(opn_s), cell_st),
+            Paragraph(html.escape(drv_s), cell_st),
+            Paragraph(html.escape(cost_s), cell_st),
+        ],
+    ]
+    m_tbl = Table(m_rows, colWidths=[avail_w * 0.25] * 4)
+    m_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F1F5F9")),
+                ("BACKGROUND", (0, 2), (-1, 2), colors.HexColor("#F1F5F9")),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(m_tbl)
+    story.append(Spacer(1, 5))
+
+    # 4. Field Visit Checklist with checkboxes ☐
+    story.append(Paragraph("Seznam za ogled na terenu (označite pri ogledu)", sec_st))
+    chk_left = [
+        "☐ Dostop do javne ceste: širina, preglednost, dejanska služnost v ZK",
+        "☐ Mejaški znaki: vidni mejniki na terenu, ujemanje s katastrom (GURS KN)",
+        "☐ Komunalni priključki: oddaljenost vodovoda, elektrike, kanalizacije, optike",
+        "☐ Sonce in lokalne ovire: visoka drevesa, sosednji zidovi, daljnovodi",
+    ]
+    chk_right = [
+        "☐ Sosednje stavbe in hrup: prometnica, obrt/kmetija, dejanska zasebnost",
+        "☐ Vlažnost in odvodnjavanje: stoječa voda, hudourniki, znaki plazenja",
+        "☐ Vprašanja za prodajalca: lastništvo, plombe/bremena, cena, rok prevzema",
+        "☐ Vprašanja za občino: lokacijska informacija, tekstualni PIP, komunalni prisp.",
+    ]
+    chk_rows = [[Paragraph(html.escape(l_t), chk_st), Paragraph(html.escape(r_t), chk_st)] for l_t, r_t in zip(chk_left, chk_right)]
+    chk_tbl = Table(chk_rows, colWidths=[avail_w * 0.50, avail_w * 0.50])
+    chk_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+                ("LINEBEFORE", (1, 0), (1, -1), 0.4, colors.HexColor("#E2E8F0")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(chk_tbl)
+    story.append(Spacer(1, 6))
+
+    # 5. Lined Handwriting Box: "Zapiski z ogleda"
+    story.append(Paragraph("Zapiski z ogleda (papir / tablica S-Pen)", sec_st))
+
+    class _LinedNotesBox(Flowable):
+        def __init__(self, width: float, height: float, n_lines: int = 7) -> None:
+            super().__init__()
+            self.width = width
+            self.height = height
+            self.n_lines = n_lines
+
+        def draw(self) -> None:
+            c = self.canv
+            c.saveState()
+            c.setStrokeColor(colors.HexColor("#94A3B8"))
+            c.setFillColor(colors.HexColor("#FFFFFF"))
+            c.setLineWidth(0.7)
+            c.roundRect(0, 0, self.width, self.height, 4, stroke=1, fill=1)
+            c.setStrokeColor(colors.HexColor("#CBD5E1"))
+            c.setLineWidth(0.45)
+            step_y = self.height / float(self.n_lines + 1)
+            for i in range(1, self.n_lines + 1):
+                y = self.height - i * step_y
+                c.line(8, y, self.width - 8, y)
+            c.restoreState()
+
+    story.append(_LinedNotesBox(avail_w, 132.0, n_lines=7))
+    story.append(Spacer(1, 5))
+
+    # 6. Compact Disclaimer Footer
+    story.append(Paragraph(f"<b>Omejitev odgovornosti:</b> {html.escape(INFORMATIVE_DISCLAIMER_SL)}", foot_st))
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=margin_x,
+        rightMargin=margin_x,
+        topMargin=11 * mm,
+        bottomMargin=10 * mm,
+        title=f"GeoNaselje 3D — Terenska kartica parcele ({p_name})",
+        author="GeoNaselje 3D",
+    )
+    doc.build(story)
+    pdf_out = buf.getvalue()
+    buf.close()
+    gc.collect()
+    return pdf_out
+
+

@@ -441,6 +441,49 @@ def test_09_driveway_least_cost_and_breakeven() -> None:
     )
 
 
+def test_10_sky_photo_and_field_parcel_card_pdf() -> None:
+    import io
+    import re
+    from PIL import Image
+    import sky_photo as sp
+
+    # 1. Synthetic photo: top 55% blue sky (110, 175, 240), bottom 45% dark green trees (30, 75, 28)
+    h, w = 240, 320
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    split = int(0.55 * h)
+    arr[:split, :, :] = [110, 175, 240]
+    arr[split:, :, :] = [30, 75, 28]
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+
+    sky_res = sp.analyze_sky_photo(buf.getvalue(), sensitivity=0.0, view_azimuth_deg=180.0, photo_mode="horizon")
+    assert 45.0 <= sky_res["open_sky_pct"] <= 65.0, f"Expected ~55% open sky, got {sky_res['open_sky_pct']}%"
+    assert sky_res["overlay_png_bytes"][:4] == b"\x89PNG"
+    assert len(sky_res["azimuth_deg_list"]) == 36
+    fig_sky = sp.build_sky_horizon_profile_figure(sky_res)
+    assert len(fig_sky.data) == 1
+
+    # 2. Strictly 1-page Field Parcel Card PDF with Slovenian diacritics
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    cmp_res = pa.compare_parcels_2d_vs_3d(
+        [{"name": "Parcela Šempeter ČŽŠ", "polygon_d96": box(x0 + 20, y0 + 40, x0 + 52, y0 + 72), "asking_price_eur": 92000.0}],
+        bundle,
+        house_spec=pa.HouseSpec(width_m=12.0, length_m=10.0, setback_m=4.0),
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    rec0 = cmp_res["parcels_ordered_3d"][0]
+    card_pdf = kart.render_field_parcel_card_pdf(rec0, bundle)
+    assert isinstance(card_pdf, (bytes, bytearray)) and card_pdf[:4] == b"%PDF" and len(card_pdf) > 10000
+    # Verify strictly 1 page in ReportLab PDF structure (/Type /Page not followed by 's')
+    n_pages = len(re.findall(rb"/Type\s*/Page\b(?!s)", card_pdf))
+    assert n_pages == 1, f"Field parcel card MUST be strictly 1 page, got {n_pages} pages!"
+    print(
+        f"[PASS] 10. Sky photo ({sky_res['open_sky_pct']:.1f}% open sky, PNG overlay ok) & "
+        f"1-page Field Parcel Card PDF ({len(card_pdf):,} bytes, {n_pages} page) verified."
+    )
+
+
 if __name__ == "__main__":
     tests = [
         test_01_py_compile_all_repo_files,
@@ -452,6 +495,7 @@ if __name__ == "__main__":
         test_07_zero_duplicate_widget_keys_in_app,
         test_08_viewshed_privacy_and_solstice_solar,
         test_09_driveway_least_cost_and_breakeven,
+        test_10_sky_photo_and_field_parcel_card_pdf,
     ]
     failed = 0
     for fn in tests:
