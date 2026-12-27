@@ -17,8 +17,20 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from pyproj import Transformer
+from shapely import make_valid as shapely_make_valid
 from shapely.affinity import rotate as shapely_rotate, translate as shapely_translate
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box, mapping, shape
+from shapely.geometry import (
+    GeometryCollection,
+    LineString,
+    MultiLineString,
+    MultiPolygon,
+    Point,
+    Polygon,
+    box,
+    mapping,
+    shape,
+)
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform, unary_union
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
@@ -245,6 +257,15 @@ class HouseSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _coerce_house_spec(house_spec: HouseSpec | dict[str, Any] | None) -> HouseSpec:
+    """Safely convert a HouseSpec, dict, or None into a sanitized HouseSpec."""
+    if isinstance(house_spec, HouseSpec):
+        return house_spec.sanitized()
+    if isinstance(house_spec, dict):
+        return HouseSpec(**{k: v for k, v in house_spec.items() if k in HouseSpec.__dataclass_fields__}).sanitized()
+    return HouseSpec().sanitized()
 
 
 def normalize_parcel_weights(raw_weights: dict[str, float] | None) -> dict[str, float]:
@@ -533,10 +554,10 @@ def compute_parcel_data_confidence(
 # 5. Spatial Extraction & 3D Identical-House Placement Optimizer (D96/TM)
 # ---------------------------------------------------------------------------
 def _clean_polygon(geom: Any) -> Polygon | MultiPolygon | None:
-    if geom is None or getattr(geom, "is_empty", True):
+    if geom is None or not isinstance(geom, BaseGeometry) or getattr(geom, "is_empty", True):
         return None
     try:
-        g = geom if geom.is_valid else geom.buffer(0)
+        g = geom if geom.is_valid else shapely_make_valid(geom)
         if g is None or g.is_empty:
             return None
         if g.geom_type == "GeometryCollection":
@@ -545,7 +566,7 @@ def _clean_polygon(geom: Any) -> Polygon | MultiPolygon | None:
                 return None
             g = unary_union(polys)
             if not g.is_valid:
-                g = g.buffer(0)
+                g = shapely_make_valid(g)
         if g.geom_type not in ("Polygon", "MultiPolygon") or float(g.area) < 1.0:
             return None
         return g
@@ -602,12 +623,16 @@ def _shape_score_2d(poly: Polygon | MultiPolygon, usable_area_m2: float) -> tupl
 
     try:
         mrr = p_main.minimum_rotated_rectangle
-        coords = list(mrr.exterior.coords)
-        e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
-        e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
-        min_w = min(e1, e2)
-        max_l = max(e1, e2, 1e-6)
-        aspect = min_w / max_l  # 1.0 = square, < 0.25 = very narrow strip
+        if mrr is not None and mrr.geom_type == "Polygon":
+            coords = list(mrr.exterior.coords)
+            e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+            e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+            min_w = min(e1, e2)
+            max_l = max(e1, e2, 1e-6)
+            aspect = min_w / max_l  # 1.0 = square, < 0.25 = very narrow strip
+        else:
+            min_w = math.sqrt(area)
+            aspect = 0.6
     except Exception:
         min_w = math.sqrt(area)
         aspect = 0.6
@@ -692,7 +717,7 @@ def place_house_on_parcel_3d(
     position & rotation fits within ``usable_poly_d96.buffer(-house_spec.setback_m)``, returns
     ``fits=False`` and ``fit_status="Ni mogoče umestiti"`` with the exact reason.
     """
-    hs = house_spec.sanitized()
+    hs = _coerce_house_spec(house_spec)
     if app_mode == "compliant" and is_legally_prohibited:
         return {
             "fits": False,
@@ -1737,18 +1762,26 @@ def _extract_existing_buildings_d96(
                 ep = Polygon([to_d96(pt[0], pt[1]) for pt in eb["polygon"]])
             except Exception:
                 ep = None
-        if ep is None or ep.is_empty:
+        if ep is None or not isinstance(ep, BaseGeometry) or ep.is_empty:
             continue
         if not ep.is_valid:
-            ep = ep.buffer(0)
-        if ep.is_empty or ep.geom_type not in ("Polygon", "MultiPolygon"):
+            ep = shapely_make_valid(ep)
+        if ep is None or ep.is_empty:
             continue
-        if not ep.intersects(search_box):
-            continue
-        if exclude_poly is not None and ep.intersects(exclude_poly) and ep.intersection(exclude_poly).area > 0.5 * ep.area:
+        # Unwrap MultiPolygon / GeometryCollection into single Polygon parts so shadow projection never fails on .exterior
+        poly_parts: list[Polygon] = []
+        if ep.geom_type == "Polygon":
+            poly_parts = [ep]
+        elif ep.geom_type in ("MultiPolygon", "GeometryCollection"):
+            for sub in getattr(ep, "geoms", []):
+                if sub.geom_type == "Polygon" and not sub.is_empty:
+                    poly_parts.append(sub)
+                elif sub.geom_type == "MultiPolygon":
+                    poly_parts.extend([p for p in sub.geoms if p.geom_type == "Polygon" and not p.is_empty])
+        if not poly_parts:
             continue
 
-        h_raw = eb.get("height_m")
+        h_raw = eb.get("height_m") if isinstance(eb, dict) else None
         used_def = False
         if h_raw is not None and np.isfinite(float(h_raw)) and float(h_raw) > 1.5:
             h_val = float(h_raw)
@@ -1756,7 +1789,12 @@ def _extract_existing_buildings_d96(
             h_val = float(default_height_m)
             used_def = True
             any_default_h = True
-        out.append((ep, h_val, used_def))
+        for pp_part in poly_parts:
+            if not pp_part.intersects(search_box):
+                continue
+            if exclude_poly is not None and pp_part.intersects(exclude_poly) and pp_part.intersection(exclude_poly).area > 0.5 * pp_part.area:
+                continue
+            out.append((pp_part, h_val, used_def))
     return out, any_default_h
 
 
@@ -2143,6 +2181,57 @@ def build_solstice_comparison_figure(solstice_res: dict[str, Any], parcel_name: 
 # ---------------------------------------------------------------------------
 # 9. DEM-Based Least-Cost Driveway / Access Route (Dijkstra) & Break-Even
 # ---------------------------------------------------------------------------
+def _normalize_road_lines(raw_roads: Any, to_d96: Any) -> list[LineString]:
+    """Safely extract valid D96/TM LineStrings from LineString, MultiLineString, GeometryCollection, dicts, or None."""
+    if raw_roads is None:
+        return []
+    # Support GeoDataFrame / GeoSeries gracefully
+    if hasattr(raw_roads, "geometry"):
+        items = list(raw_roads.geometry)
+    elif isinstance(raw_roads, (list, tuple)):
+        items = list(raw_roads)
+    else:
+        items = [raw_roads]
+
+    out: list[LineString] = []
+
+    def _collect(g_obj: Any) -> None:
+        if g_obj is None or not isinstance(g_obj, BaseGeometry) or g_obj.is_empty:
+            return
+        if not g_obj.is_valid:
+            try:
+                g_obj = shapely_make_valid(g_obj)
+            except Exception:
+                return
+        if g_obj is None or g_obj.is_empty:
+            return
+        if g_obj.geom_type == "LineString":
+            out.append(g_obj)
+        elif g_obj.geom_type in ("MultiLineString", "GeometryCollection"):
+            for sub in getattr(g_obj, "geoms", []):
+                _collect(sub)
+
+    for item in items:
+        if item is None:
+            continue
+        g = item.get("geom_d96", item.get("geometry", item)) if isinstance(item, dict) else item
+        if isinstance(g, dict):
+            try:
+                g = shape(g)
+            except Exception:
+                continue
+        if not isinstance(g, BaseGeometry) or g.is_empty:
+            continue
+        try:
+            b = g.bounds
+            if len(b) == 4 and abs(b[0]) <= 180.0 and abs(b[1]) <= 90.0 and abs(b[2]) <= 180.0 and abs(b[3]) <= 90.0:
+                g = shapely_transform(to_d96, g)
+            _collect(g)
+        except Exception:
+            continue
+    return out
+
+
 def _find_nearest_osm_road_point_d96(
     target_pt: Point,
     spatial_bundle: dict[str, Any],
@@ -2165,22 +2254,13 @@ def _find_nearest_osm_road_point_d96(
 
     if raw_roads:
         to_d96 = Transformer.from_crs(EPSG_WGS84, EPSG_D96TM, always_xy=True).transform
-        for item in raw_roads:
-            g = item.get("geom_d96", item.get("geometry", item)) if isinstance(item, dict) else item
-            if isinstance(g, dict):
-                try:
-                    g = shape(g)
-                except Exception:
-                    continue
-            if g is None or getattr(g, "is_empty", True):
-                continue
+        clean_lines = _normalize_road_lines(raw_roads, to_d96)
+        for line in clean_lines:
             try:
-                if abs(g.bounds[0]) <= 180.0 and abs(g.bounds[1]) <= 90.0:
-                    g = shapely_transform(to_d96, g)
-                d = float(target_pt.distance(g))
+                d = float(target_pt.distance(line))
                 if d < best_d:
                     best_d = d
-                    best_pt = nearest_points(target_pt, g)[1]
+                    best_pt = nearest_points(target_pt, line)[1]
             except Exception:
                 continue
         return best_pt

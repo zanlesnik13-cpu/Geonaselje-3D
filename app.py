@@ -48,6 +48,15 @@ from kartografija import (
     get_elaborat_pdf_filename,
     render_field_parcel_card_pdf,
 )
+from kataster_parcele import (
+    PARCEL_LEGAL_STATUS_SL,
+    ParcelSearchRequirements,
+    analyze_cadastral_parcels,
+    fetch_gurs_cadastral_parcels,
+    filter_parcels_by_ko_and_number,
+    load_uploaded_cadastral_parcels,
+    select_parcel_by_click,
+)
 from sky_photo import (
     analyze_sky_photo,
     build_sky_horizon_profile_figure,
@@ -531,6 +540,13 @@ def _init_session_state() -> None:
         "pa_preset_key": "uravnotezena_izbira",
         "pa_last_result": None,
         "pa_unit_assumptions": dict(DEFAULT_UNIT_COST_ASSUMPTIONS),
+        # Cadastral Parcels (GURS KN / Uploaded real parcels — Modes A & B)
+        "kp_search_mode": "mode_a",
+        "kp_loaded_gdf": None,
+        "kp_source_label": "",
+        "kp_fetch_warning": "",
+        "kp_analysis_res": None,
+        "kp_bundle_id": None,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -565,6 +581,7 @@ def _clear_mode_dependent_caches() -> None:
     st.session_state["selected_candidate_site"] = None
     st.session_state["overlay_cache"] = {}
     st.session_state["pa_last_result"] = None
+    st.session_state["kp_analysis_res"] = None
 
 
 def _switch_app_mode(new_mode: str) -> None:
@@ -4114,6 +4131,298 @@ def _pa_style_comparison_table(df_display: pd.DataFrame, raw_df: pd.DataFrame) -
     return df_display.style.apply(lambda _: styles, axis=None)
 
 
+def _render_cadastral_parcel_finder_panel(
+    bundle: dict[str, Any],
+    mcda_res: dict[str, Any] | None,
+    parcels_list: list[dict[str, Any]],
+    cur_mode: str,
+    cur_typo: str,
+) -> None:
+    """Real Cadastral Parcels (GURS KN / GPKG / GeoJSON / SHP): Mode A (Auto Search) & Mode B (Targeted Selection)."""
+    from pyproj import Transformer as _TfKp
+    from shapely.geometry import mapping as _kp_mapping
+    from shapely.ops import transform as _kp_transform
+
+    cur_bid = st.session_state.get("bundle_id")
+    if st.session_state.get("kp_bundle_id") != cur_bid:
+        st.session_state["kp_loaded_gdf"] = None
+        st.session_state["kp_source_label"] = ""
+        st.session_state["kp_fetch_warning"] = ""
+        st.session_state["kp_analysis_res"] = None
+        st.session_state["kp_bundle_id"] = cur_bid
+
+    with st.expander("🏛️ Dejanske katastrske parcele (GURS KN / uvoz) — Način A (iskanje) in Način B (izbor)", expanded=True):
+        sm_opts = ["mode_a", "mode_b"]
+        cur_sm = str(st.session_state.get("kp_search_mode", "mode_a"))
+        if cur_sm not in sm_opts:
+            cur_sm = "mode_a"
+        sel_sm = st.pills(
+            "Način iskanja katastrskih parcel",
+            options=sm_opts,
+            default=cur_sm,
+            format_func=lambda m: (
+                "🔍 Način A: Nimam še izbrane parcele (samodejno iskanje)"
+                if m == "mode_a"
+                else "📍 Način B: Že imam izbrano parcelo (klik / K.O. + št. / uvoz)"
+            ),
+            key="kp_search_mode_pills",
+        ) or cur_sm
+        st.session_state["kp_search_mode"] = sel_sm
+
+        # Source loader row: Official GURS KN WFS/OGC OR Manual File Upload (NEVER synthetic!)
+        lc1, lc2 = st.columns([1.2, 1.4])
+        with lc1:
+            if st.button("🏛️ Naloži dejanske parcele GURS KN (WFS / OGC)", type="primary", use_container_width=True, key="kp_btn_fetch_gurs"):
+                mg = bundle["master_grid"]
+                bb = mg.get("bbox_3794")
+                if bb:
+                    with st.spinner("Pridobivam uradne vektorske parcele GURS Katastra nepremičnin v D96/TM …"):
+                        f_res = fetch_gurs_cadastral_parcels(bb, max_features=350)
+                    if f_res["status"] == "ok" and not f_res["gdf"].empty:
+                        st.session_state["kp_loaded_gdf"] = f_res["gdf"]
+                        st.session_state["kp_source_label"] = f_res["source_label"]
+                        st.session_state["kp_fetch_warning"] = ""
+                        st.session_state["kp_analysis_res"] = None
+                    else:
+                        st.session_state["kp_loaded_gdf"] = None
+                        st.session_state["kp_source_label"] = ""
+                        st.session_state["kp_fetch_warning"] = f_res["warning_sl"]
+        with lc2:
+            up_kp = st.file_uploader(
+                "Ali ročno naložite dejanske parcele (.gpkg, .geojson, .zip SHP)",
+                type=["gpkg", "geojson", "json", "zip"],
+                key="kp_file_uploader",
+                label_visibility="collapsed",
+            )
+            if up_kp is not None and st.button("📥 Naloži uvožene katastrske parcele", use_container_width=True, key="kp_btn_load_upload"):
+                u_res = load_uploaded_cadastral_parcels(up_kp.getvalue(), up_kp.name)
+                if u_res["status"] == "ok":
+                    st.session_state["kp_loaded_gdf"] = u_res["gdf"]
+                    st.session_state["kp_source_label"] = u_res["source_label"]
+                    st.session_state["kp_fetch_warning"] = ""
+                    st.session_state["kp_analysis_res"] = None
+                else:
+                    st.session_state["kp_fetch_warning"] = u_res["warning_sl"]
+
+        if st.session_state.get("kp_fetch_warning"):
+            st.warning(f"⚠️ {st.session_state['kp_fetch_warning']}")
+
+        kp_gdf = st.session_state.get("kp_loaded_gdf")
+        if kp_gdf is not None and not kp_gdf.empty:
+            st.success(f"✅ Naloženih **{len(kp_gdf)}** dejanskih katastrskih parcel ({st.session_state.get('kp_source_label', 'D96/TM')}).")
+        else:
+            st.caption("Kliknite zgornji gumb za pridobitev dejanskih parcel GURS KN ali naložite izvoz parcel iz eProstora (GPKG/GeoJSON/SHP ZIP).")
+
+        # User Requirements Controls (shared by Mode A & Mode B)
+        with st.expander("⚙️ Zahteve uporabnika (površina, naklon, osončenost, hiša, vrt, proračun)", expanded=(sel_sm == "mode_a")):
+            rq1, rq2, rq3, rq4 = st.columns(4)
+            with rq1:
+                req_purpose = st.selectbox(
+                    "Namen gradnje",
+                    options=["enostanovanjska_hisa", "stanovanjsko_naselje"],
+                    format_func=lambda p: "Enostanovanjska hiša" if p == "enostanovanjska_hisa" else "Stanovanjsko naselje",
+                    key="kp_req_purpose",
+                )
+                req_min_a = st.number_input("Min. površina parcele [m²]", min_value=100.0, max_value=20000.0, value=400.0, step=50.0, key="kp_req_min_a")
+                req_max_a = st.number_input("Maks. površina parcele [m²]", min_value=200.0, max_value=100000.0, value=5000.0, step=100.0, key="kp_req_max_a")
+            with rq2:
+                req_min_u = st.number_input("Min. uporabna površina [m²]", min_value=100.0, max_value=20000.0, value=300.0, step=50.0, key="kp_req_min_u")
+                req_max_sl = st.number_input("Maks. naklon terena [°]", min_value=2.0, max_value=35.0, value=16.0, step=1.0, key="kp_req_max_sl")
+                req_min_sol = st.number_input("Min. osončenost [0–100]", min_value=0.0, max_value=100.0, value=45.0, step=5.0, key="kp_req_min_sol")
+            with rq3:
+                req_max_rd = st.number_input("Maks. oddaljenost ceste [m]", min_value=20.0, max_value=3000.0, value=250.0, step=25.0, key="kp_req_max_rd")
+                req_max_sv = st.number_input("Maks. oddaljenost storitev [m]", min_value=100.0, max_value=10000.0, value=2500.0, step=100.0, key="kp_req_max_sv")
+                req_min_g = st.number_input("Min. površina vrta [m²]", min_value=0.0, max_value=5000.0, value=150.0, step=25.0, key="kp_req_min_g")
+            with rq4:
+                req_hw = st.number_input("Želena širina hiše [m]", min_value=5.0, max_value=30.0, value=12.0, step=0.5, key="kp_req_hw")
+                req_hl = st.number_input("Želena dolžina hiše [m]", min_value=5.0, max_value=30.0, value=10.0, step=0.5, key="kp_req_hl")
+                req_bud = st.number_input("Maks. proračun [€] (0 = brez omejitve)", min_value=0.0, max_value=5000000.0, value=0.0, step=10000.0, key="kp_req_bud")
+            rq5, rq6 = st.columns(2)
+            with rq5:
+                req_fl = st.selectbox("Število etaž", options=[1, 2, 3], index=1, key="kp_req_fl")
+            with rq6:
+                req_sb = st.number_input("Min. odmiki od mej [m]", min_value=1.5, max_value=10.0, value=4.0, step=0.5, key="kp_req_sb")
+
+            reqs_obj = ParcelSearchRequirements(
+                building_purpose=str(req_purpose),
+                min_area_m2=float(req_min_a),
+                max_area_m2=float(req_max_a),
+                min_usable_area_m2=float(req_min_u),
+                max_slope_deg=float(req_max_sl),
+                min_solar_index=float(req_min_sol),
+                max_road_dist_m=float(req_max_rd),
+                max_services_dist_m=float(req_max_sv),
+                house_width_m=float(req_hw),
+                house_length_m=float(req_hl),
+                house_floors=int(req_fl),
+                min_setback_m=float(req_sb),
+                min_garden_m2=float(req_min_g),
+                max_budget_eur=float(req_bud) if req_bud > 0 else None,
+            )
+
+        if kp_gdf is None or kp_gdf.empty:
+            return
+
+        # MODE A: Automatic search & OPN compliance ranking across loaded real cadastral parcels
+        if sel_sm == "mode_a":
+            if st.button("🔎 Analiziraj in razvrsti vse naložene katastrske parcele (D96/TM + OPN)", type="primary", use_container_width=True, key="kp_btn_run_mode_a"):
+                with st.spinner("Izvajam consko prostorsko analizo, OPN dopustnost in preveritev zahtev …"):
+                    st.session_state["kp_analysis_res"] = analyze_cadastral_parcels(
+                        kp_gdf,
+                        bundle,
+                        mcda_result=mcda_res,
+                        requirements=reqs_obj,
+                        app_mode=cur_mode,
+                        building_typology=cur_typo,
+                        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                    )
+
+            kp_res = st.session_state.get("kp_analysis_res")
+            if kp_res is not None:
+                cts = kp_res["counts_by_status"]
+                km1, km2, km3, km4 = st.columns(4)
+                with km1:
+                    st.metric("🟢 ZELENA (ustrezne)", cts.get("ZELENA", 0))
+                with km2:
+                    st.metric("🟡 RUMENA (pogojne)", cts.get("RUMENA", 0))
+                with km3:
+                    st.metric("🔴 RDEČA (izključene)", cts.get("RDEČA", 0))
+                with km4:
+                    st.metric("⚪ SIVA (premalo pod.)", cts.get("SIVA", 0))
+
+                if kp_res.get("missing_regimes_sl"):
+                    st.caption("⚠️ Manjkajoči uradni varstveni sloji (NE pomenijo odsotnosti omejitev): " + ", ".join(kp_res["missing_regimes_sl"]))
+
+                st.dataframe(kp_res["summary_df"], use_container_width=True, hide_index=True)
+
+                recs_to_add = kp_res["recommended_records"][:3] or kp_res["recommended_relaxed_records"][:3]
+                if recs_to_add:
+                    if st.button(
+                        f"➕ Prenesi Top {len(recs_to_add)} priporočenih parcel v 2D-vs-3D primerjavo spodaj",
+                        type="primary",
+                        key="kp_btn_send_top3",
+                    ):
+                        parcels_list.clear()
+                        for r_add in recs_to_add:
+                            parcels_list.append(
+                                {
+                                    "id": uuid.uuid4().hex[:8],
+                                    "name": r_add["name"],
+                                    "source": "gurs_kn",
+                                    "polygon_d96": r_add["polygon_d96"],
+                                    "asking_price_eur": r_add.get("asking_price_eur"),
+                                    "price_per_m2_eur": None,
+                                    "price_mode": "total",
+                                    "manual_road_distance_m": None,
+                                    "manual_driveway_eur": None,
+                                    "manual_utilities_eur": None,
+                                }
+                            )
+                        st.session_state["pa_last_result"] = None
+                        st.rerun()
+                elif cur_mode == "compliant":
+                    st.warning("V Načinu 1 nobena izmed naloženih parcel ni v kategoriji ZELENA — preverite stolpec Status OPN ali preklopite na Način 2 za raziskovalni pregled.")
+
+        # MODE B: Select concrete parcel(s) by K.O. + parcel number OR clicking on map
+        else:
+            b1, b2 = st.columns([1.0, 1.2])
+            with b1:
+                st.markdown("**Iskanje po K.O. in parcelni številki**")
+                ko_q = st.text_input("Katastrska občina (ime ali šifra K.O.)", value="", key="kp_ko_query")
+                pn_q = st.text_input("Parcelna številka (npr. 123/4)", value="", key="kp_pn_query")
+                filt_gdf = filter_parcels_by_ko_and_number(kp_gdf, ko_query=ko_q, parcel_number_query=pn_q)
+                if filt_gdf is not None and not filt_gdf.empty:
+                    opts_b = [
+                        f"Parc. {r['parcel_number']} · K.O. {r['ko_name']} ({r['area_m2']:,.0f} m²)"
+                        for _, r in filt_gdf.head(60).iterrows()
+                    ]
+                    sel_b_lbl = st.selectbox("Najdene parcele", options=opts_b, key="kp_modeb_sel")
+                    if st.button("➕ Dodaj izbrano parcelo v primerjavo", type="primary", use_container_width=True, key="kp_btn_add_ko_parcel"):
+                        r_chosen = filt_gdf.iloc[opts_b.index(sel_b_lbl)]
+                        parcels_list.append(
+                            {
+                                "id": uuid.uuid4().hex[:8],
+                                "name": f"Parc. {r_chosen['parcel_number']} (K.O. {r_chosen['ko_name']})" if r_chosen["ko_name"] != "Ni podatka" else f"Parc. {r_chosen['parcel_number']}",
+                                "source": "gurs_kn",
+                                "polygon_d96": r_chosen.geometry,
+                                "asking_price_eur": r_chosen.get("asking_price_eur"),
+                                "price_per_m2_eur": None,
+                                "price_mode": "total",
+                                "manual_road_distance_m": None,
+                                "manual_driveway_eur": None,
+                                "manual_utilities_eur": None,
+                            }
+                        )
+                        st.session_state["pa_last_result"] = None
+                        st.rerun()
+                else:
+                    st.caption("Ni ujemajočih parcel za ta filter.")
+
+            with b2:
+                st.markdown("**Kliknite na parcelo na karti za dodajanje**")
+                to_wgs_kp = _TfKp.from_crs("EPSG:3794", "EPSG:4326", always_xy=True).transform
+                mg_kp = bundle["master_grid"]
+                km = folium.Map(location=[float(mg_kp["center_lat"]), float(mg_kp["center_lon"])], zoom_start=16, tiles=None, control_scale=True)
+                folium.TileLayer(
+                    tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                    attr="Esri World Imagery",
+                    name="🛰️ Satelitska podlaga",
+                    max_zoom=19,
+                    show=True,
+                ).add_to(km)
+                folium.WmsTileLayer(
+                    url=GURS_WMS_ENDPOINT,
+                    layers=GURS_KN_LAYERS,
+                    fmt="image/png",
+                    transparent=True,
+                    version="1.1.1",
+                    attr="© GURS — Kataster nepremičnin",
+                    name="📐 GURS Kataster nepremičnin",
+                    overlay=True,
+                    control=True,
+                    show=True,
+                ).add_to(km)
+                kp_bounds: list[list[float]] = []
+                for _, rk_row in kp_gdf.head(80).iterrows():
+                    try:
+                        gw = _kp_transform(to_wgs_kp, rk_row.geometry)
+                        minx, miny, maxx, maxy = gw.bounds
+                        kp_bounds.extend([[miny, minx], [maxy, maxx]])
+                        folium.GeoJson(
+                            {"type": "Feature", "geometry": _kp_mapping(gw), "properties": {"p": str(rk_row["parcel_number"])}},
+                            tooltip=f"Parc. {rk_row['parcel_number']} ({rk_row['area_m2']:,.0f} m²)",
+                            style_function=lambda _f: {"color": "#0EA5E9", "weight": 1.8, "fillColor": "#38BDF8", "fillOpacity": 0.14},
+                        ).add_to(km)
+                    except Exception:
+                        continue
+                if kp_bounds:
+                    km.fit_bounds(kp_bounds, padding=(20, 20))
+                folium.LayerControl(collapsed=True).add_to(km)
+                click_out = st_folium(km, height=280, use_container_width=True, returned_objects=["last_clicked"], key="kp_modeb_click_map")
+                lc_pt = (click_out or {}).get("last_clicked")
+                if isinstance(lc_pt, dict) and lc_pt.get("lat") is not None and lc_pt.get("lng") is not None:
+                    hit_p = select_parcel_by_click(kp_gdf, float(lc_pt["lat"]), float(lc_pt["lng"]))
+                    if hit_p is not None:
+                        st.caption(f"Izbrana s klikom: **Parc. {hit_p['parcel_number']}** (K.O. {hit_p['ko_name']}, {hit_p['area_m2']:,.0f} m²)")
+                        if st.button("➕ Dodaj kliknjeno parcelo", type="primary", key="kp_btn_add_clicked"):
+                            parcels_list.append(
+                                {
+                                    "id": uuid.uuid4().hex[:8],
+                                    "name": f"Parc. {hit_p['parcel_number']} (K.O. {hit_p['ko_name']})" if hit_p["ko_name"] != "Ni podatka" else f"Parc. {hit_p['parcel_number']}",
+                                    "source": "gurs_kn",
+                                    "polygon_d96": hit_p["geometry"],
+                                    "asking_price_eur": hit_p.get("asking_price_eur"),
+                                    "price_per_m2_eur": None,
+                                    "price_mode": "total",
+                                    "manual_road_distance_m": None,
+                                    "manual_driveway_eur": None,
+                                    "manual_utilities_eur": None,
+                                }
+                            )
+                            st.session_state["pa_last_result"] = None
+                            st.rerun()
+
+
 @st.fragment
 def _render_parcel_comparison_studio(
     bundle: dict[str, Any],
@@ -4193,6 +4502,8 @@ def _render_parcel_comparison_studio(
         """,
         unsafe_allow_html=True,
     )
+
+    _render_cadastral_parcel_finder_panel(bundle, mcda_res, parcels_list, cur_mode, cur_typo)
 
     with st.expander(f"📍 1. Izbor in dodajanje parcel za primerjavo (trenutno: {len(parcels_list)})", expanded=(len(parcels_list) < 2)):
         src_tabs = st.tabs(

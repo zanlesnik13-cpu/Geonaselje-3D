@@ -1955,16 +1955,62 @@ def _collect_vector_constraint_geoms(
     prohib_reasons: list[str] = []
     cond_reasons: list[str] = []
 
+    from shapely.geometry.base import BaseGeometry
+    from shapely.ops import transform as shp_transform
+
+    def _ensure_d96_geom(geom: Any) -> BaseGeometry | None:
+        if geom is None or not isinstance(geom, BaseGeometry) or geom.is_empty:
+            return None
+        try:
+            if not geom.is_valid:
+                geom = make_valid(geom)
+            if geom.is_empty:
+                return None
+            minx, miny, maxx, maxy = geom.bounds
+            if -180.0 <= minx <= 180.0 and -90.0 <= miny <= 90.0 and -180.0 <= maxx <= 180.0 and -90.0 <= maxy <= 90.0:
+                geom = shp_transform(to_d96, geom)
+            return geom if not geom.is_empty else None
+        except Exception:
+            return None
+
+    def _iter_line_parts(geom: BaseGeometry | None) -> list[LineString]:
+        out: list[LineString] = []
+        if geom is None or geom.is_empty:
+            return out
+        gt = getattr(geom, "geom_type", "")
+        if gt == "LineString":
+            out.append(geom)
+        elif gt in ("MultiLineString", "GeometryCollection"):
+            for sub in getattr(geom, "geoms", []):
+                out.extend(_iter_line_parts(sub))
+        return out
+
     # 1. Existing buildings — prefer exact OSM vector footprints over raster pixels
-    osm_bldgs = vectors.get("buildings") or []
+    raw_bldgs = vectors.get("buildings")
+    if isinstance(raw_bldgs, gpd.GeoDataFrame):
+        osm_bldgs = list(raw_bldgs.geometry)
+    elif isinstance(raw_bldgs, (list, tuple)):
+        osm_bldgs = list(raw_bldgs)
+    else:
+        osm_bldgs = []
     vec_bldg_hits: list[Any] = []
     for b in osm_bldgs:
-        ring = b.get("polygon_wgs84")
-        if not ring or len(ring) < 3:
+        if b is None:
             continue
+        bp = None
         try:
-            bp = Polygon([to_d96(float(pt[0]), float(pt[1])) for pt in ring])
-            bp = _clean_polygonal(bp)
+            if isinstance(b, BaseGeometry):
+                bp = _clean_polygonal(_ensure_d96_geom(b))
+            elif isinstance(b, dict):
+                if isinstance(b.get("geometry"), BaseGeometry):
+                    bp = _clean_polygonal(_ensure_d96_geom(b["geometry"]))
+                else:
+                    ring = b.get("polygon_wgs84") or b.get("polygon_d96")
+                    if ring and len(ring) >= 3:
+                        if b.get("polygon_d96") and not b.get("polygon_wgs84"):
+                            bp = _clean_polygonal(Polygon([(float(pt[0]), float(pt[1])) for pt in ring]))
+                        else:
+                            bp = _clean_polygonal(Polygon([to_d96(float(pt[0]), float(pt[1])) for pt in ring]))
             if bp is not None and bp.intersects(user_poly_d96):
                 vec_bldg_hits.append(bp.buffer(0.5))
         except Exception:
@@ -2000,26 +2046,52 @@ def _collect_vector_constraint_geoms(
         "rail": (4.0, 15.0),
         "railway": (4.0, 15.0),
     }
-    osm_roads = vectors.get("roads") or []
+    raw_roads = vectors.get("roads")
+    if isinstance(raw_roads, gpd.GeoDataFrame):
+        osm_roads = [
+            {
+                "geometry": geom,
+                "highway": row.get("highway") if hasattr(row, "get") else None,
+                "railway": row.get("railway") if hasattr(row, "get") else None,
+            }
+            for (_, row), geom in zip(raw_roads.iterrows(), raw_roads.geometry)
+        ]
+    elif isinstance(raw_roads, (list, tuple)):
+        osm_roads = list(raw_roads)
+    else:
+        osm_roads = []
     vec_cw_hits: list[Any] = []
     vec_corr_hits: list[Any] = []
     for rd in osm_roads:
-        coords = rd.get("coords_wgs84") or rd.get("coords") or []
-        if len(coords) < 2:
+        if rd is None:
             continue
         try:
-            pts_d96 = [to_d96(float(pt[0]), float(pt[1])) for pt in coords]
-            ls = LineString(pts_d96)
-            if ls.is_empty or not ls.intersects(search_box):
-                continue
-            hw = str(rd.get("highway") or rd.get("railway") or "residential").lower()
+            hw = "residential"
+            line_parts: list[LineString] = []
+            if isinstance(rd, BaseGeometry):
+                line_parts = _iter_line_parts(_ensure_d96_geom(rd))
+            elif isinstance(rd, dict):
+                hw = str(rd.get("highway") or rd.get("railway") or "residential").lower()
+                if isinstance(rd.get("geometry"), BaseGeometry):
+                    line_parts = _iter_line_parts(_ensure_d96_geom(rd["geometry"]))
+                else:
+                    coords_d96 = rd.get("coords_d96")
+                    coords_wgs = rd.get("coords_wgs84") or rd.get("coords")
+                    if coords_d96 and len(coords_d96) >= 2:
+                        line_parts = [LineString([(float(pt[0]), float(pt[1])) for pt in coords_d96])]
+                    elif coords_wgs and len(coords_wgs) >= 2:
+                        pts_d96 = [to_d96(float(pt[0]), float(pt[1])) for pt in coords_wgs]
+                        line_parts = [LineString(pts_d96)]
             cw_w, cor_w = _corr_widths.get(hw, (3.0, 5.0))
-            cw_g = ls.buffer(cw_w)
-            if cw_g.intersects(user_poly_d96):
-                vec_cw_hits.append(cw_g)
-            cor_g = ls.buffer(cor_w)
-            if cor_g.intersects(user_poly_d96):
-                vec_corr_hits.append(cor_g)
+            for ls in line_parts:
+                if ls.is_empty or not ls.intersects(search_box):
+                    continue
+                cw_g = ls.buffer(cw_w)
+                if cw_g.intersects(user_poly_d96):
+                    vec_cw_hits.append(cw_g)
+                cor_g = ls.buffer(cor_w)
+                if cor_g.intersects(user_poly_d96):
+                    vec_corr_hits.append(cor_g)
         except Exception:
             continue
     if vec_cw_hits:

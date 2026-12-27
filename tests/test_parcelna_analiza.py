@@ -484,6 +484,97 @@ def test_10_sky_photo_and_field_parcel_card_pdf() -> None:
     )
 
 
+def test_11_attribute_error_fixes_and_kataster_parcele() -> None:
+    import json
+    from shapely.geometry import GeometryCollection, LineString, MultiLineString, MultiPolygon, Point, mapping
+    import kataster_parcele as kp
+
+    bundle, opn_gdf, x0, y0 = _make_synthetic_bundle()
+    # Set resolution_m=20.0 on a copy to test coarse raster warning on small parcel
+    b_test = dict(bundle)
+    b_test["vectors"] = dict(bundle["vectors"])
+
+    # 1. Road geometry AttributeError stress test: LineString + MultiLineString + GeometryCollection + None + dict
+    b_test["vectors"]["roads"] = [
+        None,
+        {"geometry": None},
+        LineString([(x0 + 15.0, y0 + 20.0), (x0 + 15.0, y0 + 100.0)]),
+        MultiLineString([[(x0 + 10.0, y0 + 10.0), (x0 + 10.0, y0 + 50.0)], [(x0 + 12.0, y0 + 60.0), (x0 + 12.0, y0 + 90.0)]]),
+        GeometryCollection([Point(x0 + 5.0, y0 + 5.0), LineString([(x0 + 18.0, y0 + 30.0), (x0 + 18.0, y0 + 80.0)])]),
+    ]
+    drv = pa.compute_driveway_route((x0 + 45.0, y0 + 55.0), b_test)
+    assert drv["status"] == "ok" and drv["route_length_m"] is not None
+
+    # MultiPolygon existing building in compute_solstice_sun_hours (must NOT raise AttributeError on .exterior)
+    mp_bldg = MultiPolygon([box(x0 + 30, y0 + 20, x0 + 38, y0 + 28), box(x0 + 40, y0 + 20, x0 + 48, y0 + 28)])
+    b_test["vectors"]["buildings"] = [{"poly_d96": mp_bldg, "height_m": 10.0}]
+    sol_mp = pa.compute_solstice_sun_hours(box(x0 + 34, y0 + 40, x0 + 46, y0 + 50), 300.5, b_test)
+    assert sol_mp["summer_sun_hours"] > sol_mp["winter_sun_hours"]
+
+    # 2. Synthetic GeoJSON of real-style Slovenian parcels (compliant, small, partial SS/K1, prohibited K1)
+    feats = [
+        {
+            "type": "Feature",
+            "properties": {"PARC_ST": "101/1", "KO_IME": "Šempeter", "KO_ID": "2310"},
+            "geometry": mapping(box(x0 + 20, y0 + 40, x0 + 50, y0 + 70)),  # 900 m², full SS -> ZELENA
+        },
+        {
+            "type": "Feature",
+            "properties": {"PARC_ST": "102/2", "KO_IME": "Šempeter", "KO_ID": "2310"},
+            "geometry": mapping(box(x0 + 60, y0 + 40, x0 + 68, y0 + 48)),  # 64 m² -> small, triggers raster warning!
+        },
+        {
+            "type": "Feature",
+            "properties": {"PARC_ST": "103/3", "KO_IME": "Vrtojba", "KO_ID": "2311"},
+            "geometry": mapping(box(x0 + 340, y0 + 40, x0 + 380, y0 + 70)),  # 1200 m² half SS (340..360), half K1 (360..380) -> partial!
+        },
+        {
+            "type": "Feature",
+            "properties": {"PARC_ST": "104/4", "KO_IME": "Črniče", "KO_ID": "2312"},
+            "geometry": mapping(box(x0 + 385, y0 + 40, x0 + 415, y0 + 70)),  # 900 m² full K1 -> RDEČA
+        },
+    ]
+    gj_bytes = json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False).encode("utf-8")
+    loaded = kp.load_uploaded_cadastral_parcels(gj_bytes, "parcele_test.geojson")
+    assert loaded["status"] == "ok" and loaded["count"] == 4
+
+    # Mode B lookup helpers
+    filt = kp.filter_parcels_by_ko_and_number(loaded["gdf"], ko_query="Šempeter", parcel_number_query="101")
+    assert len(filt) == 1 and filt.iloc[0]["parcel_number"] == "101/1"
+
+    # Full zonal + OPN compliance analysis (Mode 1)
+    an = kp.analyze_cadastral_parcels(
+        loaded["gdf"],
+        b_test,
+        requirements=kp.ParcelSearchRequirements(min_area_m2=400.0, min_usable_area_m2=300.0),
+        app_mode="compliant",
+        building_typology="A",
+        opn_gdf=opn_gdf,
+    )
+    by_p = {r["parcel_number"]: r for r in an["records"]}
+    assert by_p["101/1"]["legal_class"] == "ZELENA"
+    assert by_p["104/4"]["legal_class"] == "RDEČA"
+    assert by_p["103/3"]["is_partial_usable"] is True and 40.0 <= by_p["103/3"]["buildable_share_pct"] <= 60.0
+    assert by_p["102/2"]["raster_res_warning_sl"] != "", "Small parcel must emit coarse raster resolution warning!"
+    assert all(r["legal_class"] == "ZELENA" for r in an["recommended_records"])
+    assert "104/4" not in [r["parcel_number"] for r in an["recommended_records"]]
+
+    # Missing OPN -> SIVA in Mode 1 (never treated as absence of restriction!)
+    import opn_primerjava as _op_mod
+    b_no_opn = dict(b_test)
+    b_no_opn["vectors"] = dict(b_test["vectors"])
+    b_no_opn["vectors"]["opn_gdf"] = None
+    _orig_gh = _op_mod.fetch_github_release_opn_path
+    try:
+        _op_mod.fetch_github_release_opn_path = lambda *a, **kw: None
+        an_siva = kp.analyze_cadastral_parcels(loaded["gdf"].head(1), b_no_opn, app_mode="compliant", opn_gdf=None)
+    finally:
+        _op_mod.fetch_github_release_opn_path = _orig_gh
+    assert an_siva["records"][0]["legal_class"] == "SIVA", f"Expected SIVA, got {an_siva['records'][0]['legal_class']}"
+    assert len(an_siva["recommended_records"]) == 0
+    print("[PASS] 11. Road/MultiPolygon AttributeError fixes & kataster_parcele (upload, zonal stats, partial, raster warning, ZELENA/RDEČA/SIVA) verified.")
+
+
 if __name__ == "__main__":
     tests = [
         test_01_py_compile_all_repo_files,
@@ -496,6 +587,7 @@ if __name__ == "__main__":
         test_08_viewshed_privacy_and_solstice_solar,
         test_09_driveway_least_cost_and_breakeven,
         test_10_sky_photo_and_field_parcel_card_pdf,
+        test_11_attribute_error_fixes_and_kataster_parcele,
     ]
     failed = 0
     for fn in tests:
