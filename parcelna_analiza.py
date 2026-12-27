@@ -1298,21 +1298,52 @@ def compare_parcels_2d_vs_3d(
             }
         )
 
-    # 6. Compute relative cost criterion scores across all parcels (using total cost if known, else prep cost)
-    def _cost_metric(c_obj: dict[str, Any]) -> float | None:
+    # 6. Compute relative cost criterion scores across all parcels.
+    # CRITICAL: Never treat an unknown purchase price (None) as 0 €!
+    # If >= 2 parcels have a known purchase price, compare total_cost_eur ONLY among those parcels
+    # (parcels with unknown purchase price are excluded from total purchase cost comparison and get neutral 50.0).
+    # Otherwise, compare strictly on site-preparation cost (prep_cost_eur) so comparison stays apples-to-apples.
+    def _known_total(c_obj: dict[str, Any]) -> float | None:
         b = c_obj["base"]
-        if b["total_cost_eur"] is not None:
+        if b.get("purchase_price_eur") is not None and b.get("total_cost_eur") is not None:
             return float(b["total_cost_eur"])
-        if b["prep_cost_eur"] is not None and float(b["prep_cost_eur"]) > 0:
+        return None
+
+    def _known_prep(c_obj: dict[str, Any]) -> float | None:
+        b = c_obj["base"]
+        if b.get("prep_cost_eur") is not None and float(b["prep_cost_eur"]) > 0:
             return float(b["prep_cost_eur"])
         return None
 
-    cost_sc_2d = _normalize_relative_cost_scores([_cost_metric(r["cost_2d"]) for r in records])
-    cost_sc_3d = _normalize_relative_cost_scores([_cost_metric(r["cost_3d"]) for r in records])
+    totals_2d = [_known_total(r["cost_2d"]) for r in records]
+    totals_3d = [_known_total(r["cost_3d"]) for r in records]
+    priced_count = sum(1 for v in totals_3d if v is not None)
+    if priced_count >= 2:
+        cost_sc_2d = _normalize_relative_cost_scores(totals_2d)
+        cost_sc_3d = _normalize_relative_cost_scores(totals_3d)
+        cost_basis_sl = (
+            f"Primerjava skupnih stroškov (nakup + priprava) med {priced_count} parcelami z znano nakupno ceno; "
+            "parcele brez vnesene cene so izključene iz primerjave skupnih nakupnih stroškov (nevtralna ocena 50/100)."
+        )
+    else:
+        cost_sc_2d = _normalize_relative_cost_scores([_known_prep(r["cost_2d"]) for r in records])
+        cost_sc_3d = _normalize_relative_cost_scores([_known_prep(r["cost_3d"]) for r in records])
+        cost_basis_sl = (
+            "Primerjava le stroškov priprave zemljišča (nakupna cena ni vnesena za vsaj 2 parceli — "
+            "manjkajoča cena ni obravnavana kot 0 €)."
+        )
 
     for rec, cs2, cs3 in zip(records, cost_sc_2d, cost_sc_3d):
+        rec["purchase_price_known"] = rec["cost_3d"]["base"].get("purchase_price_eur") is not None
+        rec["excluded_from_purchase_cost_comparison"] = not rec["purchase_price_known"]
         rec["criteria_2d"]["costs"] = cs2
         rec["criteria_3d"]["costs"] = cs3
+        # Incorporate actual driveway slope penalty in 3D roads score when OSM route is available
+        dr_r = rec.get("driveway_route") or {}
+        if dr_r.get("status") == "ok" and dr_r.get("max_slope_pct") is not None:
+            ms_pct = float(dr_r["max_slope_pct"])
+            slope_pen = max(0.0, (ms_pct - 10.0) * 3.5)
+            rec["criteria_3d"]["roads"] = round(max(5.0, min(100.0, rec["criteria_3d"]["roads"] - slope_pen)), 1)
         rec["score_2d"] = round(sum(norm_w[k] * rec["criteria_2d"][k] for k in PARCEL_CRITERIA_KEYS), 2)
         rec["score_3d"] = round(sum(norm_w[k] * rec["criteria_3d"][k] for k in PARCEL_CRITERIA_KEYS), 2)
         rec["weighted_2d"] = {k: round(norm_w[k] * rec["criteria_2d"][k], 2) for k in PARCEL_CRITERIA_KEYS}
@@ -1378,7 +1409,16 @@ def compare_parcels_2d_vs_3d(
             reason_parts.append(
                 f"3D izkop/nasip: {p3['cut_m3']:.0f}/{p3['fill_m3']:.0f} m³ (skupaj {p3['total_earthworks_m3']:.0f} m³)"
             )
-            reason_parts.append(f"dejanska osončenost: {p3['actual_solar_hours']:.1f} h/dan")
+            sol_d = p3.get("solstice") or {}
+            if sol_d.get("winter_sun_hours") is not None and sol_d.get("summer_sun_hours") is not None:
+                reason_parts.append(
+                    f"sonce zima/poletje: {sol_d['winter_sun_hours']:.1f} / {sol_d['summer_sun_hours']:.1f} h"
+                )
+            else:
+                reason_parts.append(f"dejanska osončenost: {p3['actual_solar_hours']:.1f} h/dan")
+            dr_d = r.get("driveway_route") or {}
+            if dr_d.get("status") == "ok" and dr_d.get("route_length_m") is not None:
+                reason_parts.append(f"dovoz: {dr_d['route_length_m']:.0f} m (maks. {dr_d.get('max_slope_pct', 0.0):.1f} %)")
             reason_parts.append(f"uporabni vrt: {p3['usable_garden_m2']:.0f} m²")
             if c3["prep_cost_eur"] is not None:
                 reason_parts.append(f"priprava (srednji): {fmt_eur(c3['prep_cost_eur'])}")
@@ -1495,6 +1535,7 @@ def compare_parcels_2d_vs_3d(
         "rank_changes_df": pd.DataFrame(rank_changes),
         "comparison_df": comparison_df,
         "cost_differences": cost_diffs,
+        "cost_basis_sl": cost_basis_sl,
         "rank_flipped": bool(
             winner is not None and winner.get("rank_2d") is not None and winner["rank_2d"] != 1
         ),

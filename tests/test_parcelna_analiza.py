@@ -575,6 +575,156 @@ def test_11_attribute_error_fixes_and_kataster_parcele() -> None:
     print("[PASS] 11. Road/MultiPolygon AttributeError fixes & kataster_parcele (upload, zonal stats, partial, raster warning, ZELENA/RDEČA/SIVA) verified.")
 
 
+def test_12_buildability_top5_rerank_and_settlement_clustering():
+    """Verify Part 2: geometric buildability (spacious, narrow, L-shaped), Top-5 3D re-ranking & unknown price handling, and adjacent parcel clustering."""
+    import kataster_parcele as kp
+
+    bundle, _base_opn, x0, y0 = _make_synthetic_bundle()
+    opn_gdf = gpd.GeoDataFrame(
+        {"PNRP": ["SS", "K1"], "EUP": ["EUP-1", "EUP-2"]},
+        geometry=[box(x0, y0, x0 + 380, y0 + 380), box(x0 + 380, y0, x0 + 480, y0 + 380)],
+        crs="EPSG:3794",
+    )
+
+    # (a) Spacious rectangular parcel: 35 x 30 m = 1050 m² -> fits 12 x 10 m house + 2 PM + garden >= 150 m²
+    p_spacious = box(x0 + 20, y0 + 20, x0 + 55, y0 + 50)
+    b_sp = kp.check_parcel_buildability(
+        p_spacious,
+        bundle,
+        house_width_m=12.0,
+        house_length_m=10.0,
+        min_setback_m=4.0,
+        min_garden_m2=150.0,
+        opn_gdf=opn_gdf,
+    )
+    assert b_sp["is_buildable"] is True and b_sp["house_fits_geometrically"] is True
+    assert b_sp["buildable_envelope_d96"].buffer(0.06).contains(b_sp["house_poly_d96"])
+    assert b_sp["remaining_garden_m2"] >= 150.0 and b_sp["parking_feasible"] is True
+
+    # (b) Narrow parcel: 50 x 16 m = 800 m² (plenty of area!) -> with 4 m setback inner width is 8 m < 10 m -> REJECTED!
+    p_narrow = box(x0 + 20, y0 + 70, x0 + 70, y0 + 86)
+    b_nar = kp.check_parcel_buildability(
+        p_narrow,
+        bundle,
+        house_width_m=12.0,
+        house_length_m=10.0,
+        min_setback_m=4.0,
+        min_garden_m2=150.0,
+        opn_gdf=opn_gdf,
+    )
+    assert b_nar["is_buildable"] is False and b_nar["house_fits_geometrically"] is False
+    assert len(b_nar["rejection_reasons_sl"]) >= 1
+
+    # (c1) L-shaped parcel with narrow legs (16 m arms) -> REJECTED despite ~800 m² area!
+    p_l_narrow = Polygon([
+        (x0 + 80, y0 + 20), (x0 + 120, y0 + 20), (x0 + 120, y0 + 36),
+        (x0 + 96, y0 + 36), (x0 + 96, y0 + 60), (x0 + 80, y0 + 60),
+    ])
+    b_ln = kp.check_parcel_buildability(
+        p_l_narrow,
+        bundle,
+        house_width_m=12.0,
+        house_length_m=10.0,
+        min_setback_m=4.0,
+        min_garden_m2=150.0,
+        opn_gdf=opn_gdf,
+    )
+    assert b_ln["is_buildable"] is False and b_ln["house_fits_geometrically"] is False
+
+    # (c2) L-shaped parcel with one spacious leg (26 x 24 m) + side wing -> FITS strictly inside valid envelope!
+    p_l_valid = Polygon([
+        (x0 + 140, y0 + 20), (x0 + 180, y0 + 20), (x0 + 180, y0 + 34),
+        (x0 + 166, y0 + 34), (x0 + 166, y0 + 46), (x0 + 140, y0 + 46),
+    ])
+    b_lv = kp.check_parcel_buildability(
+        p_l_valid,
+        bundle,
+        house_width_m=12.0,
+        house_length_m=10.0,
+        min_setback_m=4.0,
+        min_garden_m2=150.0,
+        opn_gdf=opn_gdf,
+    )
+    assert b_lv["house_fits_geometrically"] is True and b_lv["is_buildable"] is True
+    assert b_lv["buildable_envelope_d96"].buffer(0.06).contains(b_lv["house_poly_d96"])
+
+    # (d) Top-5 Real Parcels 3D Re-Ranking + Unknown Purchase Price (NEVER 0 €!)
+    # Plus 3 adjacent touching parcels for settlement clustering!
+    parcels_gdf = gpd.GeoDataFrame(
+        {
+            "PARC_ST": ["201/1", "201/2", "201/3", "202/1", "203/1", "204/1"],
+            "KO_ID": ["1720"] * 6,
+            "KO_IME": ["Šempeter"] * 6,
+        },
+        geometry=[
+            # 3 adjacent touching buildable parcels (each 40 x 40 m = 1600 m², total = 4800 m²)
+            box(x0 + 20, y0 + 140, x0 + 60, y0 + 180),
+            box(x0 + 60, y0 + 140, x0 + 100, y0 + 180),
+            box(x0 + 100, y0 + 140, x0 + 140, y0 + 180),
+            # 1 isolated flat buildable parcel (35 x 35 m = 1225 m²)
+            box(x0 + 20, y0 + 260, x0 + 55, y0 + 295),
+            # 1 sloped buildable parcel on eastern ramp (35 x 35 m = 1225 m²)
+            box(x0 + 280, y0 + 260, x0 + 315, y0 + 295),
+            # 1 K1 prohibited parcel (excluded from Mode 1 & settlement clustering)
+            box(x0 + 390, y0 + 140, x0 + 440, y0 + 190),
+        ],
+        crs="EPSG:3794",
+    )
+    an = kp.analyze_cadastral_parcels(
+        parcels_gdf,
+        bundle,
+        requirements=kp.ParcelSearchRequirements(min_area_m2=400.0, min_usable_area_m2=300.0, max_slope_deg=25.0),
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    # Provide prices ONLY for 201/1 and 202/1; leave 201/2, 201/3, 203/1 WITHOUT asking price!
+    top5 = kp.rerank_top_cadastral_parcels_3d(
+        an,
+        bundle,
+        top_n=5,
+        parcel_prices={
+            "201/1": {"price_mode": "total", "asking_price_eur": 120000.0},
+            "202/1": {"price_mode": "total", "asking_price_eur": 135000.0},
+        },
+        app_mode="compliant",
+        opn_gdf=opn_gdf,
+    )
+    assert top5["status"] == "ok" and top5["top_count"] == 5
+    fin_df = top5["financial_df"]
+    assert len(fin_df) == 5
+    # Verify unpriced parcels show 'Ni podatka' (NEVER '0 €') and are excluded from purchase cost comparison!
+    unpriced_rows = fin_df[fin_df["Nakupna cena"] == "Ni podatka"]
+    assert len(unpriced_rows) == 3
+    assert all("Ne" in str(v) for v in unpriced_rows["Vključeno v primerjavo nakupne cene"])
+    assert all("Ni podatka" in str(v) for v in unpriced_rows["Skupni stroški (nakup + priprava)"])
+    for rec in top5["comparison_result"]["parcels_ordered_3d"]:
+        if not rec["purchase_price_known"]:
+            assert rec["excluded_from_purchase_cost_comparison"] is True
+            assert rec["criteria_3d"]["costs"] == 50.0  # Neutral, never treated as 0 €!
+
+    # (e) Adjacent Parcel Clustering for Residential Settlements (3 touching parcels -> 1 cluster of 4800 m²)
+    cl = kp.cluster_adjacent_parcels_for_settlement(
+        an,
+        bundle,
+        app_mode="compliant",
+        min_cluster_area_m2=2500.0,
+        min_parcels_in_cluster=2,
+        run_abc_concepts=True,
+    )
+    assert cl["status"] == "ok" and len(cl["clusters"]) == 1
+    c0 = cl["clusters"][0]
+    assert c0["parcel_count"] == 3
+    assert abs(c0["total_area_m2"] - 4800.0) < 5.0
+    assert set(c0["parcel_numbers"]) == {"201/1", "201/2", "201/3"}
+    assert set(c0["concepts"].keys()) == {"A", "B", "C"}
+    assert "naprodaj" in cl["legal_note_sl"].lower()
+    print(
+        f"[PASS] 12. Buildability (spacious=OK, narrow=NO, L-narrow=NO, L-valid=OK), Top-5 3D re-rank (3 unpriced=Ni podatka), "
+        f"& settlement clustering ({c0['parcel_count']} parcels, {c0['total_area_m2']:.0f} m², A/B/C units="
+        f"{c0['concepts']['A']['housing_units']}/{c0['concepts']['B']['housing_units']}/{c0['concepts']['C']['housing_units']}) verified."
+    )
+
+
 if __name__ == "__main__":
     tests = [
         test_01_py_compile_all_repo_files,
@@ -588,6 +738,7 @@ if __name__ == "__main__":
         test_09_driveway_least_cost_and_breakeven,
         test_10_sky_photo_and_field_parcel_card_pdf,
         test_11_attribute_error_fixes_and_kataster_parcele,
+        test_12_buildability_top5_rerank_and_settlement_clustering,
     ]
     failed = 0
     for fn in tests:

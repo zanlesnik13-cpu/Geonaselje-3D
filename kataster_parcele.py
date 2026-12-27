@@ -28,18 +28,38 @@ import requests
 from pyproj import Transformer
 from rasterio.features import rasterize as rio_rasterize
 from shapely import make_valid as shapely_make_valid
-from shapely.geometry import MultiPolygon, Point, Polygon, box, shape
+from shapely.affinity import rotate as shapely_rotate, translate as shapely_translate
+from shapely.geometry import MultiPolygon, Point, Polygon, box, mapping as shapely_mapping, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform, unary_union
 
 from geodezija_crs import EPSG_D96TM, EPSG_WGS84
+from model_3d import (
+    _build_dem_interpolator,
+    build_site_info_from_polygon,
+    evaluate_settlement_concepts,
+    generate_settlement_concepts,
+)
 from opn_primerjava import intersect_polygon_with_permissibility
 from parcelna_analiza import (
     DEFAULT_PARCEL_WEIGHTS,
     PARCEL_CRITERIA_KEYS,
+    HouseSpec,
     _clean_polygon,
+    _compute_pad_earthworks,
     _shape_score_2d,
+    compare_parcels_2d_vs_3d,
+    compute_driveway_route,
+    estimate_parcel_costs,
+    fmt_eur,
     normalize_parcel_weights,
+)
+
+SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL: str = (
+    "Pravno opozorilo: združevanje sosednjih katastrskih parcel v razvojni sklop predstavlja zgolj "
+    "prostorsko-urbanistično analizo in NE predpostavlja, da so parcele naprodaj, da imajo istega lastnika "
+    "ali da jih je mogoče združiti oziroma pridobiti brez ustreznih pravnih, lastniških in geodetskih postopkov "
+    "(nakup, parcelacija, služnosti, OPPN in gradbeno dovoljenje)."
 )
 
 # ---------------------------------------------------------------------------
@@ -603,11 +623,13 @@ def analyze_cadastral_parcels(
     building_typology: str = "A",
     opn_gdf: Any = None,
     max_parcels: int = 120,
+    check_buildability: bool = True,
 ) -> dict[str, Any]:
-    """Run zonal spatial, OSM, OPN/legal compliance, and requirements analysis on real cadastral parcels in EPSG:3794.
+    """Run zonal spatial, OSM, OPN/legal compliance, geometric buildability, and requirements analysis in EPSG:3794.
 
     In Mode 1 (``compliant``), ONLY ``ZELENA`` parcels enter ``recommended_records``.
-    Never treats missing protection-regime layers as absence of restriction.
+    Never treats missing protection-regime layers as absence of restriction, and never marks a parcel
+    suitable purely by total area if the requested house cannot geometrically fit.
     """
     req = _coerce_requirements(requirements)
     norm_w = normalize_parcel_weights(weights or DEFAULT_PARCEL_WEIGHTS)
@@ -794,7 +816,31 @@ def analyze_cadastral_parcels(
 
         # Mode 1 strict compliance: ONLY ZELENA parcels may be recommended!
         is_mode1_eligible = (legal_class == "ZELENA") if app_mode == "compliant" else True
-        meets_all_reqs = is_mode1_eligible and (len(req_failures) == 0)
+
+        # 4b. Geometric buildability check (NEVER mark a parcel suitable purely by area!)
+        buildability_res: dict[str, Any] | None = None
+        is_buildable_geom = True
+        if check_buildability and req.building_purpose == "enostanovanjska_hisa" and is_mode1_eligible:
+            buildability_res = check_parcel_buildability(
+                poly,
+                spatial_bundle,
+                house_width_m=req.house_width_m,
+                house_length_m=req.house_length_m,
+                house_floors=req.house_floors,
+                min_setback_m=req.min_setback_m,
+                min_garden_m2=req.min_garden_m2,
+                app_mode=app_mode,
+                building_typology=building_typology,
+                opn_gdf=opn_gdf,
+                precomputed_isect=isect,
+                angle_step_deg=15,
+            )
+            is_buildable_geom = bool(buildability_res.get("is_buildable", False))
+            if not is_buildable_geom:
+                for rej in buildability_res.get("rejection_reasons_sl") or []:
+                    req_failures.append(rej)
+
+        meets_all_reqs = is_mode1_eligible and is_buildable_geom and (len(req_failures) == 0)
 
         # Composite ranking score [0..100]
         base_mcda = float(u_mcda_mean) if u_mcda_mean is not None else (float(mcda_mean) if mcda_mean is not None else 55.0)
@@ -819,6 +865,8 @@ def analyze_cadastral_parcels(
                 "legal_status_sl": PARCEL_LEGAL_STATUS_SL[legal_class]["short_sl"],
                 "legal_status_full_sl": PARCEL_LEGAL_STATUS_SL[legal_class]["label_sl"],
                 "is_mode1_eligible": is_mode1_eligible,
+                "is_buildable_geom": is_buildable_geom,
+                "buildability": buildability_res,
                 "meets_requirements": meets_all_reqs,
                 "requirement_failures_sl": req_failures,
                 "mcda_mean": round(float(mcda_mean), 1) if mcda_mean is not None else None,
@@ -847,10 +895,11 @@ def analyze_cadastral_parcels(
             }
         )
 
-    # Sort: Mode 1 eligible first, then requirements met, then highest rank_score
+    # Sort: Mode 1 eligible first, then geometrically buildable, then requirements met, then highest rank_score
     records.sort(
         key=lambda r: (
             0 if r["is_mode1_eligible"] else 1,
+            0 if r["is_buildable_geom"] else 1,
             0 if r["meets_requirements"] else 1,
             -r["rank_score"],
             -r["usable_area_m2"],
@@ -867,6 +916,13 @@ def analyze_cadastral_parcels(
     # Build clean summary DataFrame
     df_rows = []
     for rk, r in enumerate(records, start=1):
+        bld_r = r.get("buildability")
+        if bld_r is not None:
+            bld_txt = bld_r.get("status_sl", "—")
+        elif not r["is_mode1_eligible"]:
+            bld_txt = "🚫 Izključeno (OPN)"
+        else:
+            bld_txt = "—"
         df_rows.append(
             {
                 "Rang": rk if r["is_mode1_eligible"] else None,
@@ -876,6 +932,7 @@ def analyze_cadastral_parcels(
                 "Površina [m²]": r["total_area_m2"],
                 "Uporabna [m²]": r["usable_area_m2"],
                 "Delež grad. [%]": r["buildable_share_pct"],
+                "Umestitev hiše": bld_txt,
                 "MCDA (povp./min)": (
                     f"{r['mcda_mean']:.1f} / {r['mcda_min']:.1f}"
                     if (r["mcda_mean"] is not None and r["mcda_min"] is not None)
@@ -913,3 +970,1046 @@ def analyze_cadastral_parcels(
         "app_mode": app_mode,
         "raster_resolution_m": res_m,
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. Geometric Buildability Check (EPSG:3794 Setback + Exclusions + Fit)
+# ---------------------------------------------------------------------------
+def _extract_pip_setback_m(isect: dict[str, Any] | None) -> float:
+    """Extract strictest setback [m] from OPN/PIP intersection rule if available."""
+    if not isinstance(isect, dict):
+        return 0.0
+    candidates: list[float] = []
+    for src in (
+        isect.get("pip"),
+        (isect.get("primary_zone_rule") or {}).get("pip") if isinstance(isect.get("primary_zone_rule"), dict) else None,
+        isect.get("primary_zone_rule"),
+    ):
+        if isinstance(src, dict):
+            for k in ("odmik_meja_m", "min_setback_m", "odmik_od_meje_m", "setback_m"):
+                v = src.get(k)
+                if v is not None:
+                    try:
+                        candidates.append(float(v))
+                    except Exception:
+                        pass
+    return max(candidates) if candidates else 0.0
+
+
+def _extract_pip_fz_fzp(isect: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """Extract PIP max FZ and min FZP if available."""
+    max_fz: float | None = None
+    min_fzp: float | None = None
+    if not isinstance(isect, dict):
+        return None, None
+    for src in (
+        isect.get("pip"),
+        (isect.get("primary_zone_rule") or {}).get("pip") if isinstance(isect.get("primary_zone_rule"), dict) else None,
+    ):
+        if isinstance(src, dict):
+            for k in ("max_fz", "fz_max", "faktor_zazidanosti"):
+                if src.get(k) is not None and max_fz is None:
+                    try:
+                        max_fz = float(src[k])
+                    except Exception:
+                        pass
+            for k in ("min_fzp", "fzp_min", "faktor_zelenih_povrsin"):
+                if src.get(k) is not None and min_fzp is None:
+                    try:
+                        min_fzp = float(src[k])
+                    except Exception:
+                        pass
+    return max_fz, min_fzp
+
+
+def check_parcel_buildability(
+    parcel_poly_d96: Polygon | MultiPolygon,
+    spatial_bundle: dict[str, Any],
+    *,
+    house_width_m: float = 12.0,
+    house_length_m: float = 10.0,
+    house_floors: int = 2,
+    min_setback_m: float = 4.0,
+    min_garden_m2: float = 150.0,
+    required_parking_spaces: int = 2,
+    app_mode: str = "compliant",
+    building_typology: str = "A",
+    opn_gdf: Any = None,
+    precomputed_isect: dict[str, Any] | None = None,
+    angle_step_deg: int = 10,
+) -> dict[str, Any]:
+    """Perform strict geometric buildability verification on a real parcel polygon in EPSG:3794.
+
+    Steps:
+    1. Apply inward negative buffer (``max(min_setback_m, pip_setback_m)``) to the actual parcel boundary.
+    2. Subtract all non-buildable / excluded intersection zones (OPN, existing buildings, roads, hazards).
+    3. Test whether the exact requested house rectangle (``house_width_m × house_length_m``) fits
+       completely inside the remaining buildable polygon across multiple positions and orientations
+       (0°–170° in ``angle_step_deg`` steps).
+    4. Check driveway access feasibility, required parking spaces (default 2 PM = 30 m²),
+       and minimum garden/green area (``min_garden_m2``).
+    5. Select the optimal position & orientation balancing terrain slope, solar orientation, and cut/fill.
+
+    Never marks a parcel suitable purely by area — rejects narrow, irregular/L-shaped, or bisected parcels
+    where the house cannot geometrically fit.
+    """
+    poly = _clean_polygon(parcel_poly_d96)
+    hw = max(4.0, float(house_width_m))
+    hl = max(4.0, float(house_length_m))
+    footprint_m2 = round(hw * hl, 1)
+    parking_spaces = max(1, int(required_parking_spaces))
+    parking_area_m2 = round(parking_spaces * 15.0, 1)
+
+    if poly is None:
+        return {
+            "is_buildable": False,
+            "house_fits_geometrically": False,
+            "status_sl": "🚫 Neveljavna geometrija",
+            "rejection_reasons_sl": ["Neveljavna ali prazna geometrija parcele."],
+            "warnings_sl": [],
+            "effective_setback_m": float(min_setback_m),
+            "pip_setback_m": 0.0,
+            "parcel_area_m2": 0.0,
+            "usable_area_m2": 0.0,
+            "buildable_envelope_d96": None,
+            "buildable_envelope_area_m2": 0.0,
+            "house_poly_d96": None,
+            "house_poly_wgs84": None,
+            "orientation_deg": None,
+            "pad_z_m": None,
+            "cut_m3": None,
+            "fill_m3": None,
+            "total_earthworks_m3": None,
+            "max_cut_depth_m": None,
+            "mean_pad_slope_deg": None,
+            "solar_orient_score": None,
+            "driveway_route": None,
+            "driveway_feasible": False,
+            "driveway_status_sl": "Ni relevantno",
+            "parking_spaces": parking_spaces,
+            "parking_area_m2": parking_area_m2,
+            "parking_feasible": False,
+            "remaining_garden_m2": 0.0,
+            "garden_feasible": False,
+            "remaining_usable_area_m2": 0.0,
+        }
+
+    total_area_m2 = round(float(poly.area), 1)
+    isect = precomputed_isect
+    if isect is None:
+        isect = intersect_polygon_with_permissibility(
+            poly,
+            spatial_bundle,
+            building_typology=building_typology,
+            opn_gdf=opn_gdf,
+            min_setback_m=float(min_setback_m),
+        )
+
+    pip_sb = _extract_pip_setback_m(isect)
+    eff_setback = round(max(float(min_setback_m), pip_sb), 2)
+    pip_max_fz, pip_min_fzp = _extract_pip_fz_fzp(isect)
+
+    # 1. Determine usable base polygon after subtracting non-buildable / excluded zones
+    if app_mode == "compliant":
+        if not bool(isect.get("can_generate_mode1", False)):
+            reason = str(isect.get("block_reason_sl") or "Parcela v Načinu 1 ni v dopustni zeleni coni OPN.")
+            return {
+                "is_buildable": False,
+                "house_fits_geometrically": False,
+                "status_sl": "🚫 Pravna / OPN izključitev",
+                "rejection_reasons_sl": [reason],
+                "warnings_sl": [],
+                "effective_setback_m": eff_setback,
+                "pip_setback_m": pip_sb,
+                "parcel_area_m2": total_area_m2,
+                "usable_area_m2": 0.0,
+                "buildable_envelope_d96": None,
+                "buildable_envelope_area_m2": 0.0,
+                "house_poly_d96": None,
+                "house_poly_wgs84": None,
+                "orientation_deg": None,
+                "pad_z_m": None,
+                "cut_m3": None,
+                "fill_m3": None,
+                "total_earthworks_m3": None,
+                "max_cut_depth_m": None,
+                "mean_pad_slope_deg": None,
+                "solar_orient_score": None,
+                "driveway_route": None,
+                "driveway_feasible": False,
+                "driveway_status_sl": "Ni relevantno",
+                "parking_spaces": parking_spaces,
+                "parking_area_m2": parking_area_m2,
+                "parking_feasible": False,
+                "remaining_garden_m2": 0.0,
+                "garden_feasible": False,
+                "remaining_usable_area_m2": 0.0,
+            }
+        usable_base = _clean_polygon(isect.get("buildable_zelena_poly_d96") or isect.get("zelena_geom_d96"))
+        # Explicitly subtract any non-buildable intersection polygons (RDEČA / RUMENA / SIVA)
+        excl_parts = [
+            _clean_polygon(isect.get(k))
+            for k in ("rdeca_geom_d96", "rumena_geom_d96", "siva_geom_d96")
+        ]
+        excl_parts = [g for g in excl_parts if g is not None]
+        if usable_base is not None and excl_parts:
+            usable_base = _clean_polygon(usable_base.difference(unary_union(excl_parts)))
+    else:
+        usable_base = poly
+
+    if usable_base is None:
+        return {
+            "is_buildable": False,
+            "house_fits_geometrically": False,
+            "status_sl": "🚫 Ni uporabnega poligona",
+            "rejection_reasons_sl": ["Po odštetju omejitev in izključitev na parceli ne ostane uporabno gradbeno zemljišče."],
+            "warnings_sl": [],
+            "effective_setback_m": eff_setback,
+            "pip_setback_m": pip_sb,
+            "parcel_area_m2": total_area_m2,
+            "usable_area_m2": 0.0,
+            "buildable_envelope_d96": None,
+            "buildable_envelope_area_m2": 0.0,
+            "house_poly_d96": None,
+            "house_poly_wgs84": None,
+            "orientation_deg": None,
+            "pad_z_m": None,
+            "cut_m3": None,
+            "fill_m3": None,
+            "total_earthworks_m3": None,
+            "max_cut_depth_m": None,
+            "mean_pad_slope_deg": None,
+            "solar_orient_score": None,
+            "driveway_route": None,
+            "driveway_feasible": False,
+            "driveway_status_sl": "Ni relevantno",
+            "parking_spaces": parking_spaces,
+            "parking_area_m2": parking_area_m2,
+            "parking_feasible": False,
+            "remaining_garden_m2": 0.0,
+            "garden_feasible": False,
+            "remaining_usable_area_m2": 0.0,
+        }
+
+    usable_area_m2 = round(float(usable_base.area), 1)
+
+    # 2. Apply inward negative buffer to actual parcel boundary, then intersect with usable_base
+    # (respects setbacks from parcel boundaries AND removes excluded zones cleanly!)
+    parcel_inset = _clean_polygon(poly.buffer(-eff_setback))
+    if parcel_inset is not None:
+        envelope = _clean_polygon(parcel_inset.intersection(usable_base))
+    else:
+        envelope = None
+
+    envelope_area_m2 = round(float(envelope.area), 1) if envelope is not None else 0.0
+    if envelope is None or envelope_area_m2 < footprint_m2 * 0.98:
+        sb_note = f"{eff_setback:.1f} m (PIP {pip_sb:.1f} m)" if pip_sb > float(min_setback_m) else f"{eff_setback:.1f} m"
+        return {
+            "is_buildable": False,
+            "house_fits_geometrically": False,
+            "status_sl": "🚫 Preozko / premajhno gradbeno polje",
+            "rejection_reasons_sl": [
+                f"Po odmiku {sb_note} in odštetju izključitev je preostalo gradbeno polje "
+                f"({envelope_area_m2:.0f} m²) premajhno ali preozko za hišo {hw:.0f} × {hl:.0f} m ({footprint_m2:.0f} m²)."
+            ],
+            "warnings_sl": [],
+            "effective_setback_m": eff_setback,
+            "pip_setback_m": pip_sb,
+            "parcel_area_m2": total_area_m2,
+            "usable_area_m2": usable_area_m2,
+            "buildable_envelope_d96": envelope,
+            "buildable_envelope_area_m2": envelope_area_m2,
+            "house_poly_d96": None,
+            "house_poly_wgs84": None,
+            "orientation_deg": None,
+            "pad_z_m": None,
+            "cut_m3": None,
+            "fill_m3": None,
+            "total_earthworks_m3": None,
+            "max_cut_depth_m": None,
+            "mean_pad_slope_deg": None,
+            "solar_orient_score": None,
+            "driveway_route": None,
+            "driveway_feasible": False,
+            "driveway_status_sl": "Ni relevantno",
+            "parking_spaces": parking_spaces,
+            "parking_area_m2": parking_area_m2,
+            "parking_feasible": False,
+            "remaining_garden_m2": round(max(0.0, usable_area_m2), 1),
+            "garden_feasible": False,
+            "remaining_usable_area_m2": usable_area_m2,
+        }
+
+    # 3. Search optimal placement & orientation (0°–170° in angle_step_deg steps) inside buildable envelope
+    mg = spatial_bundle["master_grid"]
+    rasters = spatial_bundle.get("rasters") or {}
+    elev_arr = np.asarray(rasters["elevation_m"].values, dtype=np.float32) if rasters.get("elevation_m") is not None else np.zeros((2, 2), dtype=np.float32)
+    slope_arr = np.asarray(rasters["slope_deg"].values, dtype=np.float32) if rasters.get("slope_deg") is not None else None
+    interp, fallback_z = _build_dem_interpolator(elev_arr, mg)
+
+    candidate_pts: list[tuple[float, float]] = []
+    sub_polys = list(envelope.geoms) if envelope.geom_type == "MultiPolygon" else [envelope]
+    sub_polys.sort(key=lambda g: g.area, reverse=True)
+    for sp in sub_polys[:4]:
+        if float(sp.area) < footprint_m2 * 0.98:
+            continue
+        for pt in (sp.centroid, sp.representative_point()):
+            if sp.contains(pt):
+                candidate_pts.append((float(pt.x), float(pt.y)))
+        # Inner core centers (crucial for L-shaped and irregular polygons!)
+        for frac in (0.25, 0.42):
+            core = _clean_polygon(sp.buffer(-min(hw, hl) * frac))
+            if core is not None:
+                c_parts = list(core.geoms) if core.geom_type == "MultiPolygon" else [core]
+                for cp in c_parts[:3]:
+                    rp = cp.representative_point()
+                    candidate_pts.append((float(rp.x), float(rp.y)))
+                    cc = cp.centroid
+                    if cp.contains(cc):
+                        candidate_pts.append((float(cc.x), float(cc.y)))
+        minx, miny, maxx, maxy = sp.bounds
+        nx = max(4, min(9, int((maxx - minx) / 3.5) + 1))
+        ny = max(4, min(9, int((maxy - miny) / 3.5) + 1))
+        for gx in np.linspace(minx + 0.5, maxx - 0.5, nx):
+            for gy in np.linspace(miny + 0.5, maxy - 0.5, ny):
+                if sp.contains(Point(float(gx), float(gy))):
+                    candidate_pts.append((float(gx), float(gy)))
+
+    dedup_pts: list[tuple[float, float]] = []
+    for px, py in candidate_pts:
+        if all(math.hypot(px - qx, py - qy) >= 1.5 for qx, qy in dedup_pts):
+            dedup_pts.append((px, py))
+
+    step = max(5, min(30, int(angle_step_deg)))
+    angles = list(range(0, 180, step))
+    base_rect = box(-0.5 * hw, -0.5 * hl, 0.5 * hw, 0.5 * hl)
+    env_tol = envelope.buffer(0.05)
+
+    best_choice: dict[str, Any] | None = None
+    best_obj = -1e12
+
+    for px, py in dedup_pts:
+        for ang in angles:
+            rot_rect = shapely_rotate(base_rect, float(ang), origin=(0.0, 0.0), use_radians=False)
+            cand_poly = shapely_translate(rot_rect, xoff=px, yoff=py)
+            if not env_tol.contains(cand_poly):
+                continue
+
+            ew = _compute_pad_earthworks(cand_poly, interp, fallback_z, pad_strategy="balanced")
+            # Local slope under footprint
+            pad_sl = _zonal_stats_in_poly(slope_arr, cand_poly, mg)[0] if slope_arr is not None else 0.0
+            pad_sl_v = float(pad_sl) if pad_sl is not None else 0.0
+            # Solar orientation: 0° = long edge E-W (South main facade = 100)
+            dev_ew = min(ang, 180 - ang)
+            orient_sc = 100.0 - (dev_ew / 90.0) * 30.0
+            # Objective balances solar gain, cut/fill earthworks, retaining wall depth, and terrain slope
+            ew_pen = ew["total_earthworks_m3"] * 0.35 + max(0.0, ew["max_cut_depth_m"] - 1.0) * 80.0
+            sl_pen = max(0.0, pad_sl_v - 4.0) * 2.5
+            obj = orient_sc - ew_pen - sl_pen
+            if obj > best_obj:
+                best_obj = obj
+                best_choice = {
+                    "poly_d96": cand_poly,
+                    "orientation_deg": float(ang),
+                    "orient_score": round(orient_sc, 1),
+                    "mean_pad_slope_deg": round(pad_sl_v, 1),
+                    **ew,
+                }
+
+    if best_choice is None:
+        return {
+            "is_buildable": False,
+            "house_fits_geometrically": False,
+            "status_sl": "🚫 Hiša se geometrijsko ne prilega",
+            "rejection_reasons_sl": [
+                f"Zaradi oblike parcele (ozka, L-oblika ali razdeljena z omejitvami) hiše "
+                f"{hw:.0f} × {hl:.0f} m pri odmiku {eff_setback:.1f} m ni mogoče v celoti umestiti v gradbeno polje."
+            ],
+            "warnings_sl": [],
+            "effective_setback_m": eff_setback,
+            "pip_setback_m": pip_sb,
+            "parcel_area_m2": total_area_m2,
+            "usable_area_m2": usable_area_m2,
+            "buildable_envelope_d96": envelope,
+            "buildable_envelope_area_m2": envelope_area_m2,
+            "house_poly_d96": None,
+            "house_poly_wgs84": None,
+            "orientation_deg": None,
+            "pad_z_m": None,
+            "cut_m3": None,
+            "fill_m3": None,
+            "total_earthworks_m3": None,
+            "max_cut_depth_m": None,
+            "mean_pad_slope_deg": None,
+            "solar_orient_score": None,
+            "driveway_route": None,
+            "driveway_feasible": False,
+            "driveway_status_sl": "Ni relevantno",
+            "parking_spaces": parking_spaces,
+            "parking_area_m2": parking_area_m2,
+            "parking_feasible": False,
+            "remaining_garden_m2": round(max(0.0, usable_area_m2), 1),
+            "garden_feasible": False,
+            "remaining_usable_area_m2": usable_area_m2,
+        }
+
+    # 4. Check driveway access, parking spaces (PM), minimum garden area, and PIP FZ/FZP
+    house_poly: Polygon = best_choice["poly_d96"]
+    hc = house_poly.centroid
+    warnings_sl: list[str] = []
+    rejection_reasons_sl: list[str] = []
+
+    driveway_route = compute_driveway_route((float(hc.x), float(hc.y)), spatial_bundle)
+    if driveway_route.get("status") == "ok":
+        max_dr_sl = float(driveway_route.get("max_slope_pct") or 0.0)
+        dr_len = float(driveway_route.get("route_length_m") or 0.0)
+        driveway_feasible = max_dr_sl <= 18.0
+        if max_dr_sl > 18.0:
+            driveway_status_sl = f"Neugoden dovoz ({dr_len:.0f} m, naklon {max_dr_sl:.1f} % > 18 %)"
+            warnings_sl.append(f"Zelo strm dovoz ({max_dr_sl:.1f} %) — potrebna prilagoditev trase ali vkop.")
+        elif max_dr_sl > 12.0:
+            driveway_status_sl = f"Pogojno strm dovoz ({dr_len:.0f} m, maks. {max_dr_sl:.1f} %)"
+            warnings_sl.append(f"Strm zimski dovoz ({max_dr_sl:.1f} % > 12 %).")
+        else:
+            driveway_status_sl = f"Izvedljiv ({dr_len:.0f} m, maks. {max_dr_sl:.1f} %)"
+    else:
+        driveway_feasible = True  # Unknown OSM is not a geometric rejection, but clearly noted!
+        driveway_status_sl = "Ni podatka (OSM cestno omrežje ni dosegljivo)"
+        warnings_sl.append("Dostopa do javne ceste ni bilo mogoče preveriti (OSM nedosegljiv).")
+
+    # On-parcel driveway apron area (~3.5 m wide from house edge to nearest parcel boundary)
+    try:
+        dist_to_boundary = max(eff_setback, float(house_poly.distance(poly.boundary)))
+    except Exception:
+        dist_to_boundary = eff_setback
+    apron_area_m2 = round(min(70.0, max(16.0, dist_to_boundary * 3.2)), 1)
+
+    remaining_usable_after_house = max(0.0, usable_area_m2 - footprint_m2)
+    parking_feasible = (remaining_usable_after_house >= parking_area_m2 + 12.0) and (
+        (total_area_m2 - footprint_m2) >= parking_area_m2 + apron_area_m2
+    )
+    if not parking_feasible:
+        rejection_reasons_sl.append(
+            f"Premalo prostora za {parking_spaces} PM ({parking_area_m2:.0f} m²) in dovozni plato ({apron_area_m2:.0f} m²)."
+        )
+
+    remaining_garden_m2 = round(max(0.0, remaining_usable_after_house - parking_area_m2 - apron_area_m2), 1)
+    garden_feasible = remaining_garden_m2 >= float(min_garden_m2)
+    if not garden_feasible:
+        rejection_reasons_sl.append(
+            f"Preostali vrt / zelena površina ({remaining_garden_m2:.0f} m²) je manjša od zahtevane ({float(min_garden_m2):.0f} m²)."
+        )
+
+    achieved_fz = round(footprint_m2 / max(1.0, total_area_m2), 3)
+    achieved_fzp = round(remaining_garden_m2 / max(1.0, total_area_m2), 3)
+    if pip_max_fz is not None and achieved_fz > pip_max_fz:
+        warnings_sl.append(f"Faktor zazidanosti FZ ({achieved_fz:.2f}) presega omejitev PIP ({pip_max_fz:.2f}).")
+    if pip_min_fzp is not None and achieved_fzp < pip_min_fzp:
+        warnings_sl.append(f"Delež zelenih površin FZP ({achieved_fzp:.2f}) je pod mejo PIP ({pip_min_fzp:.2f}).")
+
+    is_buildable = bool(parking_feasible and garden_feasible and len(rejection_reasons_sl) == 0)
+
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    house_wgs = shapely_mapping(shapely_transform(to_wgs, house_poly))
+
+    if is_buildable:
+        status_sl = f"✅ Izvedljivo ({hw:.0f}×{hl:.0f} m, {best_choice['orientation_deg']:.0f}°, vrt {remaining_garden_m2:.0f} m²)"
+    else:
+        status_sl = "⚠️ Hiša se prilega, a manjka vrt/PM"
+
+    return {
+        "is_buildable": is_buildable,
+        "house_fits_geometrically": True,
+        "status_sl": status_sl,
+        "rejection_reasons_sl": rejection_reasons_sl,
+        "warnings_sl": warnings_sl,
+        "effective_setback_m": eff_setback,
+        "pip_setback_m": pip_sb,
+        "parcel_area_m2": total_area_m2,
+        "usable_area_m2": usable_area_m2,
+        "buildable_envelope_d96": envelope,
+        "buildable_envelope_area_m2": envelope_area_m2,
+        "house_poly_d96": house_poly,
+        "house_poly_wgs84": house_wgs,
+        "orientation_deg": best_choice["orientation_deg"],
+        "pad_z_m": best_choice["pad_z_m"],
+        "cut_m3": best_choice["cut_m3"],
+        "fill_m3": best_choice["fill_m3"],
+        "total_earthworks_m3": best_choice["total_earthworks_m3"],
+        "max_cut_depth_m": best_choice["max_cut_depth_m"],
+        "mean_pad_slope_deg": best_choice["mean_pad_slope_deg"],
+        "solar_orient_score": best_choice["orient_score"],
+        "driveway_route": driveway_route,
+        "driveway_feasible": driveway_feasible,
+        "driveway_status_sl": driveway_status_sl,
+        "parking_spaces": parking_spaces,
+        "parking_area_m2": parking_area_m2,
+        "parking_feasible": parking_feasible,
+        "apron_area_m2": apron_area_m2,
+        "remaining_garden_m2": remaining_garden_m2,
+        "garden_feasible": garden_feasible,
+        "remaining_usable_area_m2": round(remaining_usable_after_house, 1),
+        "achieved_fz": achieved_fz,
+        "achieved_fzp": achieved_fzp,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. 3D Analysis & Re-Ranking of Top 5 Real Cadastral Parcels + Financial Link
+# ---------------------------------------------------------------------------
+def rerank_top_cadastral_parcels_3d(
+    cadastral_analysis: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    top_n: int = 5,
+    weights: dict[str, float] | None = None,
+    preset_key: str = "uravnotezena_izbira",
+    house_spec: HouseSpec | dict[str, Any] | None = None,
+    parcel_prices: dict[str, dict[str, Any]] | None = None,
+    unit_assumptions: dict[str, Any] | None = None,
+    app_mode: str = "compliant",
+    building_typology: str = "A",
+    opn_gdf: Any = None,
+) -> dict[str, Any]:
+    """Run identical-house 3D placement, solstice solar, shading, driveway & cost re-ranking on Top N real parcels.
+
+    CRITICAL: Unknown purchase prices are NEVER invented or treated as 0 € — they remain ``None``
+    (displayed as ``"Ni podatka"``) and are excluded from total purchase cost comparisons unless entered by the user.
+    """
+    reqs = cadastral_analysis.get("requirements") or {}
+    if house_spec is None:
+        hs = HouseSpec(
+            width_m=float(reqs.get("house_width_m", 12.0)),
+            length_m=float(reqs.get("house_length_m", 10.0)),
+            floors=int(reqs.get("house_floors", 2)),
+            setback_m=float(reqs.get("min_setback_m", 4.0)),
+        ).sanitized()
+    elif isinstance(house_spec, HouseSpec):
+        hs = house_spec.sanitized()
+    else:
+        hs = HouseSpec(**{k: v for k, v in house_spec.items() if k in HouseSpec.__dataclass_fields__}).sanitized()
+
+    # Select top_n real parcels (strictly ZELENA in Mode 1)
+    recs_primary = list(cadastral_analysis.get("recommended_records") or [])
+    recs_fallback = list(cadastral_analysis.get("recommended_relaxed_records") or [])
+    recs_all = list(cadastral_analysis.get("records") or [])
+
+    selected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    pool = recs_primary + recs_fallback if app_mode == "compliant" else recs_primary + recs_all
+    for r in pool:
+        pid = str(r.get("parcel_id") or r.get("parcel_number"))
+        if pid in seen_ids:
+            continue
+        if app_mode == "compliant" and r.get("legal_class") != "ZELENA":
+            continue
+        seen_ids.add(pid)
+        selected.append(r)
+        if len(selected) >= max(1, int(top_n)):
+            break
+
+    if not selected:
+        return {
+            "status": "empty",
+            "message_sl": (
+                "V Načinu 1 ni nobene dopustne (ZELENE) katastrske parcele za 3D prerazvrstitev."
+                if app_mode == "compliant"
+                else "Ni naloženih parcel za 3D prerazvrstitev."
+            ),
+            "top_count": 0,
+            "comparison_result": None,
+            "summary_2d_vs_3d_df": pd.DataFrame(),
+            "financial_df": pd.DataFrame(),
+            "selected_parcels": [],
+        }
+
+    price_map = parcel_prices or {}
+    parcels_payload: list[dict[str, Any]] = []
+    meta_by_name: dict[str, dict[str, Any]] = {}
+    for r in selected:
+        pid = str(r["parcel_id"])
+        pnum = str(r["parcel_number"])
+        pname = str(r["name"])
+        p_cfg = price_map.get(pid) or price_map.get(pnum) or price_map.get(pname) or {}
+        ask_tot = p_cfg.get("asking_price_eur")
+        if ask_tot is None:
+            ask_tot = r.get("asking_price_eur")
+        ask_m2 = p_cfg.get("price_per_m2_eur")
+        p_mode = str(p_cfg.get("price_mode") or ("per_m2" if (ask_m2 is not None and ask_tot is None) else "total"))
+
+        parcels_payload.append(
+            {
+                "id": pid,
+                "parcel_id": pid,
+                "parcel_number": pnum,
+                "ko_name": r.get("ko_name", "Ni podatka"),
+                "name": pname,
+                "polygon_d96": r["polygon_d96"],
+                "asking_price_eur": float(ask_tot) if (ask_tot is not None and float(ask_tot) > 0) else None,
+                "price_per_m2_eur": float(ask_m2) if (ask_m2 is not None and float(ask_m2) > 0) else None,
+                "price_mode": p_mode,
+                "manual_road_distance_m": p_cfg.get("manual_road_distance_m"),
+                "manual_driveway_eur": p_cfg.get("manual_driveway_eur"),
+                "manual_utilities_eur": p_cfg.get("manual_utilities_eur"),
+            }
+        )
+        meta_by_name[pname] = r
+
+    comp = compare_parcels_2d_vs_3d(
+        parcels_payload,
+        spatial_bundle,
+        weights=weights,
+        preset_key=preset_key,
+        house_spec=hs,
+        unit_assumptions=unit_assumptions,
+        app_mode=app_mode,
+        building_typology=building_typology,
+        opn_gdf=opn_gdf,
+    )
+
+    # Enrich every parcel with strict buildability + explicit Slovenian 2D vs 3D summary & financial breakdown
+    rows_2d3d: list[dict[str, Any]] = []
+    rows_fin: list[dict[str, Any]] = []
+    min_garden = float(reqs.get("min_garden_m2", 150.0))
+
+    for rec in comp["parcels_ordered_3d"]:
+        meta = meta_by_name.get(rec["name"]) or {}
+        p3 = rec["placement_3d"]
+        c3 = rec["cost_3d"]["base"]
+        sol = p3.get("solstice") or {}
+        dr = rec.get("driveway_route") or {}
+        bld = meta.get("buildability") or check_parcel_buildability(
+            rec["polygon_d96"],
+            spatial_bundle,
+            house_width_m=hs.width_m,
+            house_length_m=hs.length_m,
+            house_floors=hs.floors,
+            min_setback_m=hs.setback_m,
+            min_garden_m2=min_garden,
+            app_mode=app_mode,
+            building_typology=building_typology,
+            opn_gdf=opn_gdf,
+            precomputed_isect=rec.get("intersection"),
+            angle_step_deg=15,
+        )
+        rec["parcel_id"] = meta.get("parcel_id", rec["name"])
+        rec["parcel_number"] = meta.get("parcel_number", rec["name"])
+        rec["ko_name"] = meta.get("ko_name", "Ni podatka")
+        rec["buildability"] = bld
+
+        r2 = rec.get("rank_2d")
+        r3 = rec.get("rank_3d")
+        delta = rec.get("rank_delta")
+        delta_txt = (f"+{delta}" if delta > 0 else str(delta)) if delta is not None else "—"
+
+        dr_txt = (
+            f"{dr['route_length_m']:.0f} m (maks. {dr['max_slope_pct']:.1f} %)"
+            if (dr.get("status") == "ok" and dr.get("route_length_m") is not None)
+            else "Ni podatka (OSM)"
+        )
+        rows_2d3d.append(
+            {
+                "Parcela": rec["name"],
+                "Rang 2D": f"#{r2}" if r2 is not None else "Izključeno",
+                "Rang 3D": f"#{r3}" if r3 is not None else "Ni mogoče umestiti",
+                "Δ rang": delta_txt,
+                "Ocena 2D": rec["score_2d"],
+                "Ocena 3D": rec["score_3d"] if rec["eligible_3d"] else None,
+                "Zazidljivost": p3["fit_status_sl"],
+                "Izkop / nasip [m³]": (
+                    f"{p3['cut_m3']:.0f} / {p3['fill_m3']:.0f}" if p3["fits"] else "—"
+                ),
+                "Podporni zid": p3.get("retaining_wall_risk_sl", "—"),
+                "Dovoz (dolž. / naklon)": dr_txt,
+                "Sonce 21.12. / 21.6. [h]": (
+                    f"{sol['winter_sun_hours']:.1f} / {sol['summer_sun_hours']:.1f}"
+                    if (p3["fits"] and sol.get("winter_sun_hours") is not None)
+                    else "—"
+                ),
+                "Nezasenčenost [%]": p3.get("daily_unshaded_pct") if p3["fits"] else None,
+                "Uporabni vrt [m²]": p3.get("usable_garden_m2") if p3["fits"] else 0.0,
+                "Priprava zemljišča [€]": fmt_eur(c3["prep_cost_eur"]) if c3["prep_cost_eur"] is not None else "Ni podatka",
+                "Razlaga spremembe": rec["change_reason_sl"],
+            }
+        )
+
+        # Financial table — NEVER show 0 € for unknown asking price!
+        ask_p = c3.get("purchase_price_eur")
+        tot_p = c3.get("total_cost_eur") if ask_p is not None else None
+        ew_sum = (
+            (float(c3["earthworks_cut_fill_eur"] or 0.0) + float(c3["soil_balance_haulage_eur"] or 0.0))
+            if c3.get("earthworks_cut_fill_eur") is not None
+            else None
+        )
+        rows_fin.append(
+            {
+                "Parcela": rec["name"],
+                "Nakupna cena": fmt_eur(ask_p) if ask_p is not None else "Ni podatka",
+                "Izkop in nasip (+ odvoz)": fmt_eur(ew_sum) if ew_sum is not None else "Ni podatka",
+                "Podporni zid": fmt_eur(c3["retaining_wall_eur"]) if c3.get("retaining_wall_eur") is not None else "Ni podatka",
+                "Dovoz": fmt_eur(c3["driveway_eur"]) if c3.get("driveway_eur") is not None else "Ni podatka",
+                "Komunalni priključki": fmt_eur(c3["utilities_eur"]) if c3.get("utilities_eur") is not None else "Ni podatka",
+                "Skupaj priprava": fmt_eur(c3["prep_cost_eur"]) if c3.get("prep_cost_eur") is not None else "Ni podatka",
+                "Skupni stroški (nakup + priprava)": fmt_eur(tot_p) if tot_p is not None else "Ni podatka (manjka nakupna cena)",
+                "Vključeno v primerjavo nakupne cene": "✅ Da" if ask_p is not None else "⚪ Ne (cena ni vnesena)",
+            }
+        )
+
+    return {
+        "status": "ok",
+        "message_sl": f"Izvedena 3D analiza in prerazvrstitev za {len(selected)} dejanskih katastrskih parcel z enako hišo ({hs.width_m:.0f} × {hs.length_m:.0f} m).",
+        "top_count": len(selected),
+        "comparison_result": comp,
+        "summary_2d_vs_3d_df": pd.DataFrame(rows_2d3d),
+        "financial_df": pd.DataFrame(rows_fin),
+        "cost_basis_sl": comp.get("cost_basis_sl", ""),
+        "selected_parcels": selected,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Adjacent Parcel Clustering for Residential Settlements (Concepts A/B/C)
+# ---------------------------------------------------------------------------
+def cluster_adjacent_parcels_for_settlement(
+    cadastral_analysis: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    app_mode: str = "compliant",
+    mcda_result: dict[str, Any] | None = None,
+    adjacency_tolerance_m: float = 2.0,
+    min_cluster_area_m2: float = 2000.0,
+    min_parcels_in_cluster: int = 2,
+    max_clusters: int = 5,
+    run_abc_concepts: bool = True,
+) -> dict[str, Any]:
+    """Group adjacent/touching buildable cadastral parcels into residential settlement development clusters.
+
+    For each cluster computes: total area, number of parcels, buildable share, spatial compactness &
+    connectivity, internal road network feasibility, and (when ``run_abc_concepts=True``) full 3D
+    evaluation of settlement concepts **A (Enodružinske hiše)**, **B (Vrstne hiše)**, and
+    **C (Vila bloki)** via ``model_3d.generate_settlement_concepts`` + ``evaluate_settlement_concepts``.
+
+    Always includes an explicit Slovenian legal notice that clustering does NOT assume parcels are for
+    sale or can be merged/acquired without formal procedures.
+    """
+    records = list(cadastral_analysis.get("records") or [])
+    if app_mode == "compliant":
+        eligible = [r for r in records if r.get("legal_class") == "ZELENA" and float(r.get("usable_area_m2", 0.0)) > 100.0]
+    else:
+        eligible = [r for r in records if float(r.get("total_area_m2", 0.0)) > 100.0]
+
+    if not eligible:
+        return {
+            "status": "empty",
+            "clusters": [],
+            "summary_df": pd.DataFrame(),
+            "concepts_comparison_df": pd.DataFrame(),
+            "legal_note_sl": SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL,
+            "message_sl": (
+                "V Načinu 1 ni dovolj zazidljivih (ZELENIH) katastrskih parcel za združevanje v stanovanjsko naselje."
+                if app_mode == "compliant"
+                else "Ni naloženih parcel za združevanje v razvojne sklope."
+            ),
+        }
+
+    # Build adjacency graph using GeoPandas sindex + tiny tolerance buffer for cadastral touching edges
+    tol = max(0.25, float(adjacency_tolerance_m))
+    buf_geoms = [r["polygon_d96"].buffer(tol * 0.5) for r in eligible]
+    gdf_tmp = gpd.GeoDataFrame({"idx": list(range(len(eligible)))}, geometry=buf_geoms, crs=EPSG_D96TM)
+    sidx = gdf_tmp.sindex
+
+    adj: dict[int, set[int]] = {i: set() for i in range(len(eligible))}
+    for i, bg in enumerate(buf_geoms):
+        for j in sidx.intersection(bg.bounds):
+            if j <= i:
+                continue
+            try:
+                if bg.intersects(buf_geoms[j]):
+                    adj[i].add(j)
+                    adj[j].add(i)
+            except Exception:
+                continue
+
+    # Connected components (BFS)
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for i in range(len(eligible)):
+        if i in visited:
+            continue
+        comp_nodes: list[int] = []
+        queue = [i]
+        visited.add(i)
+        while queue:
+            u = queue.pop(0)
+            comp_nodes.append(u)
+            for v in adj[u]:
+                if v not in visited:
+                    visited.add(v)
+                    queue.append(v)
+        components.append(comp_nodes)
+
+    # Filter components meeting parcel count & area thresholds (fallback to single large parcels if none have >= min_parcels)
+    qual_comps = [
+        c for c in components
+        if len(c) >= int(min_parcels_in_cluster)
+        and sum(float(eligible[idx]["total_area_m2"]) for idx in c) >= float(min_cluster_area_m2)
+    ]
+    if not qual_comps:
+        qual_comps = [
+            c for c in components
+            if sum(float(eligible[idx]["total_area_m2"]) for idx in c) >= float(min_cluster_area_m2)
+        ]
+
+    # Sort by usable area descending
+    qual_comps.sort(
+        key=lambda c: sum(float(eligible[idx]["usable_area_m2"]) for idx in c),
+        reverse=True,
+    )
+    qual_comps = qual_comps[: max(1, int(max_clusters))]
+
+    if not qual_comps:
+        return {
+            "status": "no_clusters",
+            "clusters": [],
+            "summary_df": pd.DataFrame(),
+            "concepts_comparison_df": pd.DataFrame(),
+            "legal_note_sl": SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL,
+            "message_sl": (
+                f"Nobena skupina sosednjih zazidljivih parcel ne dosega minimalne površine sklopa "
+                f"({float(min_cluster_area_m2):,.0f} m²)."
+            ),
+        }
+
+    clusters_out: list[dict[str, Any]] = []
+    summary_rows: list[dict[str, Any]] = []
+    concept_rows: list[dict[str, Any]] = []
+    typology_names = {
+        "A": "Zasnova A (Enodružinske hiše)",
+        "B": "Zasnova B (Vrstne hiše)",
+        "C": "Zasnova C (Vila bloki)",
+    }
+
+    for c_i, comp_nodes in enumerate(qual_comps, start=1):
+        members = [eligible[idx] for idx in comp_nodes]
+        total_area_m2 = round(sum(float(m["total_area_m2"]) for m in members), 1)
+        usable_area_m2 = round(sum(float(m["usable_area_m2"]) for m in members), 1)
+        buildable_share_pct = round(min(100.0, (usable_area_m2 / max(1.0, total_area_m2)) * 100.0), 1)
+
+        raw_union = unary_union([m["polygon_d96"] for m in members])
+        # Close sub-meter digitization slivers between adjacent parcels cleanly
+        union_poly = _clean_polygon(raw_union.buffer(0.4).buffer(-0.4)) or _clean_polygon(raw_union)
+        usable_parts = [m["usable_poly_d96"] for m in members if m.get("usable_poly_d96") is not None]
+        usable_union = _clean_polygon(unary_union(usable_parts)) if usable_parts else union_poly
+        if union_poly is None:
+            continue
+
+        # Main polygon for shape/road feasibility metrics
+        main_poly = max(union_poly.geoms, key=lambda g: g.area) if union_poly.geom_type == "MultiPolygon" else union_poly
+        shape_sc, compactness_pp, min_width_m = _shape_score_2d(main_poly, usable_area_m2)
+
+        # Graph connectivity: average shared-border neighbors per parcel
+        n_nodes = len(comp_nodes)
+        edge_count = sum(len(adj[u].intersection(comp_nodes)) for u in comp_nodes) // 2
+        avg_degree = round((2.0 * edge_count) / max(1, n_nodes), 2)
+        connectivity_score = round(min(100.0, 45.0 + avg_degree * 22.0 + compactness_pp * 35.0), 1)
+
+        slopes = [float(m["mean_slope_deg"]) for m in members if m.get("mean_slope_deg") is not None]
+        mean_slope_deg = round(float(np.mean(slopes)), 1) if slopes else None
+
+        # Road network feasibility: internal access width >= 26 m + external road connection via DEM
+        rp = main_poly.representative_point()
+        driveway_route = compute_driveway_route((float(rp.x), float(rp.y)), spatial_bundle)
+        road_width_ok = min_width_m >= 26.0
+        slope_road_ok = (mean_slope_deg is None) or (mean_slope_deg <= 14.0)
+        if driveway_route.get("status") == "ok":
+            ext_sl = float(driveway_route.get("max_slope_pct") or 0.0)
+            ext_len = float(driveway_route.get("route_length_m") or 0.0)
+            road_feasible = road_width_ok and slope_road_ok and ext_sl <= 14.0
+            road_sl = (
+                f"✅ Izvedljivo (širina ~{min_width_m:.0f} m, priključek {ext_len:.0f} m, maks. {ext_sl:.1f} %)"
+                if road_feasible
+                else f"⚠️ Zahtevnejše (širina ~{min_width_m:.0f} m, priključek {ext_len:.0f} m, naklon {ext_sl:.1f} %)"
+            )
+        else:
+            road_feasible = road_width_ok and slope_road_ok
+            road_sl = (
+                f"⚠️ Notranja geometrija OK (~{min_width_m:.0f} m), zunanji priključek neznan (OSM nedosegljiv)"
+                if road_feasible
+                else f"🚫 Preozek/prestrm sklop za interno cestno mrežo (širina ~{min_width_m:.0f} m)"
+            )
+
+        # Build site_info & run real 3D Concepts A, B, C via model_3d
+        site_info = build_site_info_from_polygon(
+            main_poly,
+            label=f"Sklop {c_i} ({n_nodes} parcel)",
+            is_d96=True,
+            rank=c_i,
+        )
+        # Extract primary PIP rule from first member if available
+        primary_pip = None
+        for m in members:
+            isect_m = m.get("intersection") or {}
+            if isinstance(isect_m.get("primary_zone_rule"), dict):
+                primary_pip = isect_m["primary_zone_rule"]
+                break
+
+        concepts_summary: dict[str, dict[str, Any]] = {}
+        gen_bundle = None
+        eval_bundle = None
+        best_typology: str | None = None
+
+        if run_abc_concepts and site_info is not None:
+            try:
+                gen_bundle = generate_settlement_concepts(
+                    site_info,
+                    spatial_bundle,
+                    mcda_result=mcda_result,
+                    app_mode=app_mode,
+                    pip_rule=primary_pip,
+                )
+                eval_bundle = evaluate_settlement_concepts(gen_bundle, spatial_bundle)
+                scores_tbl = eval_bundle.get("evaluations") or {}
+                best_sc = -1.0
+                for ck in ("A", "B", "C"):
+                    c_gen = (gen_bundle.get("concepts") or {}).get(ck) or {}
+                    c_ev = scores_tbl.get(ck) or {}
+                    is_perm = bool(c_ev.get("is_permissible", not bool(c_gen.get("is_disallowed", False))))
+                    bldgs = c_gen.get("buildings") or []
+                    n_bldgs = int(c_ev.get("n_buildings", len(bldgs)))
+                    units = int(c_ev.get("n_units", sum(int(b.get("units", 1)) for b in bldgs)))
+                    fzp = round(float(c_ev.get("fzp_pct", 0.0)), 1)
+                    fz_ratio = float(c_ev.get("fz", 0.0))
+                    fz_pct = round(fz_ratio * 100.0 if fz_ratio <= 1.05 else fz_ratio, 1)
+                    fi = round(float(c_ev.get("fi", 0.0)), 2)
+                    ew_m3 = round(float(c_ev.get("total_earthwork_m3", c_ev.get("total_cut_fill_m3", 0.0))), 0)
+                    sun_h = round(float(c_ev.get("daily_sun_hours", c_ev.get("direct_sun_hours", 0.0))), 2)
+                    ov_sc = round(float(c_ev.get("composite_score", 0.0)), 1)
+                    feasible_c = is_perm and (units > 0)
+                    if not is_perm:
+                        suit_sl = "🚫 Nedopustno (OPN/PIP)"
+                    elif units <= 0:
+                        suit_sl = "🚫 Premajhen / neustrezen sklop"
+                    elif ov_sc >= 60.0:
+                        suit_sl = "✅ Primerno"
+                    else:
+                        suit_sl = "⚠️ Pogojno primerno"
+
+                    concepts_summary[ck] = {
+                        "typology_name_sl": typology_names[ck],
+                        "suitability_sl": suit_sl,
+                        "is_feasible": feasible_c,
+                        "housing_units": units,
+                        "buildings_count": n_bldgs,
+                        "fz_pct": fz_pct,
+                        "fi": fi,
+                        "fzp_pct": fzp,
+                        "earthworks_m3": ew_m3,
+                        "daily_sun_hours": sun_h,
+                        "overall_score": ov_sc,
+                    }
+                    if feasible_c and ov_sc > best_sc:
+                        best_sc = ov_sc
+                        best_typology = ck
+            except Exception:
+                concepts_summary = {}
+
+        if not concepts_summary:
+            # Lightweight geometric fallback when run_abc_concepts=False
+            for ck, unit_area_req, fzp_est in (("A", 550.0, 52.0), ("B", 280.0, 38.0), ("C", 140.0, 44.0)):
+                est_u = int(usable_area_m2 // unit_area_req)
+                concepts_summary[ck] = {
+                    "typology_name_sl": typology_names[ck],
+                    "suitability_sl": "✅ Primerno (ocena)" if est_u >= 2 else "🚫 Premajhen sklop",
+                    "is_feasible": est_u >= 2,
+                    "housing_units": est_u,
+                    "buildings_count": est_u if ck != "C" else max(1, est_u // 6),
+                    "fz_pct": round(100.0 - fzp_est - 18.0, 1),
+                    "fi": 0.45 if ck == "A" else (0.75 if ck == "B" else 1.1),
+                    "fzp_pct": fzp_est,
+                    "earthworks_m3": round(usable_area_m2 * math.tan(math.radians(mean_slope_deg or 2.0)) * 0.25, 0),
+                    "daily_sun_hours": 0.0,
+                    "overall_score": round(min(95.0, 50.0 + est_u * 2.0), 1) if est_u >= 2 else 0.0,
+                }
+                if est_u >= 2 and best_typology is None:
+                    best_typology = ck
+
+        parcel_nums = [str(m["parcel_number"]) for m in members]
+        ko_names = sorted({str(m["ko_name"]) for m in members if str(m.get("ko_name")) != "Ni podatka"})
+        cluster_rec = {
+            "cluster_id": f"Sklop {c_i}",
+            "label_sl": f"Sklop {c_i} ({n_nodes} parcel · {total_area_m2 / 10000.0:.2f} ha)",
+            "parcel_ids": [str(m["parcel_id"]) for m in members],
+            "parcel_numbers": parcel_nums,
+            "ko_names": ko_names,
+            "parcel_count": n_nodes,
+            "union_poly_d96": union_poly,
+            "usable_poly_d96": usable_union,
+            "total_area_m2": total_area_m2,
+            "total_area_ha": round(total_area_m2 / 10000.0, 3),
+            "usable_area_m2": usable_area_m2,
+            "buildable_share_pct": buildable_share_pct,
+            "compactness_pp": compactness_pp,
+            "connectivity_score": connectivity_score,
+            "avg_neighbor_degree": avg_degree,
+            "min_width_m": min_width_m,
+            "mean_slope_deg": mean_slope_deg,
+            "road_network_feasible": road_feasible,
+            "road_feasibility_sl": road_sl,
+            "driveway_route": driveway_route,
+            "concepts": concepts_summary,
+            "best_typology": best_typology,
+            "site_info": site_info,
+            "gen_bundle": gen_bundle,
+            "eval_bundle": eval_bundle,
+        }
+        clusters_out.append(cluster_rec)
+
+        best_c = concepts_summary.get(best_typology or "A") or {}
+        summary_rows.append(
+            {
+                "Sklop": cluster_rec["cluster_id"],
+                "Št. parcel": n_nodes,
+                "Parcele": ", ".join(parcel_nums[:6]) + (" …" if len(parcel_nums) > 6 else ""),
+                "Skupna površina [m²]": total_area_m2,
+                "Skupna površina [ha]": cluster_rec["total_area_ha"],
+                "Delež zazidljivosti [%]": buildable_share_pct,
+                "Kompaktnost / Povezanost": f"{compactness_pp:.2f} / {connectivity_score:.0f}",
+                "Cestna mreža": road_sl,
+                "Najprimernejša tipologija": typology_names.get(best_typology or "", "Nobena"),
+                "Enot (A / B / C)": (
+                    f"{concepts_summary['A']['housing_units']} / "
+                    f"{concepts_summary['B']['housing_units']} / "
+                    f"{concepts_summary['C']['housing_units']}"
+                ),
+                "Zelene pov. FZP (najb.) [%]": best_c.get("fzp_pct"),
+                "Zemeljska dela (najb.) [m³]": best_c.get("earthworks_m3"),
+            }
+        )
+
+        for ck in ("A", "B", "C"):
+            cd = concepts_summary[ck]
+            concept_rows.append(
+                {
+                    "Sklop": cluster_rec["cluster_id"],
+                    "Zasnova": cd["typology_name_sl"],
+                    "Primernost": cd["suitability_sl"],
+                    "Stanovanjske enote": cd["housing_units"],
+                    "Št. stavb": cd["buildings_count"],
+                    "FZ [%]": cd["fz_pct"],
+                    "FI": cd["fi"],
+                    "Zelene površine FZP [%]": cd["fzp_pct"],
+                    "Zemeljska dela [m³]": cd["earthworks_m3"],
+                    "Osončenost [h/dan]": cd["daily_sun_hours"],
+                    "Skupna ocena": cd["overall_score"],
+                }
+            )
+
+    return {
+        "status": "ok",
+        "clusters": clusters_out,
+        "summary_df": pd.DataFrame(summary_rows),
+        "concepts_comparison_df": pd.DataFrame(concept_rows),
+        "legal_note_sl": SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL,
+        "message_sl": f"Najdenih {len(clusters_out)} razvojnih sklopov sosednjih zazidljivih parcel.",
+    }
+

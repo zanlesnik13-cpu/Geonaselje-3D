@@ -50,11 +50,15 @@ from kartografija import (
 )
 from kataster_parcele import (
     PARCEL_LEGAL_STATUS_SL,
+    SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL,
     ParcelSearchRequirements,
     analyze_cadastral_parcels,
+    check_parcel_buildability,
+    cluster_adjacent_parcels_for_settlement,
     fetch_gurs_cadastral_parcels,
     filter_parcels_by_ko_and_number,
     load_uploaded_cadastral_parcels,
+    rerank_top_cadastral_parcels_3d,
     select_parcel_by_click,
 )
 from sky_photo import (
@@ -546,6 +550,9 @@ def _init_session_state() -> None:
         "kp_source_label": "",
         "kp_fetch_warning": "",
         "kp_analysis_res": None,
+        "kp_top5_3d_res": None,
+        "kp_cluster_res": None,
+        "kp_parcel_prices": {},
         "kp_bundle_id": None,
     }
     for k in CRITERIA_KEYS:
@@ -582,6 +589,8 @@ def _clear_mode_dependent_caches() -> None:
     st.session_state["overlay_cache"] = {}
     st.session_state["pa_last_result"] = None
     st.session_state["kp_analysis_res"] = None
+    st.session_state["kp_top5_3d_res"] = None
+    st.session_state["kp_cluster_res"] = None
 
 
 def _switch_app_mode(new_mode: str) -> None:
@@ -4149,6 +4158,9 @@ def _render_cadastral_parcel_finder_panel(
         st.session_state["kp_source_label"] = ""
         st.session_state["kp_fetch_warning"] = ""
         st.session_state["kp_analysis_res"] = None
+        st.session_state["kp_top5_3d_res"] = None
+        st.session_state["kp_cluster_res"] = None
+        st.session_state["kp_parcel_prices"] = {}
         st.session_state["kp_bundle_id"] = cur_bid
 
     with st.expander("🏛️ Dejanske katastrske parcele (GURS KN / uvoz) — Način A (iskanje) in Način B (izbor)", expanded=True):
@@ -4183,6 +4195,8 @@ def _render_cadastral_parcel_finder_panel(
                         st.session_state["kp_source_label"] = f_res["source_label"]
                         st.session_state["kp_fetch_warning"] = ""
                         st.session_state["kp_analysis_res"] = None
+                        st.session_state["kp_top5_3d_res"] = None
+                        st.session_state["kp_cluster_res"] = None
                     else:
                         st.session_state["kp_loaded_gdf"] = None
                         st.session_state["kp_source_label"] = ""
@@ -4201,6 +4215,8 @@ def _render_cadastral_parcel_finder_panel(
                     st.session_state["kp_source_label"] = u_res["source_label"]
                     st.session_state["kp_fetch_warning"] = ""
                     st.session_state["kp_analysis_res"] = None
+                    st.session_state["kp_top5_3d_res"] = None
+                    st.session_state["kp_cluster_res"] = None
                 else:
                     st.session_state["kp_fetch_warning"] = u_res["warning_sl"]
 
@@ -4265,8 +4281,8 @@ def _render_cadastral_parcel_finder_panel(
 
         # MODE A: Automatic search & OPN compliance ranking across loaded real cadastral parcels
         if sel_sm == "mode_a":
-            if st.button("🔎 Analiziraj in razvrsti vse naložene katastrske parcele (D96/TM + OPN)", type="primary", use_container_width=True, key="kp_btn_run_mode_a"):
-                with st.spinner("Izvajam consko prostorsko analizo, OPN dopustnost in preveritev zahtev …"):
+            if st.button("🔎 Analiziraj in razvrsti vse naložene katastrske parcele (D96/TM + OPN + zazidljivost)", type="primary", use_container_width=True, key="kp_btn_run_mode_a"):
+                with st.spinner("Izvajam consko prostorsko analizo, OPN dopustnost in geometrijsko zazidljivost …"):
                     st.session_state["kp_analysis_res"] = analyze_cadastral_parcels(
                         kp_gdf,
                         bundle,
@@ -4275,7 +4291,10 @@ def _render_cadastral_parcel_finder_panel(
                         app_mode=cur_mode,
                         building_typology=cur_typo,
                         opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                        check_buildability=True,
                     )
+                    st.session_state["kp_top5_3d_res"] = None
+                    st.session_state["kp_cluster_res"] = None
 
             kp_res = st.session_state.get("kp_analysis_res")
             if kp_res is not None:
@@ -4295,33 +4314,178 @@ def _render_cadastral_parcel_finder_panel(
 
                 st.dataframe(kp_res["summary_df"], use_container_width=True, hide_index=True)
 
-                recs_to_add = kp_res["recommended_records"][:3] or kp_res["recommended_relaxed_records"][:3]
-                if recs_to_add:
-                    if st.button(
-                        f"➕ Prenesi Top {len(recs_to_add)} priporočenih parcel v 2D-vs-3D primerjavo spodaj",
-                        type="primary",
-                        key="kp_btn_send_top3",
-                    ):
-                        parcels_list.clear()
-                        for r_add in recs_to_add:
-                            parcels_list.append(
-                                {
-                                    "id": uuid.uuid4().hex[:8],
-                                    "name": r_add["name"],
-                                    "source": "gurs_kn",
-                                    "polygon_d96": r_add["polygon_d96"],
-                                    "asking_price_eur": r_add.get("asking_price_eur"),
-                                    "price_per_m2_eur": None,
-                                    "price_mode": "total",
-                                    "manual_road_distance_m": None,
-                                    "manual_driveway_eur": None,
-                                    "manual_utilities_eur": None,
-                                }
-                            )
-                        st.session_state["pa_last_result"] = None
-                        st.rerun()
+                # Top 5 real parcels: optional asking prices + 3D identical-house re-ranking
+                top5_pool = (kp_res["recommended_records"] or kp_res["recommended_relaxed_records"])[:5]
+                if top5_pool:
+                    with st.expander(f"🏗️ 3D prerazvrstitev Top {len(top5_pool)} dejanskih parcel (enaka hiša + nakupne cene)", expanded=True):
+                        st.caption(
+                            "Vnesite znano nakupno ceno za posamezno parcelo (`0` = **Ni podatka** — neznana cena se NIKOLI ne obravnava kot 0 € "
+                            "in se izključi iz primerjave skupnih nakupnih stroškov)."
+                        )
+                        p_prices_state: dict[str, dict[str, Any]] = st.session_state.setdefault("kp_parcel_prices", {})
+                        for idx_p, rec_p in enumerate(top5_pool):
+                            pid_k = str(rec_p["parcel_id"])
+                            cur_cfg = p_prices_state.get(pid_k) or {}
+                            pc1, pc2, pc3 = st.columns([1.8, 0.9, 1.1])
+                            with pc1:
+                                st.markdown(f"**{idx_p + 1}. {rec_p['name']}** ({rec_p['total_area_m2']:,.0f} m² · uporabno {rec_p['usable_area_m2']:,.0f} m²)")
+                            with pc2:
+                                p_mode_sel = st.selectbox(
+                                    "Način cene",
+                                    options=["total", "per_m2"],
+                                    index=0 if cur_cfg.get("price_mode", "total") == "total" else 1,
+                                    format_func=lambda m: "Skupaj [€]" if m == "total" else "Na m² [€/m²]",
+                                    key=f"kp_pmode_{idx_p}",
+                                    label_visibility="collapsed",
+                                )
+                            with pc3:
+                                def_val = (
+                                    float(cur_cfg.get("asking_price_eur") or 0.0)
+                                    if p_mode_sel == "total"
+                                    else float(cur_cfg.get("price_per_m2_eur") or 0.0)
+                                )
+                                entered_v = st.number_input(
+                                    "Cena (0 = Ni podatka)",
+                                    min_value=0.0,
+                                    max_value=5000000.0 if p_mode_sel == "total" else 5000.0,
+                                    value=def_val,
+                                    step=5000.0 if p_mode_sel == "total" else 10.0,
+                                    key=f"kp_pval_{idx_p}",
+                                    label_visibility="collapsed",
+                                )
+                            p_prices_state[pid_k] = {
+                                "price_mode": p_mode_sel,
+                                "asking_price_eur": float(entered_v) if (p_mode_sel == "total" and entered_v > 0) else None,
+                                "price_per_m2_eur": float(entered_v) if (p_mode_sel == "per_m2" and entered_v > 0) else None,
+                            }
+
+                        act_c1, act_c2 = st.columns([1.2, 1.0])
+                        with act_c1:
+                            if st.button(
+                                f"🏗️ Izvedi 3D analizo in prerazvrstitev Top {len(top5_pool)} parcel",
+                                type="primary",
+                                use_container_width=True,
+                                key="kp_btn_run_top5_3d",
+                            ):
+                                cur_pa_w = {k: float(st.session_state.get(f"pa_w_{k}", DEFAULT_PARCEL_WEIGHTS[k])) for k in PARCEL_CRITERIA_KEYS}
+                                with st.spinner("Umeščam enako 3D hišo na Top 5 dejanskih parcel (izkop/nasip, solsticij, dovoz, stroški) …"):
+                                    st.session_state["kp_top5_3d_res"] = rerank_top_cadastral_parcels_3d(
+                                        kp_res,
+                                        bundle,
+                                        top_n=5,
+                                        weights=cur_pa_w,
+                                        preset_key=str(st.session_state.get("pa_preset_key", "uravnotezena_izbira")),
+                                        house_spec=HouseSpec(
+                                            width_m=reqs_obj.house_width_m,
+                                            length_m=reqs_obj.house_length_m,
+                                            floors=reqs_obj.house_floors,
+                                            setback_m=reqs_obj.min_setback_m,
+                                        ),
+                                        parcel_prices=p_prices_state,
+                                        unit_assumptions=st.session_state.get("pa_unit_assumptions"),
+                                        app_mode=cur_mode,
+                                        building_typology=cur_typo,
+                                        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                                    )
+                        with act_c2:
+                            if st.button(
+                                f"➕ Prenesi Top {len(top5_pool)} parcel v studio spodaj",
+                                use_container_width=True,
+                                key="kp_btn_send_top3",
+                            ):
+                                parcels_list.clear()
+                                for r_add in top5_pool:
+                                    pcfg = p_prices_state.get(str(r_add["parcel_id"])) or {}
+                                    parcels_list.append(
+                                        {
+                                            "id": uuid.uuid4().hex[:8],
+                                            "name": r_add["name"],
+                                            "source": "gurs_kn",
+                                            "polygon_d96": r_add["polygon_d96"],
+                                            "asking_price_eur": pcfg.get("asking_price_eur") or r_add.get("asking_price_eur"),
+                                            "price_per_m2_eur": pcfg.get("price_per_m2_eur"),
+                                            "price_mode": pcfg.get("price_mode", "total"),
+                                            "manual_road_distance_m": None,
+                                            "manual_driveway_eur": None,
+                                            "manual_utilities_eur": None,
+                                        }
+                                    )
+                                st.session_state["pa_last_result"] = None
+                                st.rerun()
+
+                        top5_res = st.session_state.get("kp_top5_3d_res")
+                        if top5_res is not None and top5_res.get("status") == "ok":
+                            st.markdown("**Primerjava 2D ranga vs. 3D ranga (enaka hiša na vseh parcelah):**")
+                            st.dataframe(top5_res["summary_2d_vs_3d_df"], use_container_width=True, hide_index=True)
+                            st.markdown("**Finančna primerjava dejanskih parcel (srednji scenarij):**")
+                            st.dataframe(top5_res["financial_df"], use_container_width=True, hide_index=True)
+                            if top5_res.get("cost_basis_sl"):
+                                st.caption(f"ℹ️ {top5_res['cost_basis_sl']}")
+
                 elif cur_mode == "compliant":
                     st.warning("V Načinu 1 nobena izmed naloženih parcel ni v kategoriji ZELENA — preverite stolpec Status OPN ali preklopite na Način 2 za raziskovalni pregled.")
+
+                # Settlement Clustering when namen gradnje == "stanovanjsko_naselje" (also accessible via expander)
+                is_settlement_purpose = reqs_obj.building_purpose == "stanovanjsko_naselje"
+                with st.expander(
+                    "🏘️ Združevanje sosednjih zazidljivih parcel v stanovanjsko naselje (Zasnova A / B / C)",
+                    expanded=is_settlement_purpose,
+                ):
+                    st.warning(f"⚖️ {SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL}")
+                    cl_c1, cl_c2 = st.columns([1.0, 1.4])
+                    with cl_c1:
+                        min_cl_m2 = st.number_input(
+                            "Min. površina razvojnega sklopa [m²]",
+                            min_value=800.0,
+                            max_value=50000.0,
+                            value=2000.0,
+                            step=250.0,
+                            key="kp_cluster_min_m2",
+                        )
+                    with cl_c2:
+                        st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+                        if st.button(
+                            "🏘️ Poišči sosednje razvojne sklope in primerjaj Zasnovo A / B / C",
+                            type="primary" if is_settlement_purpose else "secondary",
+                            use_container_width=True,
+                            key="kp_btn_cluster_settlement",
+                        ):
+                            with st.spinner("Združujem sosednje zazidljive parcele in ocenjujem Zasnovo A, B in C v 3D …"):
+                                st.session_state["kp_cluster_res"] = cluster_adjacent_parcels_for_settlement(
+                                    kp_res,
+                                    bundle,
+                                    app_mode=cur_mode,
+                                    mcda_result=mcda_res,
+                                    min_cluster_area_m2=float(min_cl_m2),
+                                    run_abc_concepts=True,
+                                )
+
+                    cl_res = st.session_state.get("kp_cluster_res")
+                    if cl_res is not None:
+                        if cl_res["status"] == "ok" and cl_res["clusters"]:
+                            st.success(f"✅ {cl_res['message_sl']}")
+                            st.dataframe(cl_res["summary_df"], use_container_width=True, hide_index=True)
+                            st.markdown("**Primerjava urbanističnih zasnov A, B in C na dejanskih sklopih parcel:**")
+                            st.dataframe(cl_res["concepts_comparison_df"], use_container_width=True, hide_index=True)
+
+                            cl_opts = [c["label_sl"] for c in cl_res["clusters"]]
+                            sel_cl_lbl = st.selectbox(
+                                "Prenesi razvojni sklop v 3D delovno okolje (Zavihek 4)",
+                                options=cl_opts,
+                                key="kp_cluster_sel_ws4",
+                            )
+                            if st.button("🚀 Odpri izbrani sklop v 3D zasnovah (Zavihek 4)", key="kp_btn_cluster_to_ws4"):
+                                chosen_cl = cl_res["clusters"][cl_opts.index(sel_cl_lbl)]
+                                if chosen_cl.get("site_info") is not None:
+                                    st.session_state["selected_candidate_site"] = chosen_cl["site_info"]
+                                if chosen_cl.get("gen_bundle") is not None and chosen_cl.get("eval_bundle") is not None:
+                                    st.session_state["model_3d_result"] = {
+                                        "gen": chosen_cl["gen_bundle"],
+                                        "eval": chosen_cl["eval_bundle"],
+                                    }
+                                st.success(f"✅ Sklop **{chosen_cl['cluster_id']}** je naložen v 3D zasnove (Zavihek 4).")
+                        else:
+                            st.info(cl_res.get("message_sl", "Ni ustreznih sklopov parcel."))
 
         # MODE B: Select concrete parcel(s) by K.O. + parcel number OR clicking on map
         else:
