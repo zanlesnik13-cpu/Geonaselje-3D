@@ -4742,3 +4742,217 @@ def render_field_parcel_card_pdf(
     return pdf_out
 
 
+def render_cadastral_top5_pdf(
+    final_report: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    cadastral_analysis: dict[str, Any] | None = None,
+    cluster_res: dict[str, Any] | None = None,
+    municipality_label: str | None = None,
+) -> bytes:
+    """Generate a crisp A4-landscape PDF report of the Top-5 real cadastral parcels (UTF-8 Slovenian, wrapped tables)."""
+    import pandas as pd
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    font_name, font_bold = _register_rl_dejavu_fonts()
+    page_w, _page_h = landscape(A4)
+    margin_x = 11 * mm
+    avail_w = page_w - 2 * margin_x
+
+    muni = str(municipality_label or (spatial_bundle.get("master_grid") or {}).get("municipality_label") or "Slovenija")
+    today_s = date.today().strftime("%d. %m. %Y")
+    disclaimer = str(final_report.get("disclaimer_sl") or "")
+
+    title_st = ParagraphStyle("ct5_title", fontName=font_bold, fontSize=12.5, leading=15.5, textColor=colors.HexColor("#FFFFFF"))
+    sec_st = ParagraphStyle("ct5_sec", fontName=font_bold, fontSize=9.5, leading=12, textColor=colors.HexColor("#0F766E"), spaceBefore=6, spaceAfter=3)
+    body_st = ParagraphStyle("ct5_body", fontName=font_name, fontSize=7.8, leading=10.5, textColor=colors.HexColor("#0F172A"))
+    warn_st = ParagraphStyle("ct5_warn", fontName=font_name, fontSize=7.4, leading=10.0, textColor=colors.HexColor("#7C2D12"))
+    th_st = ParagraphStyle("ct5_th", fontName=font_bold, fontSize=6.7, leading=8.5, textColor=colors.HexColor("#FFFFFF"))
+    td_st = ParagraphStyle("ct5_td", fontName=font_name, fontSize=6.6, leading=8.4, textColor=colors.HexColor("#0F172A"))
+
+    story: list[Any] = []
+
+    # 1. Banner Header
+    hdr_p = Paragraph(
+        f"<b>GEONASELJE 3D — POROČILO DEJANSKIH KATASTRSKIH PARCEL (TOP 5)</b><br/>"
+        f"<font size='8'>Občina: {html.escape(muni)}  ·  Datum: {today_s}  ·  Koordinatni sistem: D96/TM (EPSG:3794)</font>",
+        title_st,
+    )
+    hdr_tbl = Table([[hdr_p]], colWidths=[avail_w])
+    hdr_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#0F766E")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(hdr_tbl)
+    story.append(Spacer(1, 6))
+
+    # 2. Top-5 Comparison Table (13 wrapped columns)
+    story.append(Paragraph("1. Primerjalna tabela najprimernejših dejanskih parcel (do Top 5)", sec_st))
+    if final_report.get("fewer_than_5_note_sl"):
+        clean_note = str(final_report["fewer_than_5_note_sl"]).replace("**", "")
+        story.append(Paragraph(html.escape(clean_note), warn_st))
+        story.append(Spacer(1, 3))
+
+    tdf = final_report.get("table_df")
+    if tdf is not None and not tdf.empty:
+        cols = list(tdf.columns)
+        # Proportional widths summing to 1.0 for the 13 columns
+        weights_map = {
+            "Uvrstitev": 0.045,
+            "Parcelna št. in K.O.": 0.115,
+            "Površina": 0.062,
+            "Uporabna površina": 0.082,
+            "Skladnost z OPN": 0.085,
+            "Naklon": 0.048,
+            "Osončenost": 0.085,
+            "Dostopnost": 0.105,
+            "Možnost umestitve hiše": 0.105,
+            "Ocenjeni stroški": 0.108,
+            "2D-ocena": 0.050,
+            "3D-ocena": 0.050,
+            "Sprememba uvrstitve": 0.060,
+        }
+        raw_w = [weights_map.get(c, 1.0 / max(1, len(cols))) for c in cols]
+        sum_w = sum(raw_w) or 1.0
+        col_widths = [avail_w * (w / sum_w) for w in raw_w]
+
+        tbl_data = [[Paragraph(html.escape(str(c)), th_st) for c in cols]]
+        for _, row in tdf.iterrows():
+            tbl_data.append(
+                [
+                    Paragraph(
+                        html.escape("—" if (pd.isna(row[c]) or row[c] is None) else str(row[c])),
+                        td_st,
+                    )
+                    for c in cols
+                ]
+            )
+        tbl = Table(tbl_data, colWidths=col_widths, repeatRows=1)
+        tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#FFFFFF"), colors.HexColor("#F8FAFC")]),
+                    ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ]
+            )
+        )
+        story.append(tbl)
+    else:
+        story.append(Paragraph("Nobena parcela ne izpolnjuje vseh pogojev za uvrstitev v tabelo primernih parcel.", body_st))
+
+    # 3. Slovenian Justifications
+    justs = final_report.get("justifications") or []
+    if justs:
+        story.append(Spacer(1, 5))
+        story.append(Paragraph("2. Strokovna utemeljitev izbranih parcel", sec_st))
+        for j in justs:
+            txt = str(j.get("text_sl") or "").replace("**", "")
+            story.append(Paragraph(f"<b>#{j.get('rank')}</b> — {html.escape(txt)}", body_st))
+            story.append(Spacer(1, 2))
+
+    # 4. Excluded Parcels Summary
+    excl = final_report.get("excluded_summary") or []
+    if excl:
+        story.append(Spacer(1, 4))
+        story.append(Paragraph("3. Razlogi izključitve preostalih analiziranih parcel", sec_st))
+        for e in excl[:10]:
+            story.append(
+                Paragraph(
+                    f"• <b>{html.escape(str(e.get('parcel_label') or '—'))}</b> "
+                    f"[{html.escape(str(e.get('legal_class') or '—'))}]: {html.escape(str(e.get('reason_sl') or '—'))}",
+                    body_st,
+                )
+            )
+
+    # 5. Optional Settlement Clustering Summary
+    if cluster_res and cluster_res.get("status") == "ok" and cluster_res.get("summary_df") is not None and not cluster_res["summary_df"].empty:
+        story.append(Spacer(1, 5))
+        story.append(Paragraph("4. Razvojni sklopi sosednjih parcel (stanovanjsko naselje — Zasnova A / B / C)", sec_st))
+        cdf = cluster_res["summary_df"]
+        ccols = list(cdf.columns)[:9]
+        cw = [avail_w / len(ccols)] * len(ccols)
+        cdata = [[Paragraph(html.escape(str(c)), th_st) for c in ccols]]
+        for _, crow in cdf.iterrows():
+            cdata.append([Paragraph(html.escape("—" if pd.isna(crow[c]) else str(crow[c])), td_st) for c in ccols])
+        ctbl = Table(cdata, colWidths=cw, repeatRows=1)
+        ctbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F766E")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#FFFFFF"), colors.HexColor("#F0FDFA")]),
+                    ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ]
+            )
+        )
+        story.append(ctbl)
+        if cluster_res.get("legal_note_sl"):
+            story.append(Spacer(1, 2))
+            story.append(Paragraph(html.escape(str(cluster_res["legal_note_sl"])), warn_st))
+
+    # 6. Missing regimes & Mandatory Disclaimer Box
+    if cadastral_analysis and cadastral_analysis.get("missing_regimes_sl"):
+        story.append(Spacer(1, 4))
+        story.append(
+            Paragraph(
+                "<b>Manjkajoči uradni podatkovni sloji (NE pomenijo odsotnosti omejitev):</b> "
+                + html.escape(", ".join(cadastral_analysis["missing_regimes_sl"])),
+                body_st,
+            )
+        )
+    story.append(Spacer(1, 6))
+    disc_tbl = Table([[Paragraph(f"<b>{html.escape(disclaimer)}</b>", warn_st)]], colWidths=[avail_w])
+    disc_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF7ED")),
+                ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#EA580C")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(disc_tbl)
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=landscape(A4),
+        leftMargin=margin_x,
+        rightMargin=margin_x,
+        topMargin=10 * mm,
+        bottomMargin=10 * mm,
+        title=f"GeoNaselje 3D — Top 5 katastrskih parcel ({muni})",
+        author="GeoNaselje 3D",
+    )
+    doc.build(story)
+    pdf_out = buf.getvalue()
+    buf.close()
+    gc.collect()
+    return pdf_out
+
+
+

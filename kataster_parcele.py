@@ -2013,3 +2013,443 @@ def cluster_adjacent_parcels_for_settlement(
         "message_sl": f"Najdenih {len(clusters_out)} razvojnih sklopov sosednjih zazidljivih parcel.",
     }
 
+
+# ---------------------------------------------------------------------------
+# 9. Final Top-5 Comparison Report (13 Columns) & Full Exports (CSV / GeoJSON / CityJSON v2.0)
+# ---------------------------------------------------------------------------
+CADASTRAL_DECISION_DISCLAIMER_SL: str = (
+    "Opozorilo: rezultati predstavljajo izključno informativno prostorsko podporo odločanju. "
+    "Oznaka primernosti ali dopustnosti NE zagotavlja pridobitve gradbenega dovoljenja, NE nadomešča "
+    "uradne lokacijske informacije, geodetskega načrta, projektne dokumentacije ali cenitve ter "
+    "NE pomeni, da je parcela naprodaj ali prosta stvarnih bremen."
+)
+
+
+def build_final_top5_cadastral_report(
+    cadastral_analysis: dict[str, Any],
+    *,
+    top5_3d_res: dict[str, Any] | None = None,
+    max_items: int = 5,
+) -> dict[str, Any]:
+    """Build the final Top-5 comparison table (exact 13 columns) showing ONLY truly suitable real parcels.
+
+    If fewer than 5 parcels are truly suitable, includes ONLY the truly suitable ones and explains
+    explicitly why other parcels were excluded.
+    """
+    records = list(cadastral_analysis.get("records") or [])
+    rec_by_name = {str(r["name"]): r for r in records}
+    rec_by_pid = {str(r["parcel_id"]): r for r in records}
+
+    selected_pairs: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    excluded_summary: list[dict[str, str]] = []
+    used_ids: set[str] = set()
+
+    if top5_3d_res and top5_3d_res.get("status") == "ok" and top5_3d_res.get("comparison_result"):
+        for r3 in top5_3d_res["comparison_result"].get("parcels_ordered_3d") or []:
+            pid = str(r3.get("parcel_id") or r3.get("name"))
+            base_r = rec_by_pid.get(pid) or rec_by_name.get(str(r3["name"])) or r3
+            if r3.get("eligible_3d") and r3.get("rank_3d") is not None and len(selected_pairs) < max_items:
+                selected_pairs.append((base_r, r3))
+                used_ids.add(str(base_r.get("parcel_id") or base_r.get("name")))
+            else:
+                reason = (
+                    (r3.get("placement_3d") or {}).get("non_fit_reason_sl")
+                    or r3.get("legal_block_reason_sl")
+                    or "Parcela ne izpolnjuje pravnih ali geometrijskih pogojev umestitve."
+                )
+                excluded_summary.append(
+                    {
+                        "parcel_label": str(base_r.get("name") or r3.get("name")),
+                        "legal_class": str(base_r.get("legal_class") or "—"),
+                        "reason_sl": str(reason),
+                    }
+                )
+    else:
+        for r in cadastral_analysis.get("recommended_records") or []:
+            if len(selected_pairs) >= max_items:
+                break
+            if r.get("is_mode1_eligible") and r.get("is_buildable_geom", True) and r.get("meets_requirements"):
+                selected_pairs.append((r, None))
+                used_ids.add(str(r["parcel_id"]))
+
+    # Record why other analyzed parcels were excluded (for transparent explanation when < 5 pass)
+    for r in records:
+        pid = str(r.get("parcel_id") or r.get("name"))
+        if pid in used_ids:
+            continue
+        if any(e["parcel_label"] == str(r.get("name")) for e in excluded_summary):
+            continue
+        if not r.get("is_mode1_eligible"):
+            isect = r.get("intersection") or {}
+            rsn = str(isect.get("block_reason_sl") or r.get("legal_status_full_sl") or "Izključeno v Načinu 1 (OPN)")
+        elif r.get("requirement_failures_sl"):
+            rsn = "; ".join(str(x) for x in r["requirement_failures_sl"][:3])
+        else:
+            rsn = "Ni uvrščena med Top 5 (nižja skupna ocena od izbranih parcel)."
+        excluded_summary.append(
+            {
+                "parcel_label": str(r.get("name")),
+                "legal_class": str(r.get("legal_class") or "—"),
+                "reason_sl": rsn,
+            }
+        )
+
+    rows: list[dict[str, Any]] = []
+    justifications: list[dict[str, Any]] = []
+
+    for idx_u, (base_r, r3) in enumerate(selected_pairs, start=1):
+        pnum = str(base_r.get("parcel_number") or "—")
+        ko_n = str(base_r.get("ko_name") or "Ni podatka")
+        ko_c = str(base_r.get("ko_code") or "")
+        ko_full = f"{pnum} · K.O. {ko_n}" + (f" ({ko_c})" if (ko_c and ko_c != "Ni podatka") else "")
+
+        tot_m2 = float(base_r.get("total_area_m2") or 0.0)
+        us_m2 = float(base_r.get("usable_area_m2") or 0.0)
+        sl_v = base_r.get("mean_slope_deg")
+        sl_txt = f"{float(sl_v):.1f}°" if sl_v is not None else "Ni podatka"
+
+        p3 = (r3.get("placement_3d") or {}) if r3 else {}
+        sol_d = p3.get("solstice") or {}
+        if r3 and p3.get("fits") and sol_d.get("winter_sun_hours") is not None:
+            sun_txt = f"{sol_d['winter_sun_hours']:.1f} h zima / {sol_d['summer_sun_hours']:.1f} h poletje"
+        elif base_r.get("mean_solar_index") is not None:
+            sun_txt = f"{float(base_r['mean_solar_index']):.0f}/100 ({base_r.get('aspect_dir_sl', '—')})"
+        else:
+            sun_txt = "Ni podatka"
+
+        dr_m = (r3.get("dist_roads_m") if r3 else None) or base_r.get("dist_roads_m")
+        ds_m = (r3.get("dist_services_m") if r3 else None) or base_r.get("dist_services_m")
+        dr_route = (r3.get("driveway_route") or {}) if r3 else {}
+        if dr_route.get("status") == "ok" and dr_route.get("route_length_m") is not None:
+            acc_txt = f"Cesta {dr_route['route_length_m']:.0f} m (maks. {dr_route.get('max_slope_pct', 0.0):.1f} %)"
+        elif dr_m is not None:
+            acc_txt = f"Cesta ~{float(dr_m):.0f} m"
+        else:
+            acc_txt = "Cesta: Ni podatka (OSM)"
+        if ds_m is not None:
+            acc_txt += f" · Storitve ~{float(ds_m):.0f} m"
+
+        bld = (r3.get("buildability") if r3 else None) or base_r.get("buildability") or {}
+        if r3 and p3.get("fits"):
+            fit_txt = str(p3.get("fit_status_sl") or "Da")
+        elif bld:
+            fit_txt = str(bld.get("status_sl") or "—")
+        else:
+            fit_txt = "Ni preverjeno"
+
+        if r3 and r3.get("cost_3d"):
+            c3 = r3["cost_3d"]["base"]
+            if c3.get("purchase_price_eur") is not None and c3.get("total_cost_eur") is not None:
+                cost_txt = f"{fmt_eur(c3['total_cost_eur'])} (nakup + priprava)"
+            elif c3.get("prep_cost_eur") is not None:
+                cost_txt = f"Priprava {fmt_eur(c3['prep_cost_eur'])} (nakupna cena: Ni podatka)"
+            else:
+                cost_txt = "Ni podatka"
+        else:
+            ask_p = base_r.get("asking_price_eur")
+            cost_txt = f"Nakup {fmt_eur(ask_p)} (priprava po 3D)" if ask_p is not None else "Ni podatka"
+
+        sc2d = float(r3["score_2d"]) if r3 else float(base_r.get("rank_score") or 0.0)
+        sc3d: float | None = float(r3["score_3d"]) if (r3 and r3.get("eligible_3d")) else None
+        if r3 and r3.get("rank_2d") is not None and r3.get("rank_3d") is not None:
+            d_rk = int(r3["rank_2d"]) - int(r3["rank_3d"])
+            sgn = f"+{d_rk}" if d_rk > 0 else str(d_rk)
+            chg_txt = f"#{r3['rank_2d']} → #{r3['rank_3d']} ({sgn})"
+        else:
+            chg_txt = "—"
+
+        rows.append(
+            {
+                "Uvrstitev": idx_u,
+                "Parcelna št. in K.O.": ko_full,
+                "Površina": f"{tot_m2:,.0f} m²",
+                "Uporabna površina": f"{us_m2:,.0f} m² ({float(base_r.get('buildable_share_pct') or 0.0):.0f} %)",
+                "Skladnost z OPN": str(base_r.get("legal_status_sl") or "—"),
+                "Naklon": sl_txt,
+                "Osončenost": sun_txt,
+                "Dostopnost": acc_txt,
+                "Možnost umestitve hiše": fit_txt,
+                "Ocenjeni stroški": cost_txt,
+                "2D-ocena": round(sc2d, 1),
+                "3D-ocena": round(sc3d, 1) if sc3d is not None else None,
+                "Sprememba uvrstitve": chg_txt,
+            }
+        )
+
+        # Concise Slovenian justification strictly from actual values
+        j_parts = [
+            f"Parcela **{ko_full}** ({tot_m2:,.0f} m², uporabna {us_m2:,.0f} m²) je skladna z OPN ({base_r.get('legal_status_sl')})",
+            f"ima povprečni naklon {sl_txt} ter osončenost {sun_txt}",
+        ]
+        if r3 and p3.get("fits"):
+            j_parts.append(
+                f"3D umestitev hiše ({p3['fit_status_sl']}) zahteva ~{p3['total_earthworks_m3']:.0f} m³ zemeljskih del in ohranja ~{p3['usable_garden_m2']:.0f} m² uporabnega vrta"
+            )
+            if chg_txt != "—":
+                j_parts.append(f"uvrstitev 2D→3D: {chg_txt}")
+        elif bld.get("is_buildable"):
+            j_parts.append(
+                f"želena hiša se geometrijsko prilega ob odmiku {bld['effective_setback_m']:.1f} m (preostali vrt ~{bld['remaining_garden_m2']:.0f} m²)"
+            )
+        justifications.append(
+            {
+                "rank": idx_u,
+                "parcel_label": ko_full,
+                "text_sl": "; ".join(j_parts) + ".",
+            }
+        )
+
+    fewer_note = ""
+    if len(selected_pairs) == 0:
+        fewer_note = (
+            "Nobena izmed analiziranih dejanskih parcel ne izpolnjuje vseh pravnih (OPN) in geometrijskih pogojev. "
+            "Spodaj so navedeni konkretni razlogi izključitve po parcelah."
+        )
+    elif len(selected_pairs) < max_items:
+        fewer_note = (
+            f"Prikazanih je le **{len(selected_pairs)}** resnično primernih parcel (namesto {max_items}), "
+            f"saj preostale parcele niso prestale OPN skladnosti, geometrijske zazidljivosti ali uporabniških zahtev."
+        )
+
+    return {
+        "suitable_count": len(selected_pairs),
+        "table_df": pd.DataFrame(rows),
+        "justifications": justifications,
+        "excluded_summary": excluded_summary,
+        "fewer_than_5_note_sl": fewer_note,
+        "disclaimer_sl": CADASTRAL_DECISION_DISCLAIMER_SL,
+        "selected_pairs": selected_pairs,
+    }
+
+
+def export_cadastral_results_csv(final_report: dict[str, Any]) -> bytes:
+    """Export the Top-5 real parcels comparison table to UTF-8-SIG CSV bytes (Excel-ready Slovenian diacritics)."""
+    df = final_report.get("table_df")
+    if df is None or not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame()
+    return df.to_csv(index=False).encode("utf-8-sig")
+
+
+def export_cadastral_results_geojson(
+    cadastral_analysis: dict[str, Any],
+    *,
+    top5_3d_res: dict[str, Any] | None = None,
+) -> bytes:
+    """Export analyzed real cadastral parcels, buildable envelopes, and proposed house footprints as WGS84 GeoJSON."""
+    import json
+
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    rec3d_map: dict[str, dict[str, Any]] = {}
+    if top5_3d_res and top5_3d_res.get("status") == "ok" and top5_3d_res.get("comparison_result"):
+        for r3 in top5_3d_res["comparison_result"].get("parcels_ordered_3d") or []:
+            rec3d_map[str(r3.get("parcel_id") or r3.get("name"))] = r3
+            rec3d_map[str(r3.get("name"))] = r3
+
+    features: list[dict[str, Any]] = []
+    for rec in cadastral_analysis.get("records") or []:
+        poly = rec.get("polygon_d96")
+        if poly is None or poly.is_empty:
+            continue
+        pid = str(rec.get("parcel_id") or rec.get("parcel_number"))
+        r3 = rec3d_map.get(pid) or rec3d_map.get(str(rec.get("name")))
+        c3 = (r3.get("cost_3d") or {}).get("base") if r3 else {}
+        p3 = (r3.get("placement_3d") or {}) if r3 else {}
+        bld = (r3.get("buildability") if r3 else None) or rec.get("buildability") or {}
+
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": shapely_mapping(shapely_transform(to_wgs, poly)),
+                "properties": {
+                    "feature_type": "parcel",
+                    "parcel_id": pid,
+                    "parcel_number": str(rec.get("parcel_number") or ""),
+                    "ko_code": str(rec.get("ko_code") or ""),
+                    "ko_name": str(rec.get("ko_name") or ""),
+                    "legal_class": str(rec.get("legal_class") or ""),
+                    "total_area_m2": rec.get("total_area_m2"),
+                    "usable_area_m2": rec.get("usable_area_m2"),
+                    "buildable_share_pct": rec.get("buildable_share_pct"),
+                    "mean_slope_deg": rec.get("mean_slope_deg"),
+                    "mean_solar_index": rec.get("mean_solar_index"),
+                    "dist_roads_m": rec.get("dist_roads_m"),
+                    "dist_services_m": rec.get("dist_services_m"),
+                    "score_2d": r3.get("score_2d") if r3 else rec.get("rank_score"),
+                    "score_3d": r3.get("score_3d") if (r3 and r3.get("eligible_3d")) else None,
+                    "rank_2d": r3.get("rank_2d") if r3 else None,
+                    "rank_3d": r3.get("rank_3d") if r3 else None,
+                    "fits_house": bool(p3.get("fits")) if r3 else bool(bld.get("house_fits_geometrically", False)),
+                    "asking_price_eur": c3.get("purchase_price_eur") if c3 else rec.get("asking_price_eur"),
+                    "prep_cost_eur": c3.get("prep_cost_eur") if c3 else None,
+                    "total_cost_eur": c3.get("total_cost_eur") if c3 else None,
+                },
+            }
+        )
+
+        env_poly = bld.get("buildable_envelope_d96")
+        if env_poly is not None and not env_poly.is_empty:
+            features.append(
+                {
+                    "type": "Feature",
+                    "geometry": shapely_mapping(shapely_transform(to_wgs, env_poly)),
+                    "properties": {
+                        "feature_type": "buildable_envelope",
+                        "parcel_id": pid,
+                        "parcel_number": str(rec.get("parcel_number") or ""),
+                        "envelope_area_m2": round(float(env_poly.area), 1),
+                        "effective_setback_m": bld.get("effective_setback_m"),
+                    },
+                }
+            )
+
+        h_poly = p3.get("house_poly_d96") if p3.get("fits") else (bld.get("house_poly_d96") if bld.get("house_fits_geometrically") else None)
+        if h_poly is not None and not h_poly.is_empty:
+            features.append(
+                {
+                    "type": "Feature",
+                    "geometry": shapely_mapping(shapely_transform(to_wgs, h_poly)),
+                    "properties": {
+                        "feature_type": "proposed_house",
+                        "parcel_id": pid,
+                        "parcel_number": str(rec.get("parcel_number") or ""),
+                        "orientation_deg": p3.get("orientation_deg") if p3.get("fits") else bld.get("orientation_deg"),
+                        "total_earthworks_m3": p3.get("total_earthworks_m3") if p3.get("fits") else bld.get("total_earthworks_m3"),
+                    },
+                }
+            )
+
+    fc = {
+        "type": "FeatureCollection",
+        "name": "geonaselje_3d_katastrske_parcele",
+        "metadata": {
+            "disclaimer_sl": CADASTRAL_DECISION_DISCLAIMER_SL,
+            "source_crs": EPSG_D96TM,
+            "export_crs": EPSG_WGS84,
+        },
+        "features": features,
+    }
+    return json.dumps(fc, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def export_cadastral_results_cityjson(
+    cadastral_analysis: dict[str, Any],
+    spatial_bundle: dict[str, Any],
+    *,
+    top5_3d_res: dict[str, Any] | None = None,
+    lod_level: str = "LoD 2",
+) -> tuple[bytes, dict[str, Any]]:
+    """Export placed 3D residential houses on real cadastral parcels to strictly valid CityJSON v2.0 (EPSG:3794)."""
+    from model_3d import export_settlement_to_cityjson
+
+    reqs = cadastral_analysis.get("requirements") or {}
+    hw = float(reqs.get("house_width_m", 12.0))
+    hl = float(reqs.get("house_length_m", 10.0))
+    floors = int(reqs.get("house_floors", 2))
+    eave_h = round(floors * 3.1 + 0.6, 2)
+    ridge_h = round(eave_h + 2.4, 2)
+
+    proposed_buildings: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    if top5_3d_res and top5_3d_res.get("status") == "ok" and top5_3d_res.get("comparison_result"):
+        for idx_b, r3 in enumerate(top5_3d_res["comparison_result"].get("parcels_ordered_3d") or [], start=1):
+            p3 = r3.get("placement_3d") or {}
+            if not p3.get("fits") or p3.get("house_poly_d96") is None:
+                continue
+            hpoly = p3["house_poly_d96"]
+            pnum = str(r3.get("parcel_number") or r3.get("name") or f"P{idx_b}")
+            bid = f"PARC-{pnum.replace('/', '_')}"
+            if bid in seen_ids:
+                bid = f"{bid}_{idx_b}"
+            seen_ids.add(bid)
+            fp_m2 = round(float(hpoly.area), 1)
+            proposed_buildings.append(
+                {
+                    "id": bid,
+                    "concept_key": "A",
+                    "typology_sl": f"Enostanovanjska hiša (Parc. {pnum})",
+                    "poly_d96": hpoly,
+                    "width_m": hw,
+                    "length_m": hl,
+                    "angle_deg": float(p3.get("orientation_deg") or 0.0),
+                    "floors": floors,
+                    "height_m": eave_h,
+                    "eave_height_m": eave_h,
+                    "ridge_height_m": ridge_h,
+                    "roof_type": "gable",
+                    "z_pad_m": float(p3.get("pad_z_m") or 0.0),
+                    "base_elev_m": float(p3.get("pad_z_m") or 0.0),
+                    "footprint_m2": fp_m2,
+                    "btp_m2": round(fp_m2 * floors, 1),
+                    "units": 1,
+                    "parking_spaces": 2,
+                    "daily_sun_hours": float(p3.get("actual_solar_hours") or 0.0),
+                    "solar_unshaded_pct": float(p3.get("daily_unshaded_pct") or 100.0),
+                    "slope_deg": float(r3.get("mean_slope_deg") or 0.0),
+                    "cut_m3": float(p3.get("cut_m3") or 0.0),
+                    "fill_m3": float(p3.get("fill_m3") or 0.0),
+                    "net_balance_m3": round(float(p3.get("cut_m3") or 0.0) - float(p3.get("fill_m3") or 0.0), 1),
+                }
+            )
+    else:
+        for idx_b, rec in enumerate((cadastral_analysis.get("recommended_records") or [])[:5], start=1):
+            bld = rec.get("buildability") or {}
+            if not bld.get("house_fits_geometrically") or bld.get("house_poly_d96") is None:
+                continue
+            hpoly = bld["house_poly_d96"]
+            pnum = str(rec.get("parcel_number") or f"P{idx_b}")
+            bid = f"PARC-{pnum.replace('/', '_')}"
+            if bid in seen_ids:
+                bid = f"{bid}_{idx_b}"
+            seen_ids.add(bid)
+            fp_m2 = round(float(hpoly.area), 1)
+            proposed_buildings.append(
+                {
+                    "id": bid,
+                    "concept_key": "A",
+                    "typology_sl": f"Enostanovanjska hiša (Parc. {pnum})",
+                    "poly_d96": hpoly,
+                    "width_m": hw,
+                    "length_m": hl,
+                    "angle_deg": float(bld.get("orientation_deg") or 0.0),
+                    "floors": floors,
+                    "height_m": eave_h,
+                    "eave_height_m": eave_h,
+                    "ridge_height_m": ridge_h,
+                    "roof_type": "gable",
+                    "z_pad_m": float(bld.get("pad_z_m") or 0.0),
+                    "base_elev_m": float(bld.get("pad_z_m") or 0.0),
+                    "footprint_m2": fp_m2,
+                    "btp_m2": round(fp_m2 * floors, 1),
+                    "units": 1,
+                    "parking_spaces": 2,
+                    "daily_sun_hours": 0.0,
+                    "solar_unshaded_pct": 100.0,
+                    "slope_deg": float(rec.get("mean_slope_deg") or 0.0),
+                    "cut_m3": float(bld.get("cut_m3") or 0.0),
+                    "fill_m3": float(bld.get("fill_m3") or 0.0),
+                    "net_balance_m3": round(float(bld.get("cut_m3") or 0.0) - float(bld.get("fill_m3") or 0.0), 1),
+                }
+            )
+
+    concept_stub = {
+        "key": "A",
+        "spec": {
+            "name_sl": "Katastrske parcele — predlagane stanovanjske stavbe",
+            "short_sl": "Katastrske parcele",
+        },
+        "proposed_buildings": proposed_buildings,
+        "roads_d96": [],
+        "green_polygons_d96": [],
+    }
+    _cj_dict, cj_bytes, val_rep = export_settlement_to_cityjson(
+        concept_stub,
+        None,
+        spatial_bundle,
+        lod_level=lod_level,
+        include_roads=False,
+        include_green=False,
+    )
+    return cj_bytes, val_rep
+
+

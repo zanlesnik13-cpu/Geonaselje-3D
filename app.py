@@ -46,15 +46,21 @@ from kartografija import (
     build_full_elaborat_pdf,
     get_elaborat_municipality_slug,
     get_elaborat_pdf_filename,
+    render_cadastral_top5_pdf,
     render_field_parcel_card_pdf,
 )
 from kataster_parcele import (
+    CADASTRAL_DECISION_DISCLAIMER_SL,
     PARCEL_LEGAL_STATUS_SL,
     SETTLEMENT_CLUSTERING_LEGAL_NOTE_SL,
     ParcelSearchRequirements,
     analyze_cadastral_parcels,
+    build_final_top5_cadastral_report,
     check_parcel_buildability,
     cluster_adjacent_parcels_for_settlement,
+    export_cadastral_results_cityjson,
+    export_cadastral_results_csv,
+    export_cadastral_results_geojson,
     fetch_gurs_cadastral_parcels,
     filter_parcels_by_ko_and_number,
     load_uploaded_cadastral_parcels,
@@ -69,6 +75,7 @@ from map_overlay import (
     GURS_KN_LAYERS,
     GURS_WMS_ENDPOINT,
     build_horizontal_colorbar_html,
+    build_interactive_cadastral_parcel_map,
     build_satellite_slippy_map,
     raster_to_map_overlay_png,
 )
@@ -4163,7 +4170,8 @@ def _render_cadastral_parcel_finder_panel(
         st.session_state["kp_parcel_prices"] = {}
         st.session_state["kp_bundle_id"] = cur_bid
 
-    with st.expander("🏛️ Dejanske katastrske parcele (GURS KN / uvoz) — Način A (iskanje) in Način B (izbor)", expanded=True):
+    with st.container(border=True):
+        st.markdown("### 🏛️ Dejanske katastrske parcele (GURS KN / uvoz) — Način A (iskanje) in Način B (izbor)")
         sm_opts = ["mode_a", "mode_b"]
         cur_sm = str(st.session_state.get("kp_search_mode", "mode_a"))
         if cur_sm not in sm_opts:
@@ -4486,6 +4494,191 @@ def _render_cadastral_parcel_finder_panel(
                                 st.success(f"✅ Sklop **{chosen_cl['cluster_id']}** je naložen v 3D zasnove (Zavihek 4).")
                         else:
                             st.info(cl_res.get("message_sl", "Ni ustreznih sklopov parcel."))
+
+                # --- INTERACTIVE CADASTRAL PARCEL MAP (9 toggleable layers + scrollable popups) ---
+                with st.expander("🗺️ Interaktivna karta dejanskih parcel (ortofoto, meje, OPN, MCDA, omejitve, stavbe, Top 5)", expanded=True):
+                    all_recs_m = kp_res.get("records") or []
+                    sel_pid_cur = st.session_state.get("kp_map_selected_pid")
+                    imap = build_interactive_cadastral_parcel_map(
+                        bundle,
+                        kp_res,
+                        top5_3d_res=st.session_state.get("kp_top5_3d_res"),
+                        mcda_result=mcda_res,
+                        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                        selected_parcel_id=sel_pid_cur,
+                    )
+                    map_ret = st_folium(
+                        imap,
+                        height=500,
+                        use_container_width=True,
+                        returned_objects=["last_clicked"],
+                        key="kp_interactive_parcel_map",
+                    )
+                    clk_m = (map_ret or {}).get("last_clicked")
+                    if isinstance(clk_m, dict) and clk_m.get("lat") is not None and clk_m.get("lng") is not None:
+                        hit_clk = select_parcel_by_click(kp_gdf, float(clk_m["lat"]), float(clk_m["lng"]))
+                        if hit_clk is not None:
+                            st.session_state["kp_map_selected_pid"] = str(hit_clk["parcel_id"])
+                            sel_pid_cur = str(hit_clk["parcel_id"])
+
+                    if all_recs_m:
+                        rec_opts = [f"{r['name']} · {r['legal_status_sl']} ({r['total_area_m2']:,.0f} m²)" for r in all_recs_m[:80]]
+                        def_idx = 0
+                        if sel_pid_cur:
+                            for ii_r, rr in enumerate(all_recs_m[:80]):
+                                if str(rr["parcel_id"]) == str(sel_pid_cur):
+                                    def_idx = ii_r
+                                    break
+                        sel_rec_lbl = st.selectbox(
+                            "Izbrana parcela na karti (kliknite parcelo ali izberite iz seznama)",
+                            options=rec_opts,
+                            index=def_idx,
+                            key="kp_map_sel_parcel_box",
+                        )
+                        chosen_rec = all_recs_m[rec_opts.index(sel_rec_lbl)]
+                        st.session_state["kp_map_selected_pid"] = str(chosen_rec["parcel_id"])
+
+                        ba1, ba2 = st.columns(2)
+                        with ba1:
+                            if st.button("➕ Dodaj v primerjavo", type="primary", use_container_width=True, key="kp_map_btn_add_compare"):
+                                pcfg_sel = (st.session_state.get("kp_parcel_prices") or {}).get(str(chosen_rec["parcel_id"])) or {}
+                                parcels_list.append(
+                                    {
+                                        "id": uuid.uuid4().hex[:8],
+                                        "name": chosen_rec["name"],
+                                        "source": "gurs_kn",
+                                        "polygon_d96": chosen_rec["polygon_d96"],
+                                        "asking_price_eur": pcfg_sel.get("asking_price_eur") or chosen_rec.get("asking_price_eur"),
+                                        "price_per_m2_eur": pcfg_sel.get("price_per_m2_eur"),
+                                        "price_mode": pcfg_sel.get("price_mode", "total"),
+                                        "manual_road_distance_m": None,
+                                        "manual_driveway_eur": None,
+                                        "manual_utilities_eur": None,
+                                    }
+                                )
+                                st.session_state["pa_last_result"] = None
+                                st.success(f"✅ Parcela **{chosen_rec['name']}** je dodana v primerjavo parcel spodaj.")
+                                st.rerun()
+                        with ba2:
+                            if st.button("🏠 Prikaži možnosti pozidave", use_container_width=True, key="kp_map_btn_show_buildability"):
+                                st.session_state["kp_show_buildability_pid"] = str(chosen_rec["parcel_id"])
+
+                        if st.session_state.get("kp_show_buildability_pid") == str(chosen_rec["parcel_id"]):
+                            bld_info = chosen_rec.get("buildability") or check_parcel_buildability(
+                                chosen_rec["polygon_d96"],
+                                bundle,
+                                house_width_m=reqs_obj.house_width_m,
+                                house_length_m=reqs_obj.house_length_m,
+                                house_floors=reqs_obj.house_floors,
+                                min_setback_m=reqs_obj.min_setback_m,
+                                min_garden_m2=reqs_obj.min_garden_m2,
+                                app_mode=cur_mode,
+                                building_typology=cur_typo,
+                                opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                                precomputed_isect=chosen_rec.get("intersection"),
+                            )
+                            st.markdown(f"#### 🏠 Možnosti pozidave — {chosen_rec['name']}")
+                            bm1, bm2, bm3, bm4 = st.columns(4)
+                            with bm1:
+                                st.metric("Gradbeno polje (po odmiku)", f"{bld_info.get('buildable_envelope_area_m2', 0.0):,.0f} m²")
+                            with bm2:
+                                st.metric("Uporabljen odmik", f"{bld_info.get('effective_setback_m', reqs_obj.min_setback_m):.1f} m")
+                            with bm3:
+                                st.metric("Preostali vrt", f"{bld_info.get('remaining_garden_m2', 0.0):,.0f} m²")
+                            with bm4:
+                                ew_b = bld_info.get("total_earthworks_m3")
+                                st.metric("Zemeljska dela (hiša)", f"{ew_b:,.0f} m³" if ew_b is not None else "—")
+                            st.info(
+                                f"**Status:** {bld_info.get('status_sl', '—')}  |  "
+                                f"**Dovoz:** {bld_info.get('driveway_status_sl', '—')}  |  "
+                                f"**Parkirišča ({bld_info.get('parking_spaces', 2)} PM):** "
+                                f"{'✅ Da' if bld_info.get('parking_feasible') else '🚫 Ne'}"
+                            )
+                            for rej_s in bld_info.get("rejection_reasons_sl") or []:
+                                st.error(f"🚫 {rej_s}")
+                            for wrn_s in bld_info.get("warnings_sl") or []:
+                                st.warning(f"⚠️ {wrn_s}")
+
+                # --- FINAL TOP-5 COMPARISON TABLE (13 COLUMNS) & FULL EXPORTS (PDF / CSV / GeoJSON / CityJSON v2.0) ---
+                with st.expander("🏆 Končna primerjalna tabela Top 5 dejanskih parcel in izvoz (PDF / CSV / GeoJSON / CityJSON v2.0)", expanded=True):
+                    final_rep = build_final_top5_cadastral_report(
+                        kp_res,
+                        top5_3d_res=st.session_state.get("kp_top5_3d_res"),
+                        max_items=5,
+                    )
+                    if final_rep.get("fewer_than_5_note_sl"):
+                        st.info(final_rep["fewer_than_5_note_sl"])
+                    if not final_rep["table_df"].empty:
+                        st.dataframe(final_rep["table_df"], use_container_width=True, hide_index=True)
+                        st.markdown("**Kratka utemeljitev izbranih parcel:**")
+                        for j_item in final_rep.get("justifications") or []:
+                            st.markdown(f"- **#{j_item['rank']}:** {j_item['text_sl']}")
+                    else:
+                        st.warning("Nobena parcela ne izpolnjuje vseh pogojev za uvrstitev na seznam primernih parcel.")
+
+                    if final_rep.get("excluded_summary"):
+                        with st.container(border=True):
+                            st.markdown(f"**📋 Razlogi izključitve preostalih parcel ({len(final_rep['excluded_summary'])}):**")
+                            for ex_it in final_rep["excluded_summary"][:15]:
+                                st.markdown(f"- **{ex_it['parcel_label']}** `[{ex_it['legal_class']}]`: {ex_it['reason_sl']}")
+
+                    # 4 Export Formats: PDF, CSV, GeoJSON, CityJSON v2.0
+                    muni_slug_kp = get_elaborat_municipality_slug(bundle)
+                    ex1, ex2, ex3, ex4 = st.columns(4)
+                    with ex1:
+                        pdf_top5 = render_cadastral_top5_pdf(
+                            final_rep,
+                            bundle,
+                            cadastral_analysis=kp_res,
+                            cluster_res=st.session_state.get("kp_cluster_res"),
+                        )
+                        st.download_button(
+                            "📄 Poročilo Top 5 (.pdf)",
+                            data=pdf_top5,
+                            file_name=f"geonaselje_3d_parcele_top5_{muni_slug_kp}.pdf",
+                            mime="application/pdf",
+                            use_container_width=True,
+                            key="kp_dl_pdf",
+                        )
+                    with ex2:
+                        csv_top5 = export_cadastral_results_csv(final_rep)
+                        st.download_button(
+                            "📊 Tabela Top 5 (.csv)",
+                            data=csv_top5,
+                            file_name=f"geonaselje_3d_parcele_top5_{muni_slug_kp}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                            key="kp_dl_csv",
+                        )
+                    with ex3:
+                        gj_kp = export_cadastral_results_geojson(
+                            kp_res,
+                            top5_3d_res=st.session_state.get("kp_top5_3d_res"),
+                        )
+                        st.download_button(
+                            "🌍 Parcele + stavbe (.geojson)",
+                            data=gj_kp,
+                            file_name=f"geonaselje_3d_parcele_{muni_slug_kp}.geojson",
+                            mime="application/geo+json",
+                            use_container_width=True,
+                            key="kp_dl_geojson",
+                        )
+                    with ex4:
+                        cj_bytes, cj_val = export_cadastral_results_cityjson(
+                            kp_res,
+                            bundle,
+                            top5_3d_res=st.session_state.get("kp_top5_3d_res"),
+                        )
+                        st.download_button(
+                            "🧊 3D hiše CityJSON v2.0",
+                            data=cj_bytes,
+                            file_name=f"geonaselje_3d_parcele_{muni_slug_kp}.city.json",
+                            mime="application/json",
+                            use_container_width=True,
+                            key="kp_dl_cityjson",
+                        )
+
+                    st.warning(f"⚖️ {CADASTRAL_DECISION_DISCLAIMER_SL}")
 
         # MODE B: Select concrete parcel(s) by K.O. + parcel number OR clicking on map
         else:

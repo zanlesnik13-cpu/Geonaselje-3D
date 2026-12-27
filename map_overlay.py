@@ -1377,3 +1377,501 @@ def build_zoomable_swipe_map(
 """
     return html_doc
 
+
+def _parcel_strengths_weaknesses(
+    rec: dict[str, Any],
+    rec_3d: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Derive factual strengths, weaknesses, and exclusion reasons from real computed parcel attributes."""
+    strengths: list[str] = []
+    weaknesses: list[str] = []
+    exclusions: list[str] = []
+
+    lc = str(rec.get("legal_class") or "SIVA")
+    if lc == "ZELENA":
+        strengths.append("Skladno z OPN (ZELENA cona brez zaznanih trdih izključitev)")
+    elif lc == "RUMENA":
+        exclusions.append("Pogojna cona (RUMENA) — potrebna dodatna soglasja / preveritve")
+    elif lc == "RDEČA":
+        isect = rec.get("intersection") or {}
+        blk = str(isect.get("block_reason_sl") or "Zaznana izključujoča omejitev OPN / pravni režim")
+        exclusions.append(blk)
+    else:
+        exclusions.append("SIVA — manjka uradni OPN ali premalo podatkov za zanesljivo presojo")
+
+    for rf in rec.get("requirement_failures_sl") or []:
+        if rf not in exclusions:
+            exclusions.append(str(rf))
+
+    sl = rec.get("mean_slope_deg")
+    if sl is not None:
+        if float(sl) <= 6.0:
+            strengths.append(f"Raven do blag teren (povp. naklon {float(sl):.1f}°)")
+        elif float(sl) >= 14.0:
+            weaknesses.append(f"Strmejši teren (povp. naklon {float(sl):.1f}° — višji izkopi)")
+
+    sol = rec.get("mean_solar_index")
+    if sol is not None:
+        if float(sol) >= 65.0:
+            strengths.append(f"Dobra osončenost ({float(sol):.0f}/100, lega {rec.get('aspect_dir_sl', '—')})")
+        elif float(sol) < 45.0:
+            weaknesses.append(f"Slabša osončenost ({float(sol):.0f}/100, lega {rec.get('aspect_dir_sl', '—')})")
+
+    dr = rec.get("dist_roads_m")
+    if dr is not None:
+        if float(dr) <= 60.0:
+            strengths.append(f"Neposredna bližina javne ceste (~{float(dr):.0f} m)")
+        elif float(dr) > 200.0:
+            weaknesses.append(f"Daljši dostop do javne ceste (~{float(dr):.0f} m)")
+    else:
+        weaknesses.append("Oddaljenost od ceste ni preverjena (OSM nedosegljiv)")
+
+    ds = rec.get("dist_services_m")
+    if ds is not None:
+        if float(ds) <= 800.0:
+            strengths.append(f"Blizu javnih storitev (~{float(ds):.0f} m)")
+        elif float(ds) > 2000.0:
+            weaknesses.append(f"Večja oddaljenost od javnih storitev (~{float(ds):.0f} m)")
+
+    bld = rec.get("buildability") or {}
+    if bld.get("is_buildable"):
+        g_m2 = float(bld.get("remaining_garden_m2") or 0.0)
+        strengths.append(
+            f"Hiša se geometrijsko prilega (orient. {float(bld.get('orientation_deg') or 0.0):.0f}°, vrt ~{g_m2:.0f} m²)"
+        )
+    elif bld and not bld.get("house_fits_geometrically", True):
+        weaknesses.append("Želene hiše ob odmiku ni mogoče geometrijsko umestiti")
+
+    if rec.get("is_partial_usable"):
+        weaknesses.append(f"Delno zazidljiva parcela ({float(rec.get('buildable_share_pct') or 0.0):.0f} % uporabne površine)")
+
+    if rec.get("raster_res_warning_sl"):
+        weaknesses.append("Majhna parcela glede na ločljivost rastra DMR")
+
+    if rec_3d is not None:
+        p3 = rec_3d.get("placement_3d") or {}
+        if p3.get("fits"):
+            ew_t = float(p3.get("total_earthworks_m3") or 0.0)
+            if ew_t <= 120.0:
+                strengths.append(f"Nizka zemeljska dela 3D (~{ew_t:.0f} m³)")
+            elif ew_t >= 300.0:
+                weaknesses.append(f"Obsežnejši 3D izkopi/nasipi (~{ew_t:.0f} m³)")
+            sol_d = p3.get("solstice") or {}
+            if sol_d.get("winter_sun_hours") is not None and float(sol_d["winter_sun_hours"]) < 2.5:
+                weaknesses.append(f"Kratko zimsko sonce ({float(sol_d['winter_sun_hours']):.1f} h na 21. 12.)")
+
+    return strengths, weaknesses, exclusions
+
+
+def _build_cadastral_parcel_popup_html(
+    rec: dict[str, Any],
+    *,
+    top_rank: int | None = None,
+    rec_3d: dict[str, Any] | None = None,
+) -> str:
+    """Build clean, scrollable HTML popup for a real cadastral parcel (max-width 360px, max-height 260px)."""
+    lc = str(rec.get("legal_class") or "SIVA")
+    badge_colors = {
+        "ZELENA": ("#16A34A", "#F0FDF4"),
+        "RUMENA": ("#D97706", "#FFFBEB"),
+        "RDEČA": ("#DC2626", "#FEF2F2"),
+        "SIVA": ("#475569", "#F8FAFC"),
+    }
+    fg_c, bg_c = badge_colors.get(lc, ("#475569", "#F8FAFC"))
+
+    pnum = _html.escape(str(rec.get("parcel_number") or "—"))
+    ko_n = _html.escape(str(rec.get("ko_name") or "Ni podatka"))
+    ko_c = _html.escape(str(rec.get("ko_code") or ""))
+    ko_lbl = f"{ko_n} ({ko_c})" if (ko_c and ko_c != "Ni podatka") else ko_n
+
+    rank_hdr = (
+        f"<span style='background:#0F766E;color:#fff;padding:1px 6px;border-radius:10px;font-weight:700;margin-right:6px;'>#{top_rank}</span>"
+        if top_rank is not None
+        else ""
+    )
+    status_sl = _html.escape(str(rec.get("legal_status_sl") or lc))
+
+    sl_txt = f"{float(rec['mean_slope_deg']):.1f}°" if rec.get("mean_slope_deg") is not None else "Ni podatka"
+    sol_txt = f"{float(rec['mean_solar_index']):.0f}/100 ({_html.escape(str(rec.get('aspect_dir_sl') or '—'))})" if rec.get("mean_solar_index") is not None else "Ni podatka"
+    rd_txt = f"~{float(rec['dist_roads_m']):.0f} m" if rec.get("dist_roads_m") is not None else "Ni podatka (OSM)"
+    sv_txt = f"~{float(rec['dist_services_m']):.0f} m" if rec.get("dist_services_m") is not None else "Ni podatka (OSM)"
+
+    sc2d = f"{float(rec.get('rank_score') or 0.0):.1f}"
+    score_line = f"<b>2D ocena:</b> {sc2d}/100"
+    if rec_3d is not None:
+        sc3d = f"{float(rec_3d.get('score_3d') or 0.0):.1f}/100" if rec_3d.get("eligible_3d") else "Ni mogoče umestiti"
+        chg = _html.escape(str(rec_3d.get("rank_change_sl") or ""))
+        score_line = f"<b>2D / 3D ocena:</b> {float(rec_3d.get('score_2d') or 0.0):.1f} → {sc3d}"
+        if chg:
+            score_line += f"<br/><span style='color:#0F766E;'>{chg}</span>"
+
+    strengths, weaknesses, exclusions = _parcel_strengths_weaknesses(rec, rec_3d=rec_3d)
+
+    def _ul(items: list[str], color: str) -> str:
+        if not items:
+            return ""
+        lis = "".join(f"<li style='margin:1px 0;'>{_html.escape(it)}</li>" for it in items[:4])
+        return f"<ul style='margin:2px 0 4px 16px;padding:0;color:{color};'>{lis}</ul>"
+
+    parts = [
+        "<div style='min-width:280px;max-width:360px;max-height:260px;overflow-y:auto;font-family:Inter,Arial,sans-serif;font-size:12px;line-height:1.4;padding:4px 6px;color:#0F172A;'>",
+        f"<div style='font-weight:700;font-size:13px;margin-bottom:4px;'>{rank_hdr}Parcela {pnum} · K.O. {ko_lbl}</div>",
+        f"<div style='display:inline-block;background:{bg_c};color:{fg_c};border:1px solid {fg_c};border-radius:4px;padding:1px 6px;font-weight:600;margin-bottom:6px;'>{status_sl}</div>",
+        f"<div><b>Površina / Uporabna:</b> {float(rec.get('total_area_m2') or 0.0):,.0f} m² / {float(rec.get('usable_area_m2') or 0.0):,.0f} m² ({float(rec.get('buildable_share_pct') or 0.0):.0f} %)</div>",
+        f"<div><b>Naklon / Sonce:</b> {sl_txt} · {sol_txt}</div>",
+        f"<div><b>Cesta / Storitve:</b> {rd_txt} · {sv_txt}</div>",
+        f"<div style='margin-top:3px;'>{score_line}</div>",
+    ]
+    if strengths:
+        parts.append("<div style='margin-top:5px;font-weight:700;color:#15803D;'>Prednosti:</div>" + _ul(strengths, "#166534"))
+    if weaknesses:
+        parts.append("<div style='margin-top:4px;font-weight:700;color:#B45309;'>Slabosti / opozorila:</div>" + _ul(weaknesses, "#92400E"))
+    if exclusions:
+        parts.append("<div style='margin-top:4px;font-weight:700;color:#B91C1C;'>Razlogi izključitve / omejitve:</div>" + _ul(exclusions, "#991B1B"))
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def build_interactive_cadastral_parcel_map(
+    spatial_bundle: dict[str, Any],
+    cadastral_analysis: dict[str, Any],
+    *,
+    top5_3d_res: dict[str, Any] | None = None,
+    mcda_result: dict[str, Any] | None = None,
+    opn_gdf: Any = None,
+    selected_parcel_id: str | None = None,
+    max_draw_parcels: int = 160,
+) -> folium.Map:
+    """Build full interactive cadastral parcel map with collapsible LayerControl and tight fit_bounds.
+
+    Toggleable layers:
+    - Ortofoto (Esri Satelit + GURS DOF 0,25 m)
+    - Dejanske parcelne meje (ZELENA / RUMENA / RDEČA / SIVA) with rich scrollable popups
+    - Parcelne številke
+    - Namenska raba prostora (OPN)
+    - Karta primernosti (MCDA)
+    - Prostorske omejitve
+    - Zazidljivi del posamezne parcele
+    - Predlagani položaj stavbe
+    - Top 5 najprimernejših parcel (oznake 1–5)
+    """
+    from pyproj import Transformer
+    from shapely.geometry import box as _shp_box, mapping as _shp_mapping
+    from shapely.ops import transform as _shp_transform
+
+    mg = spatial_bundle["master_grid"]
+    to_wgs = Transformer.from_crs(EPSG_D96TM, EPSG_WGS84, always_xy=True).transform
+    records: list[dict[str, Any]] = list(cadastral_analysis.get("records") or [])[:max_draw_parcels]
+
+    # Map Top-5 3D re-ranked parcels if available; else fall back to Top-5 recommended_records
+    rec3d_by_pid: dict[str, dict[str, Any]] = {}
+    top5_ranked: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
+    if top5_3d_res and top5_3d_res.get("status") == "ok" and top5_3d_res.get("comparison_result"):
+        comp_ord = top5_3d_res["comparison_result"].get("parcels_ordered_3d") or []
+        rec_by_name = {str(r["name"]): r for r in records}
+        for r3 in comp_ord:
+            pid = str(r3.get("parcel_id") or r3.get("name"))
+            rec3d_by_pid[pid] = r3
+            rec3d_by_pid[str(r3["name"])] = r3
+            if r3.get("eligible_3d") and r3.get("rank_3d") is not None and len(top5_ranked) < 5:
+                base_r = rec_by_name.get(str(r3["name"])) or r3
+                top5_ranked.append((int(r3["rank_3d"]), base_r, r3))
+    else:
+        for idx_t, r_rec in enumerate((cadastral_analysis.get("recommended_records") or [])[:5], start=1):
+            top5_ranked.append((idx_t, r_rec, None))
+
+    top_rank_by_pid: dict[str, int] = {}
+    for rk, br, _ in top5_ranked:
+        top_rank_by_pid[str(br.get("parcel_id") or br.get("name"))] = rk
+        top_rank_by_pid[str(br.get("name"))] = rk
+
+    center_lat = float(mg.get("center_lat", 46.05))
+    center_lon = float(mg.get("center_lon", 14.51))
+    m = folium.Map(location=[center_lat, center_lon], zoom_start=16, tiles=None, control_scale=True)
+
+    # 1. Basemaps: Esri Satelit + GURS DOF 0,25 m + OpenStreetMap
+    folium.TileLayer(
+        tiles=SLIPPY_BASEMAP_SPECS["satellite"]["tiles"],
+        attr=SLIPPY_BASEMAP_SPECS["satellite"]["attr"],
+        name="🛰️ Ortofoto — Esri Satelit",
+        max_zoom=19,
+        show=True,
+    ).add_to(m)
+    folium.WmsTileLayer(
+        url=SLIPPY_BASEMAP_SPECS["gurs_dof"]["wms_url"],
+        layers=SLIPPY_BASEMAP_SPECS["gurs_dof"]["wms_layers"],
+        fmt="image/jpeg",
+        transparent=False,
+        version="1.1.1",
+        attr=SLIPPY_BASEMAP_SPECS["gurs_dof"]["attr"],
+        name="🇸🇮 Ortofoto — GURS DOF 0,25 m",
+        overlay=False,
+        control=True,
+        show=False,
+    ).add_to(m)
+    folium.TileLayer(
+        tiles="OpenStreetMap",
+        name="🗺️ OpenStreetMap",
+        max_zoom=19,
+        show=False,
+    ).add_to(m)
+
+    # 2. MCDA Suitability Raster Layer (strictly masked to AOI)
+    fg_mcda = folium.FeatureGroup(name="🎯 Karta primernosti (MCDA)", show=False)
+    if mcda_result is not None and mcda_result.get("suitability_score") is not None:
+        try:
+            suit_da = mcda_result["suitability_score"]
+            aoi_m = (spatial_bundle.get("rasters") or {}).get("aoi_mask")
+            if aoi_m is not None:
+                suit_da = suit_da.where(np.asarray(aoi_m.values) > 0.5)
+            ov_mcda = raster_to_map_overlay_png(suit_da, cmap_name="RdYlGn", vmin=0.0, vmax=100.0, opacity=0.65)
+            folium.raster_layers.ImageOverlay(
+                image=ov_mcda["data_uri"],
+                bounds=ov_mcda["bounds"],
+                opacity=0.65,
+                name="Karta primernosti (MCDA)",
+                interactive=False,
+            ).add_to(fg_mcda)
+        except Exception:
+            pass
+    fg_mcda.add_to(m)
+
+    # 3. OPN Namenska raba prostora (clipped to parcels bounding box)
+    fg_opn = folium.FeatureGroup(name="🏛️ Namenska raba prostora (OPN)", show=False)
+    eff_opn = opn_gdf if (opn_gdf is not None and not getattr(opn_gdf, "empty", True)) else (spatial_bundle.get("vectors") or {}).get("opn_gdf")
+    all_parcel_bounds_d96: list[tuple[float, float, float, float]] = [
+        r["polygon_d96"].bounds for r in records if r.get("polygon_d96") is not None and not r["polygon_d96"].is_empty
+    ]
+    if eff_opn is not None and not getattr(eff_opn, "empty", True) and all_parcel_bounds_d96:
+        minx = min(b[0] for b in all_parcel_bounds_d96) - 120.0
+        miny = min(b[1] for b in all_parcel_bounds_d96) - 120.0
+        maxx = max(b[2] for b in all_parcel_bounds_d96) + 120.0
+        maxy = max(b[3] for b in all_parcel_bounds_d96) + 120.0
+        clip_box = _shp_box(minx, miny, maxx, maxy)
+        try:
+            opn_sub = eff_opn.to_crs(EPSG_D96TM) if str(getattr(eff_opn, "crs", "")) != EPSG_D96TM else eff_opn
+            opn_hits = opn_sub[opn_sub.intersects(clip_box)].head(180)
+            opn_colors = {"S": "#F97316", "C": "#A855F7", "K": "#84CC16", "G": "#15803D", "V": "#0284C7", "I": "#64748B", "P": "#64748B"}
+            for _, orow in opn_hits.iterrows():
+                og = orow.geometry.intersection(clip_box)
+                if og is None or og.is_empty:
+                    continue
+                code = str(orow.get("PNRP") or orow.get("NRP") or orow.get("nrp_oznaka") or orow.get("NAMENSKA_RABA") or "").strip().upper()
+                eup = str(orow.get("EUP") or orow.get("eup_oznaka") or "—").strip()
+                col = opn_colors.get(code[:1], "#94A3B8")
+                gw = _shp_transform(to_wgs, og)
+                folium.GeoJson(
+                    {"type": "Feature", "geometry": _shp_mapping(gw), "properties": {"nrp": code, "eup": eup}},
+                    tooltip=f"OPN: {code or '—'} (EUP: {eup})",
+                    style_function=lambda _f, _c=col: {"color": _c, "weight": 1.0, "fillColor": _c, "fillOpacity": 0.22},
+                ).add_to(fg_opn)
+        except Exception:
+            pass
+    fg_opn.add_to(m)
+
+    # 4. FeatureGroups for Parcel Borders, Numbers, Constraints, Buildable Envelopes, Proposed Houses, Top 5
+    fg_borders = folium.FeatureGroup(name="📐 Dejanske parcelne meje", show=True)
+    fg_numbers = folium.FeatureGroup(name="🔢 Parcelne številke", show=True)
+    fg_constraints = folium.FeatureGroup(name="⛔ Prostorske omejitve", show=False)
+    fg_buildable = folium.FeatureGroup(name="🟢 Zazidljivi del parcele", show=True)
+    fg_houses = folium.FeatureGroup(name="🏠 Predlagani položaj stavbe", show=True)
+    fg_top5 = folium.FeatureGroup(name="🏆 Top 5 najprimernejših parcel (1–5)", show=True)
+
+    status_palette = {
+        "ZELENA": ("#16A34A", "#22C55E"),
+        "RUMENA": ("#D97706", "#FACC15"),
+        "RDEČA": ("#DC2626", "#EF4444"),
+        "SIVA": ("#64748B", "#94A3B8"),
+    }
+    map_bounds_wgs: list[list[float]] = []
+
+    for idx_r, rec in enumerate(records):
+        poly_d96 = rec.get("polygon_d96")
+        if poly_d96 is None or poly_d96.is_empty:
+            continue
+        pid = str(rec.get("parcel_id") or rec.get("parcel_number") or idx_r)
+        pname = str(rec.get("name") or rec.get("parcel_number") or pid)
+        lc = str(rec.get("legal_class") or "SIVA")
+        stroke_c, fill_c = status_palette.get(lc, ("#64748B", "#94A3B8"))
+        is_sel = selected_parcel_id is not None and str(selected_parcel_id) in (pid, str(rec.get("parcel_number")), pname)
+        top_rk = top_rank_by_pid.get(pid) or top_rank_by_pid.get(pname)
+        r3_match = rec3d_by_pid.get(pid) or rec3d_by_pid.get(pname)
+
+        try:
+            poly_wgs = _shp_transform(to_wgs, poly_d96)
+            bminx, bminy, bmaxx, bmaxy = poly_wgs.bounds
+            map_bounds_wgs.extend([[bminy, bminx], [bmaxy, bmaxx]])
+        except Exception:
+            continue
+
+        # Scrollable rich popup + concise 2-line tooltip
+        popup_html = _build_cadastral_parcel_popup_html(rec, top_rank=top_rk, rec_3d=r3_match)
+        tip_html = (
+            f"<b>Parc. {_html.escape(str(rec.get('parcel_number') or '—'))}</b> ({_html.escape(str(rec.get('ko_name') or '—'))})<br/>"
+            f"{_html.escape(str(rec.get('legal_status_sl') or lc))} · {float(rec.get('total_area_m2') or 0.0):,.0f} m²"
+        )
+        gj_layer = folium.GeoJson(
+            {"type": "Feature", "geometry": _shp_mapping(poly_wgs), "properties": {"parcel_id": pid}},
+            tooltip=folium.Tooltip(tip_html, sticky=True),
+            style_function=lambda _f, _sc="#0284C7" if is_sel else stroke_c, _fc=fill_c, _w=3.2 if is_sel else 1.8, _fo=0.32 if is_sel else 0.18: {
+                "color": _sc,
+                "weight": _w,
+                "fillColor": _fc,
+                "fillOpacity": _fo,
+            },
+        )
+        folium.Popup(popup_html, max_width=380, auto_pan=True).add_to(gj_layer)
+        gj_layer.add_to(fg_borders)
+
+        # Parcel number label (cap at 100 labels to keep map crisp)
+        if idx_r < 100:
+            try:
+                rp_wgs = _shp_transform(to_wgs, poly_d96.representative_point())
+                pnum_lbl = _html.escape(str(rec.get("parcel_number") or ""))
+                folium.Marker(
+                    location=[float(rp_wgs.y), float(rp_wgs.x)],
+                    icon=folium.DivIcon(
+                        html=(
+                            f"<div style='font-size:10px;font-weight:700;color:#0F172A;"
+                            f"background:rgba(255,255,255,0.82);border:1px solid rgba(15,23,42,0.25);"
+                            f"border-radius:3px;padding:0px 3px;white-space:nowrap;transform:translate(-50%,-50%);'>"
+                            f"{pnum_lbl}</div>"
+                        )
+                    ),
+                ).add_to(fg_numbers)
+            except Exception:
+                pass
+
+        # Spatial constraints layer (RDEČA / RUMENA intersections inside parcel)
+        isect = rec.get("intersection") or {}
+        for ck_geom, ck_col, ck_lbl in (
+            ("rdeca_geom_d96", "#DC2626", "Trda izključitev (RDEČA)"),
+            ("rumena_geom_d96", "#F59E0B", "Pogojna omejitev (RUMENA)"),
+        ):
+            cg = isect.get(ck_geom)
+            if cg is not None and not cg.is_empty:
+                try:
+                    cg_wgs = _shp_transform(to_wgs, cg)
+                    folium.GeoJson(
+                        {"type": "Feature", "geometry": _shp_mapping(cg_wgs), "properties": {}},
+                        tooltip=f"{ck_lbl} — Parc. {rec.get('parcel_number')}",
+                        style_function=lambda _f, _c=ck_col: {"color": _c, "weight": 1.2, "fillColor": _c, "fillOpacity": 0.42, "dashArray": "4 3"},
+                    ).add_to(fg_constraints)
+                except Exception:
+                    pass
+
+        # Buildable envelope layer (after inward setback & subtracting exclusions)
+        bld = (r3_match.get("buildability") if r3_match else None) or rec.get("buildability") or {}
+        env_d96 = bld.get("buildable_envelope_d96") or rec.get("usable_poly_d96")
+        if env_d96 is not None and not env_d96.is_empty and lc == "ZELENA":
+            try:
+                env_wgs = _shp_transform(to_wgs, env_d96)
+                folium.GeoJson(
+                    {"type": "Feature", "geometry": _shp_mapping(env_wgs), "properties": {}},
+                    tooltip=f"Zazidljivo polje: {float(env_d96.area):,.0f} m² (Parc. {rec.get('parcel_number')})",
+                    style_function=lambda _f: {"color": "#059669", "weight": 1.6, "fillColor": "#10B981", "fillOpacity": 0.25, "dashArray": "5 3"},
+                ).add_to(fg_buildable)
+            except Exception:
+                pass
+
+        # Proposed house footprint layer
+        house_d96 = None
+        h_orient = None
+        h_ew = None
+        if r3_match and (r3_match.get("placement_3d") or {}).get("fits"):
+            p3 = r3_match["placement_3d"]
+            house_d96 = p3.get("house_poly_d96")
+            h_orient = p3.get("orientation_deg")
+            h_ew = p3.get("total_earthworks_m3")
+        elif bld.get("house_fits_geometrically") and bld.get("house_poly_d96") is not None:
+            house_d96 = bld.get("house_poly_d96")
+            h_orient = bld.get("orientation_deg")
+            h_ew = bld.get("total_earthworks_m3")
+
+        if house_d96 is not None and not house_d96.is_empty:
+            try:
+                hwgs = _shp_transform(to_wgs, house_d96)
+                htip = f"🏠 Predlagana stavba (Parc. {rec.get('parcel_number')})"
+                if h_orient is not None:
+                    htip += f" · orient. {float(h_orient):.0f}°"
+                if h_ew is not None:
+                    htip += f" · zem. dela ~{float(h_ew):.0f} m³"
+                folium.GeoJson(
+                    {"type": "Feature", "geometry": _shp_mapping(hwgs), "properties": {}},
+                    tooltip=htip,
+                    style_function=lambda _f: {"color": "#0F172A", "weight": 2.2, "fillColor": "#F59E0B", "fillOpacity": 0.72},
+                ).add_to(fg_houses)
+            except Exception:
+                pass
+
+    # Top 5 highlighted outlines + numbered badges 1..5
+    for rk, br, r3 in top5_ranked[:5]:
+        p_d96 = br.get("polygon_d96")
+        if p_d96 is None or p_d96.is_empty:
+            continue
+        try:
+            pwgs = _shp_transform(to_wgs, p_d96)
+            cpw = _shp_transform(to_wgs, p_d96.representative_point())
+            popup_t5 = _build_cadastral_parcel_popup_html(br, top_rank=rk, rec_3d=r3)
+            g5 = folium.GeoJson(
+                {"type": "Feature", "geometry": _shp_mapping(pwgs), "properties": {"rank": rk}},
+                tooltip=f"🏆 #{rk}: {br.get('name')} (Ocena {float((r3 or br).get('score_3d') or br.get('rank_score') or 0.0):.1f})",
+                style_function=lambda _f, _rk=rk: {
+                    "color": "#0F766E" if _rk == 1 else "#D97706",
+                    "weight": 3.4 if _rk == 1 else 2.6,
+                    "fillColor": "#14B8A6" if _rk == 1 else "#F59E0B",
+                    "fillOpacity": 0.14,
+                },
+            )
+            folium.Popup(popup_t5, max_width=380, auto_pan=True).add_to(g5)
+            g5.add_to(fg_top5)
+            badge_bg = "#0F766E" if rk == 1 else "#D97706"
+            folium.Marker(
+                location=[float(cpw.y), float(cpw.x)],
+                icon=folium.DivIcon(
+                    html=(
+                        f"<div style='width:24px;height:24px;line-height:22px;text-align:center;"
+                        f"border-radius:50%;background:{badge_bg};color:#FFFFFF;font-weight:800;font-size:12px;"
+                        f"border:2px solid #FFFFFF;box-shadow:0 1px 4px rgba(0,0,0,0.45);"
+                        f"transform:translate(-50%,-50%);'>{rk}</div>"
+                    )
+                ),
+                popup=folium.Popup(popup_t5, max_width=380, auto_pan=True),
+            ).add_to(fg_top5)
+        except Exception:
+            continue
+
+    fg_borders.add_to(m)
+    fg_numbers.add_to(m)
+    fg_constraints.add_to(m)
+    fg_buildable.add_to(m)
+    fg_houses.add_to(m)
+    fg_top5.add_to(m)
+
+    # Optional official GURS KN WMS reference tiles
+    folium.WmsTileLayer(
+        url=GURS_WMS_ENDPOINT,
+        layers=GURS_KN_LAYERS,
+        fmt="image/png",
+        transparent=True,
+        version="1.1.1",
+        attr="© GURS — Kataster nepremičnin",
+        name="📐 GURS KN (uradni WMS sloj)",
+        overlay=True,
+        control=True,
+        show=False,
+    ).add_to(m)
+
+    if map_bounds_wgs:
+        m.fit_bounds(map_bounds_wgs, padding=(24, 24))
+    else:
+        bb_wgs = mg.get("bbox_4326")
+        if bb_wgs and len(bb_wgs) == 4:
+            m.fit_bounds([[bb_wgs[1], bb_wgs[0]], [bb_wgs[3], bb_wgs[2]]], padding=(24, 24))
+
+    Fullscreen(position="topleft").add_to(m)
+    MousePosition(position="bottomleft", separator=" , ", num_digits=5, prefix="WGS84:").add_to(m)
+    folium.LayerControl(collapsed=True).add_to(m)
+    return m
+
+
