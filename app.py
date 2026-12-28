@@ -31,6 +31,51 @@ except Exception:
     st_searchbox = None  # type: ignore[assignment]
     _HAS_SEARCHBOX = False
 
+
+def _refresh_stale_local_modules() -> None:
+    """Reload local modules if Streamlit Cloud hot-reloaded app.py after git pull with stale sys.modules."""
+    import importlib
+    import os
+    import sys
+
+    _watched = (
+        ("geodezija_crs", ()),
+        ("prostorski_podatki", ()),
+        ("opn_primerjava", ()),
+        ("mcda_primernost", ()),
+        ("model_3d", ()),
+        ("parcelna_analiza", ()),
+        ("kataster_parcele", ("build_final_top5_cadastral_report", "export_cadastral_results_cityjson")),
+        ("map_overlay", ("build_interactive_cadastral_parcel_map",)),
+        ("kartografija", ("render_cadastral_top5_pdf", "render_field_parcel_card_pdf")),
+        ("sky_photo", ("analyze_sky_photo",)),
+        ("ai_pomocnik", ()),
+    )
+    for mod_name, required_attrs in _watched:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        try:
+            disk_mtime = os.path.getmtime(mod_file) if (mod_file and os.path.exists(mod_file)) else None
+        except OSError:
+            disk_mtime = None
+        loaded_mtime = getattr(mod, "__geonaselje_mtime__", None)
+        missing_req = any(not hasattr(mod, attr) for attr in required_attrs)
+        if missing_req or (disk_mtime is not None and loaded_mtime is not None and disk_mtime > loaded_mtime + 1e-6):
+            try:
+                mod = importlib.reload(mod)
+            except Exception:
+                pass
+        if disk_mtime is not None:
+            try:
+                setattr(mod, "__geonaselje_mtime__", disk_mtime)
+            except Exception:
+                pass
+
+
+_refresh_stale_local_modules()
+
 from ai_pomocnik import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODEL_OPTIONS,
