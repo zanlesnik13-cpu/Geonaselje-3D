@@ -556,8 +556,16 @@ def find_top_candidate_sites(
     min_area_ha: float = 1.0,
     min_score: float = 70.0,
     top_n: int = 5,
+    fallback_small_pockets: bool = True,
+    fallback_min_area_ha: float = 0.04,
 ) -> list[dict[str, Any]]:
-    """Detect and rank contiguous Top-N candidate development sites with D96/TM & WGS84 geometry."""
+    """Detect and rank contiguous Top-N candidate development sites with D96/TM & WGS84 geometry.
+
+    When no contiguous block reaches ``min_area_ha`` and ``fallback_small_pockets=True``, dynamically
+    extracts the Top-N largest/highest-scoring admissible green pockets down to ``fallback_min_area_ha``
+    (default 0.04 ha / 400 m², matching individual house plots) and marks them with
+    ``is_small_pocket_fallback=True``.
+    """
     mg = spatial_bundle["master_grid"]
     res_m = float(mg["resolution_m"])
     cell_area_ha = (res_m * res_m) / 10000.0
@@ -586,38 +594,49 @@ def find_top_candidate_sites(
     if float(min_score) > 50.0:
         thresholds.append(50.0)
 
-    best_zones: list[dict[str, Any]] = []
-    used_threshold = float(min_score)
+    def _scan_zones(req_min_px: int, score_thresholds: list[float], is_fb: bool = False) -> tuple[list[dict[str, Any]], float]:
+        found: list[dict[str, Any]] = []
+        used_th = float(score_thresholds[0])
+        for thresh in score_thresholds:
+            cand_mask = valid & (score_arr >= thresh)
+            labeled, num_features = ndimage_label(cand_mask, structure=structure_8)
+            zones: list[dict[str, Any]] = []
+            if num_features > 0:
+                counts = np.bincount(labeled.ravel())
+                qualifying_ids = np.where(counts[1:] >= req_min_px)[0] + 1
+                for zid in qualifying_ids:
+                    zmask = labeled == zid
+                    z_scores = score_arr[zmask]
+                    area_ha = float(np.sum(zmask)) * cell_area_ha
+                    mean_sc = float(np.mean(z_scores))
+                    max_sc = float(np.max(z_scores))
+                    quality = mean_sc * math.log1p(area_ha * (10.0 if is_fb else 1.0))
+                    zones.append(
+                        {
+                            "zid": int(zid),
+                            "zmask": zmask,
+                            "area_ha": area_ha,
+                            "mean_score": mean_sc,
+                            "max_score": max_sc,
+                            "quality": quality,
+                            "is_small_pocket_fallback": is_fb,
+                        }
+                    )
+            if len(zones) >= 1 or thresh == score_thresholds[-1]:
+                found = zones
+                used_th = thresh
+                if len(zones) >= 1:
+                    break
+        return found, used_th
 
-    for thresh in thresholds:
-        cand_mask = valid & (score_arr >= thresh)
-        labeled, num_features = ndimage_label(cand_mask, structure=structure_8)
-        zones: list[dict[str, Any]] = []
-        if num_features > 0:
-            counts = np.bincount(labeled.ravel())
-            qualifying_ids = np.where(counts[1:] >= min_pixels)[0] + 1
-            for zid in qualifying_ids:
-                zmask = labeled == zid
-                z_scores = score_arr[zmask]
-                area_ha = float(np.sum(zmask)) * cell_area_ha
-                mean_sc = float(np.mean(z_scores))
-                max_sc = float(np.max(z_scores))
-                quality = mean_sc * math.log1p(area_ha)
-                zones.append(
-                    {
-                        "zid": int(zid),
-                        "zmask": zmask,
-                        "area_ha": area_ha,
-                        "mean_score": mean_sc,
-                        "max_score": max_sc,
-                        "quality": quality,
-                    }
-                )
-        if len(zones) >= 1 or thresh == thresholds[-1]:
-            best_zones = zones
-            used_threshold = thresh
-            if len(zones) >= 1:
-                break
+    best_zones, used_threshold = _scan_zones(min_pixels, thresholds, is_fb=False)
+
+    if not best_zones and fallback_small_pockets and float(min_area_ha) > float(fallback_min_area_ha):
+        fb_min_px = max(1, int(math.ceil(float(fallback_min_area_ha) / cell_area_ha)))
+        fb_thresholds = list(thresholds)
+        if 35.0 not in fb_thresholds:
+            fb_thresholds.append(35.0)
+        best_zones, used_threshold = _scan_zones(fb_min_px, fb_thresholds, is_fb=True)
 
     if not best_zones:
         return []
@@ -685,10 +704,11 @@ def find_top_candidate_sites(
         except Exception:
             poly_geojson = None
 
+        is_fb = bool(z.get("is_small_pocket_fallback", False))
         results.append(
             {
                 "rank": idx,
-                "label": f"Kandidatno območje #{idx}",
+                "label": f"Manjši dopustni žep #{idx}" if is_fb else f"Kandidatno območje #{idx}",
                 "location_hint": loc_hint,
                 "forest_share_pct": forest_share_pct,
                 "area_ha": round(z["area_ha"], 2),
@@ -704,6 +724,8 @@ def find_top_candidate_sites(
                 "bbox_wgs84": [round(float(w_lon), 5), round(float(s_lat), 5), round(float(e_lon), 5), round(float(n_lat), 5)],
                 "polygon_wgs84": poly_geojson,
                 "threshold_used": used_threshold,
+                "is_small_pocket_fallback": is_fb,
+                "requested_min_area_ha": round(float(min_area_ha), 2),
             }
         )
 
@@ -911,10 +933,24 @@ def run_mcda_analysis(
 
     c5 = class_areas[4]
     c4 = class_areas[3]
+    strict_cands = [c for c in candidates if not c.get("is_small_pocket_fallback")]
+    used_small_pocket_fb = bool(candidates and not strict_cands)
+    min_ha_str = f"{float(min_area_ha):.2g}".replace(".", ",")
+    small_pocket_badge_sl: str | None = (
+        f"Žepi pod {min_ha_str} ha — prikazanih Top {len(candidates)} najboljših manjših dopustnih lokacij."
+        if used_small_pocket_fb
+        else None
+    )
+    strict_min_area_warning_sl: str | None = (
+        f"Noben posamezni strnjen sklop ne dosega zahtevane minimalne površine ({min_ha_str} ha); "
+        f"spodaj so kot orientacija označeni Top {len(candidates)} največji/najbolje ocenjeni manjši dopustni žepi (≥ 0,04 ha)."
+        if used_small_pocket_fb
+        else None
+    )
     no_cand_msg = NO_CANDIDATE_MESSAGE_SL if len(candidates) == 0 else None
     zelena_ha = float(((perm_res_used or {}).get("metrics") or {}).get("zelena_ha", 0.0))
     frag_diag_sl: str | None = None
-    if eff_mode == "compliant" and len(candidates) == 0 and zelena_ha > 0.0:
+    if eff_mode == "compliant" and len(strict_cands) == 0 and zelena_ha > 0.0:
         frag_diag_sl = (
             f"V občini je sicer {zelena_ha:.1f} ha potencialno dopustnih (zelenih) površin, "
             f"vendar noben posamezni strnjen sklop ne dosega minimalne zahtevane velikosti kandidata ({float(min_area_ha):.1f} ha). "
@@ -928,6 +964,10 @@ def run_mcda_analysis(
         "m_dopustnost": m_dopustnost,
         "no_candidate_message": no_cand_msg,
         "fragmentation_diagnostic_sl": frag_diag_sl,
+        "used_small_pocket_fallback": used_small_pocket_fb,
+        "small_pocket_badge_sl": small_pocket_badge_sl,
+        "strict_min_area_warning_sl": strict_min_area_warning_sl,
+        "strict_candidate_count": len(strict_cands),
         "min_area_ha": round(float(min_area_ha), 2),
         "suitability_score": suit_score_da,
         "suitability_score_zeroed": score_zeroed,

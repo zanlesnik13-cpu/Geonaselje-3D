@@ -1487,16 +1487,18 @@ def _render_mcda_map_fragment(
         add_layer_control=False,
     )
 
-    # Top-5 Candidate Sites outlines (crisp gold dashed) + high-contrast #0F172A numbered pins
+    # Top-5 Candidate Sites outlines (crisp gold dashed) + high-contrast numbered circular badges (1–5)
     candidates = mcda_res.get("candidate_sites") or []
+    is_small_fb = bool(mcda_res.get("used_small_pocket_fallback"))
     if candidates:
-        fg_cands = folium.FeatureGroup(name="🎯 Top kandidatna območja (#1–#5)", show=True)
+        fg_label = "🎯 Top manjši dopustni žepi (1–5)" if is_small_fb else "🎯 Top kandidatna območja (1–5)"
+        fg_cands = folium.FeatureGroup(name=fg_label, show=True)
         for c in candidates:
             clat, clon = c["centroid_wgs84"]
             loc_h = c.get("location_hint") or ""
             loc_sep = f" · {loc_h}" if loc_h else ""
             tip = (
-                f"<b>#{c['rank']} · {c['area_ha']:.1f} ha · Ocena {c['mean_score']:.1f}{loc_sep}</b><br>"
+                f"<b>{c['rank']}. {c['label']} · {c['area_ha']:.2f} ha · Ocena {c['mean_score']:.1f}{loc_sep}</b><br>"
                 f"Naklon: {c['mean_slope_deg']}° · Osonč.: {c['mean_solar_index']}/100"
             )
             if c.get("polygon_wgs84"):
@@ -1507,15 +1509,16 @@ def _render_mcda_map_fragment(
                         "weight": 2.6,
                         "dashArray": "5, 4",
                         "fillColor": "#FFFFFF",
-                        "fillOpacity": 0.12,
+                        "fillOpacity": 0.14,
                     },
                     tooltip=tip,
                 ).add_to(fg_cands)
 
+            pin_bg = "#0F766E" if c.get("is_small_pocket_fallback") else "#0F172A"
             pin_html = (
-                f"<div style='background:#0F172A;color:#FFFFFF;border:2.5px solid #FFFFFF;"
+                f"<div style='background:{pin_bg};color:#FFFFFF;border:2.5px solid #FFFFFF;"
                 f"border-radius:999px;width:30px;height:30px;line-height:25px;text-align:center;"
-                f"font-weight:800;font-size:12px;box-shadow:0 2px 8px rgba(15,23,42,0.55);'>#{c['rank']}</div>"
+                f"font-weight:800;font-size:13px;box-shadow:0 2px 8px rgba(15,23,42,0.55);'>{c['rank']}</div>"
             )
             folium.Marker(
                 location=[clat, clon],
@@ -1525,6 +1528,15 @@ def _render_mcda_map_fragment(
         fg_cands.add_to(fmap)
 
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
+    if is_small_fb and mcda_res.get("small_pocket_badge_sl"):
+        st.markdown(
+            f"<div style='margin:2px 0 6px 0;padding:6px 12px;border-radius:8px;background:#F0FDFA;"
+            f"border:1px solid #99F6E4;color:#0F766E;font-size:12.5px;font-weight:600;'>"
+            f"📍 {mcda_res['small_pocket_badge_sl']}</div>",
+            unsafe_allow_html=True,
+        )
+        if mcda_res.get("strict_min_area_warning_sl"):
+            st.caption(f"⚠️ {mcda_res['strict_min_area_warning_sl']}")
     components.html(fmap.get_root().render(), height=480, scrolling=False)
 
     legend_slot = st.empty()
@@ -2218,18 +2230,18 @@ def _render_opn_map_fragment(
 
         cands = (mcda_res or {}).get("candidate_sites") or []
         if cands:
-            fg_mcda = folium.FeatureGroup(name="🎯 Top-5 MCDA kandidatov", show=False)
+            fg_mcda = folium.FeatureGroup(name="🎯 Top-5 MCDA kandidatov (1–5)", show=True)
             for c in cands:
                 clat, clon = c["centroid_wgs84"]
                 pin_html = (
                     f"<div style='background:#0F766E;color:#FFFFFF;border:2px solid #FFFFFF;"
-                    f"border-radius:999px;width:26px;height:26px;line-height:22px;text-align:center;"
-                    f"font-weight:700;font-size:11px;'>#{c['rank']}</div>"
+                    f"border-radius:999px;width:28px;height:28px;line-height:24px;text-align:center;"
+                    f"font-weight:800;font-size:12px;box-shadow:0 2px 6px rgba(15,23,42,0.45);'>{c['rank']}</div>"
                 )
                 folium.Marker(
                     location=[clat, clon],
-                    icon=folium.DivIcon(html=pin_html, icon_size=(26, 26), icon_anchor=(13, 13)),
-                    tooltip=f"<b>{c['label']}</b><br>Površina: {c['area_ha']:.2f} ha<br>Ocena: {c['mean_score']:.1f}/100",
+                    icon=folium.DivIcon(html=pin_html, icon_size=(28, 28), icon_anchor=(14, 14)),
+                    tooltip=f"<b>{c['rank']}. {c['label']}</b><br>Površina: {c['area_ha']:.2f} ha<br>Ocena: {c['mean_score']:.1f}/100",
                 ).add_to(fg_mcda)
             fg_mcda.add_to(fmap)
 
@@ -6575,6 +6587,33 @@ if active_ws == WORKSPACES[0]:
             if st.button("⚖️ Odpri v 3. MCDA", key=f"chat_sens_ws3_{m_idx}", type="primary"):
                 st.session_state["_jump_to_ws"] = WORKSPACES[2]
                 st.rerun()
+        elif isinstance(msg.get("cadastral_result"), dict) and not msg["cadastral_result"].get("fetch_failed") and msg["cadastral_result"].get("analysis") is not None:
+            cr_msg = msg["cadastral_result"]
+            final_rep_ai = cr_msg.get("final_report") or {}
+            top_df_ai = final_rep_ai.get("table_df")
+            if top_df_ai is not None and not top_df_ai.empty:
+                st.markdown("##### 🏆 Top 5 katastrskih parcel (2D → 3D)")
+                st.dataframe(top_df_ai, use_container_width=True, hide_index=True)
+            cur_b_kp = st.session_state.get("spatial_bundle")
+            kp_gdf_ai = st.session_state.get("kp_loaded_gdf")
+            if cur_b_kp is not None and kp_gdf_ai is not None and not kp_gdf_ai.empty:
+                try:
+                    kp_map_ai = build_interactive_cadastral_parcel_map(
+                        kp_gdf_ai,
+                        cur_b_kp,
+                        analysis_res=cr_msg["analysis"],
+                        top5_3d_res=cr_msg.get("top5_3d"),
+                        mcda_result=st.session_state.get("mcda_result"),
+                        opn_gdf=st.session_state.get("opn_uploaded_gdf"),
+                        height=440,
+                    )
+                    components.html(kp_map_ai.get_root().render(), height=455, scrolling=False)
+                except Exception:
+                    pass
+            if st.button("🏡 Odpri parcele v 5. 3D Studio", key=f"chat_kp_ws5_{m_idx}", type="primary"):
+                st.session_state["ws5_submode"] = "parcels"
+                st.session_state["_jump_to_ws"] = WORKSPACES[4]
+                st.rerun()
         elif msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
             cur_b = st.session_state["spatial_bundle"]
             cur_mcda = st.session_state["mcda_result"]
@@ -6843,7 +6882,13 @@ if active_ws == WORKSPACES[0]:
                 with st.chat_message("assistant"):
                     _render_ai_assistant_body(_a_msg, _a_idx)
 
-    user_input = st.chat_input("Vprašajte npr.: »Izdelaj 3D zasnovo naselja v Šempetru–Vrtojbi in primerjaj 3 zasnove« ...")
+    _active_muni_ph = (
+        ((st.session_state.get("spatial_bundle") or {}).get("master_grid") or {}).get("municipality_label")
+        or "izbrani občini"
+    )
+    user_input = st.chat_input(
+        f"Vprašajte npr.: »Primerjaj katastrske parcele ali izdelaj 3D zasnovo za {_active_muni_ph}« ..."
+    )
     prompt_to_run = st.session_state.pop("pending_prompt", None) or user_input
 
     if prompt_to_run:
@@ -6909,6 +6954,8 @@ if active_ws == WORKSPACES[0]:
                     active_parcels=st.session_state.get("pa_parcels_list"),
                     active_parcel_result=st.session_state.get("pa_last_result"),
                     active_unit_assumptions=st.session_state.get("pa_unit_assumptions"),
+                    active_kp_gdf=st.session_state.get("kp_loaded_gdf"),
+                    active_kp_source_label=str(st.session_state.get("kp_source_label") or ""),
                     opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
@@ -7007,6 +7054,16 @@ if active_ws == WORKSPACES[0]:
                 if exec_res.get("ran_parcel_compare") and isinstance(exec_res.get("parcel_result"), dict) and exec_res["parcel_result"].get("comparison"):
                     st.session_state["pa_last_result"] = exec_res["parcel_result"]["comparison"]
 
+                if exec_res.get("ran_cadastral"):
+                    if exec_res.get("kp_loaded_gdf") is not None and not getattr(exec_res["kp_loaded_gdf"], "empty", True):
+                        st.session_state["kp_loaded_gdf"] = exec_res["kp_loaded_gdf"]
+                        st.session_state["kp_source_label"] = str(exec_res.get("kp_source_label") or "GURS KN")
+                        st.session_state["kp_bundle_id"] = st.session_state.get("bundle_id")
+                    if exec_res.get("kp_analysis_res") is not None:
+                        st.session_state["kp_analysis_res"] = exec_res["kp_analysis_res"]
+                    if exec_res.get("kp_top5_3d_res") is not None:
+                        st.session_state["kp_top5_3d_res"] = exec_res["kp_top5_3d_res"]
+
                 # Concise follow-up detection: omit repeated geographic context & long boilerplate on follow-ups
                 _active_b_now = exec_res.get("bundle") or st.session_state.get("spatial_bundle")
                 _cur_muni_slug = (
@@ -7032,6 +7089,7 @@ if active_ws == WORKSPACES[0]:
                     benchmark_result=exec_res.get("benchmark_result"),
                     topology_result=exec_res.get("topology_result"),
                     parcel_result=exec_res.get("parcel_result"),
+                    cadastral_result=exec_res.get("cadastral_result"),
                     cityjson_export=exec_res.get("cityjson_export"),
                     module_note=exec_res.get("module_note", ""),
                     app_mode=str(st.session_state.get("app_mode", "compliant")),
@@ -7060,7 +7118,7 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "cityjson_export": None, "map_export": None, "cache_hits": [], "reused_cache": False, "action": "chat_qa"}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "ran_cadastral": False, "cadastral_result": None, "cityjson_export": None, "map_export": None, "cache_hits": [], "reused_cache": False, "action": "chat_qa"}
 
             _reply_md_clean = str((reply or {}).get("reply_md") or "").strip()
             if not _reply_md_clean:
@@ -7089,6 +7147,7 @@ if active_ws == WORKSPACES[0]:
                     "cityjson_export": exec_res.get("cityjson_export"),
                     "sensitivity_result": exec_res.get("sensitivity_result") if exec_res.get("ran_sensitivity") else None,
                     "benchmark_result": exec_res.get("benchmark_result") if exec_res.get("ran_benchmark") else None,
+                    "cadastral_result": exec_res.get("cadastral_result") if exec_res.get("ran_cadastral") else None,
                     "requested_typology": exec_res.get("building_typology") or route.get("building_typology"),
                     "requested_units": exec_res.get("target_units") or route.get("target_units"),
                     "app_mode": str(exec_res.get("app_mode") or st.session_state.get("app_mode", "compliant")),
