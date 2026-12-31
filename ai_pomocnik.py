@@ -921,6 +921,14 @@ def _route_geonaselje_local(
             and any(k in norm for k in ("parcel", "his"))
         )
     )
+    is_full_pipeline = bool(
+        any(k in norm for k in ("celotno analizo", "celovito analizo", "celoten postopek", "vse korake", "od zacetka do konca"))
+        or (
+            is_rerank_parcels_3d
+            and any(k in norm for k in ("opn", "namensk", "mcda", "primernost", "obcin"))
+            and any(k in norm for k in ("katastrsk", "gurs", "kn ", "kn)", "parcel"))
+        )
+    )
     is_compare_cadastral = (
         not is_rerank_parcels_3d
         and (
@@ -1157,6 +1165,7 @@ def _route_geonaselje_local(
         "preset_name": preset_name,
         "parcel_preset": parcel_preset,
         "parcel_requirements": parsed_parcel_reqs,
+        "is_full_pipeline": is_full_pipeline,
         "min_area_ha": parse_min_candidate_area_ha(message),
         "house_width_m": house_width_m,
         "house_length_m": house_length_m,
@@ -1292,6 +1301,7 @@ def route_geonaselje_message(
             "preset_name": preset_name,
             "parcel_preset": local_route.get("parcel_preset", "uravnotezena_izbira"),
             "parcel_requirements": local_route.get("parcel_requirements") or {},
+            "is_full_pipeline": bool(local_route.get("is_full_pipeline", False)),
             "min_area_ha": local_route.get("min_area_ha"),
             "house_width_m": local_route.get("house_width_m"),
             "house_length_m": local_route.get("house_length_m"),
@@ -2171,6 +2181,53 @@ def execute_geonaselje_plan(
             rerank_top_cadastral_parcels_3d,
         )
 
+        is_full_pipe = bool(route.get("is_full_pipeline"))
+        if is_full_pipe or mcda_result is None:
+            mcda_needs_run = (
+                mcda_result is None
+                or has_mcda_overrides
+                or str(mcda_result.get("mode") or app_mode) != str(app_mode)
+            )
+            if mcda_needs_run:
+                if progress_cb is not None:
+                    try:
+                        progress_cb(0.76, f"Izvajam MCDA + OPN analizo občine (Tip {eff_typology}, min. {req_min_area_ha:.2g} ha)...")
+                    except Exception:
+                        pass
+                mcda_result = run_mcda_analysis(
+                    bundle,
+                    weights=route.get("weights_override") or None,
+                    constraints=route.get("constraints_override") or None,
+                    min_area_ha=req_min_area_ha,
+                    mode=app_mode,
+                    building_typology=eff_typology,
+                    opn_gdf=opn_gdf,
+                )
+                ran_mcda = True
+            else:
+                cache_hits.append("MCDA analiza")
+
+            if opn_result is None or ran_mcda or str(opn_result.get("mode") or app_mode) != str(app_mode):
+                if progress_cb is not None:
+                    try:
+                        progress_cb(0.82, "Izvajam primerjavo skladnosti in odstopanj z občinskim prostorskim načrtom (OPN)...")
+                    except Exception:
+                        pass
+                try:
+                    opn_result = run_opn_comparison(
+                        bundle,
+                        mcda_result,
+                        opn_gdf=opn_gdf,
+                        suitability_threshold=float(route.get("suitability_threshold", 65.0)),
+                        include_mixed_cu=bool(route.get("include_mixed_cu", True)),
+                        mode=app_mode,
+                    )
+                    ran_opn = True
+                except Exception:
+                    pass
+            else:
+                cache_hits.append("primerjava OPN")
+
         pr_dict = route.get("parcel_requirements") or {}
         hs_w = float(pr_dict.get("house_width_m") or 12.0)
         hs_l = float(pr_dict.get("house_length_m") or 10.0)
@@ -2188,7 +2245,7 @@ def execute_geonaselje_plan(
         kp_fetch_warning = ""
         auto_fetched_gurs = False
 
-        if isinstance(active_kp_analysis, dict) and active_kp_analysis.get("records"):
+        if (not is_full_pipe) and isinstance(active_kp_analysis, dict) and active_kp_analysis.get("records"):
             kp_analysis_out = active_kp_analysis
             cache_hits.append("analiza katastrskih parcel")
         else:
@@ -2204,14 +2261,6 @@ def execute_geonaselje_plan(
                     has_valid_loaded = True
 
             if not has_valid_loaded and not (active_parcels and len(active_parcels) > 0):
-                if mcda_result is None:
-                    mcda_result = run_mcda_analysis(
-                        bundle,
-                        mode=app_mode,
-                        building_typology=eff_typology,
-                        opn_gdf=opn_gdf,
-                    )
-                    ran_mcda = True
                 cands_kp = (mcda_result or {}).get("candidate_sites") or []
                 if cands_kp and any(c.get("bbox_d96") for c in cands_kp[:3]):
                     e_mins = [float(c["bbox_d96"][0]) for c in cands_kp[:3] if c.get("bbox_d96")]
@@ -2228,6 +2277,11 @@ def execute_geonaselje_plan(
                 else:
                     ce_k, cn_k = float(mg_kp["center_e"]), float(mg_kp["center_n"])
                     fetch_bb = (ce_k - 500.0, cn_k - 500.0, ce_k + 500.0, cn_k + 500.0)
+                if progress_cb is not None:
+                    try:
+                        progress_cb(0.86, "Samodejno pridobivam dejanske katastrske parcele (GURS KN) v D96/TM...")
+                    except Exception:
+                        pass
                 try:
                     gurs_res = fetch_gurs_cadastral_parcels(fetch_bb, max_features=350, timeout_s=12.0)
                 except Exception as gurs_exc:
@@ -2299,6 +2353,7 @@ def execute_geonaselje_plan(
             kp_source_out = kp_src_cur
             cadastral_result = {
                 "is_rerank_3d": True,
+                "is_full_pipeline": is_full_pipe,
                 "fetch_failed": False,
                 "auto_fetched_gurs": auto_fetched_gurs,
                 "n_loaded": int(len(kp_analysis_out.get("records") or [])),
@@ -2795,10 +2850,87 @@ def _format_parcel_action_reply_sl(
     return "\n".join(lines)
 
 
+def _build_muni_mcda_opn_context_lines(
+    bundle: dict[str, Any] | None,
+    mcda_result: dict[str, Any] | None,
+    opn_result: dict[str, Any] | None,
+    place: str,
+) -> list[str]:
+    """Build concise, data-grounded municipality + MCDA + OPN context lines for combined/3D parcel reports."""
+    out: list[str] = []
+    if not isinstance(bundle, dict) and not isinstance(mcda_result, dict):
+        return out
+
+    mg = (bundle or {}).get("master_grid") or {}
+    st_b = (bundle or {}).get("stats") or {}
+    out.append(f"#### 1. Prostorski kontekst občine, MCDA in OPN ({place})")
+
+    ctx_bits: list[str] = []
+    if st_b.get("aoi_area_km2") is not None:
+        ctx_bits.append(f"površina območja **{float(st_b['aoi_area_km2']):.1f} km²**")
+    if st_b.get("elev_min_m") is not None and st_b.get("elev_max_m") is not None:
+        ctx_bits.append(f"nadmorska višina **{float(st_b['elev_min_m']):.0f} – {float(st_b['elev_max_m']):.0f} m**")
+    if st_b.get("slope_mean_deg") is not None:
+        ctx_bits.append(f"povprečni naklon **{float(st_b['slope_mean_deg']):.1f}°**")
+    if ctx_bits:
+        out.append("- **Geografski okvir (D96/TM):** " + " · ".join(ctx_bits) + ".")
+
+    if isinstance(mcda_result, dict):
+        perm = mcda_result.get("permissibility_result") or {}
+        p_sum = perm.get("summary") or {}
+        z_ha = p_sum.get("green_ha") if p_sum.get("green_ha") is not None else p_sum.get("zelena_ha")
+        y_ha = p_sum.get("yellow_ha") if p_sum.get("yellow_ha") is not None else p_sum.get("rumena_ha")
+        r_ha = p_sum.get("red_ha") if p_sum.get("red_ha") is not None else p_sum.get("rdeca_ha")
+        if z_ha is not None:
+            out.append(
+                f"- **Dopustnost po OPN:** 🟢 ZELENA **{float(z_ha):.1f} ha**"
+                + (f" · 🟡 RUMENA **{float(y_ha):.1f} ha**" if y_ha is not None else "")
+                + (f" · 🔴 RDEČA **{float(r_ha):.1f} ha**" if r_ha is not None else "")
+                + "."
+            )
+        cands = mcda_result.get("candidate_sites") or mcda_result.get("candidates") or []
+        min_ha = float(mcda_result.get("min_area_ha") or 1.0)
+        if cands:
+            top1 = cands[0]
+            is_fb = any(bool(c.get("is_small_pocket_fallback")) for c in cands)
+            fb_note = f" *(manjši dopustni žepi pod pragom {min_ha:.2g} ha)*" if is_fb else ""
+            out.append(
+                f"- **MCDA primernost:** izluščenih **{len(cands)}** lokacij{fb_note}; "
+                f"najboljša lokacija **#1** dosega povprečno oceno **{float(top1.get('mean_score', 0.0)):.1f} / 100** "
+                f"(površina **{float(top1.get('area_ha', 0.0)):.2f} ha**)."
+            )
+        else:
+            out.append(
+                f"- **MCDA primernost:** noben posamezni strnjen dopusten sklop ne dosega minimalne velikosti **{min_ha:.2g} ha** "
+                "(razdrobljeni dopustni žepi v obstoječi pozidavi)."
+            )
+
+    if isinstance(opn_result, dict) and isinstance(opn_result.get("metrics"), dict):
+        m_opn = opn_result["metrics"]
+        al_ha = m_opn.get("aligned_ha")
+        cf_ha = m_opn.get("conflict_ha")
+        iou = m_opn.get("iou_pct")
+        opn_bits: list[str] = []
+        if al_ha is not None:
+            opn_bits.append(f"skladno z OPN **{float(al_ha):.1f} ha**")
+        if cf_ha is not None:
+            opn_bits.append(f"konflikt / izven stavbnih **{float(cf_ha):.1f} ha**")
+        if iou is not None:
+            opn_bits.append(f"indeks prekrivanja IoU **{float(iou):.1f} %**")
+        if opn_bits:
+            out.append("- **Primerjava MCDA vs. OPN:** " + " · ".join(opn_bits) + ".")
+
+    out.append("")
+    return out
+
+
 def _format_cadastral_action_reply_sl(
     cadastral_result: dict[str, Any] | None,
     route: dict[str, Any],
     bundle: dict[str, Any] | None,
+    *,
+    mcda_result: dict[str, Any] | None = None,
+    opn_result: dict[str, Any] | None = None,
 ) -> str:
     """Format strictly data-grounded Slovenian report for automatic GURS KN cadastral parcel analysis."""
     place = (
@@ -2824,19 +2956,40 @@ def _format_cadastral_action_reply_sl(
     req_line = " · ".join(req_parts) if req_parts else "enostanovanjska hiša (12 × 10 m, 2 etaži, odmik 4 m, vrt ≥ 150 m²)"
 
     if cr.get("is_rerank_3d"):
+        is_full_pipe = bool(cr.get("is_full_pipeline") or route.get("is_full_pipeline"))
         hs_d = cr.get("house_spec") or {}
+        hs_w = float(hs_d.get("width_m", 12.0))
+        hs_l = float(hs_d.get("length_m", 10.0))
+        hs_fl = int(hs_d.get("floors", 2))
+        hs_sb = float(hs_d.get("setback_m", 4.0))
         hs_txt = (
-            f"hiša **{float(hs_d.get('width_m', 12.0)):.0f} × {float(hs_d.get('length_m', 10.0)):.0f} m**, "
-            f"**{int(hs_d.get('floors', 2))} etaži/e**, odmik **{float(hs_d.get('setback_m', 4.0)):.1f} m**"
+            f"hiša **{hs_w:.0f} × {hs_l:.0f} m**, "
+            f"**{hs_fl} etaži/e**, odmik **{hs_sb:.1f} m**"
         )
+        env_w = hs_w + 2.0 * hs_sb
+        env_l = hs_l + 2.0 * hs_sb
+
         if cr.get("fetch_failed"):
             reason = str(cr.get("warning_sl") or "V seji ni naloženih parcel za 3D prerazvrstitev.")
-            return (
-                f"### 🏗️ 3D prerazvrstitev parcel (Rang 2D vs. Rang 3D) — {place}\n"
-                f"**Enaka referenčna hiša:** {hs_txt}\n\n"
-                f"> ⚠️ **3D prerazvrstitve ni bilo mogoče izvesti:** {reason}\n\n"
-                "- Odprite **Zavihek 5 → 🏡 Primerjava parcel** in naložite ali narišite parcele, nato ponovite zahtevo."
+            hdr = (
+                f"### 🗺️ Celotna prostorska in 3D analiza parcel — {place}"
+                if is_full_pipe
+                else f"### 🏗️ 3D prerazvrstitev parcel (Rang 2D vs. Rang 3D) — {place}"
             )
+            lines = [hdr, f"**Enaka referenčna hiša:** {hs_txt}", ""]
+            if is_full_pipe or mcda_result is not None:
+                lines.extend(_build_muni_mcda_opn_context_lines(bundle, mcda_result, opn_result, place))
+            lines.extend(
+                [
+                    f"> ⚠️ **3D prerazvrstitve parcel ni bilo mogoče izvesti:** {reason}",
+                    "",
+                    "#### Ozadje in kako nadaljevati",
+                    "- Odprite **Zavihek 5 → 🏡 Primerjava parcel** in naložite uradni izvoz parcel GURS KN (`.gpkg`, `.geojson` ali `.zip` Shapefile) ali narišite parcele, nato ponovite zahtevo.",
+                    "",
+                    f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}",
+                ]
+            )
+            return "\n".join(lines)
 
         if cr.get("from_manual_parcels") and cr.get("manual_comparison"):
             comp_m = cr["manual_comparison"]
@@ -2846,10 +2999,15 @@ def _format_cadastral_action_reply_sl(
                 f"**Vir:** {cr.get('source_label', 'Ročno izbrane parcele')} · **Enaka hiša:** {hs_txt}",
                 "",
             ]
-            for r in p_ord[:5]:
+            if is_full_pipe:
+                lines.extend(_build_muni_mcda_opn_context_lines(bundle, mcda_result, opn_result, place))
+            n_fit_m = 0
+            for idx_m, r in enumerate(p_ord[:5], start=1):
                 p3 = r.get("placement_3d") or {}
+                if p3.get("fits"):
+                    n_fit_m += 1
                 sol = p3.get("solstice") or {}
-                r2 = f"#{r['rank_2d']}" if r.get("rank_2d") is not None else "Izključeno"
+                r2 = f"#{r['rank_2d']}" if r.get("rank_2d") is not None else "—"
                 r3 = f"#{r['rank_3d']}" if r.get("rank_3d") is not None else "Ni mogoče umestiti"
                 d_rk = r.get("rank_delta")
                 d_txt = (f" ({'+' if d_rk > 0 else ''}{d_rk})" if d_rk is not None else "")
@@ -2866,28 +3024,77 @@ def _format_cadastral_action_reply_sl(
                 )
                 if r.get("change_reason_sl"):
                     lines.append(f"  - *Razlog:* {r['change_reason_sl']}")
-            lines.extend(["", f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}"])
+            if p_ord and n_fit_m == 0:
+                lines.extend(
+                    [
+                        "",
+                        "#### 📐 Razlaga nezazidljivosti v 3D",
+                        (
+                            f"Na nobeni izmed primerjanih parcel ni bilo mogoče geometrijsko umestiti tlorisa **{hs_w:.0f} × {hs_l:.0f} m** "
+                            f"ob upoštevanju minimalnega odmika **{hs_sb:.1f} m** od parcelnih mej (kar zahteva vsaj **{env_w:.0f} × {env_l:.0f} m** "
+                            "neprekinjenega zazidljivega poligona brez pravnih ali prostorskih izključitev). "
+                            "Preizkusite nekoliko kompaktnejši tloris, preverite sosednje večje parcele ali združitev parcel v Zavihku 5."
+                        ),
+                    ]
+                )
+            lines.extend(
+                [
+                    "",
+                    "#### Ozadje metodologije in omejitve analize",
+                    "- 2D rang temelji na 8 prostorskih kriterijih celotne parcele, 3D rang pa na dejanski umestitvi enake hiše v DMR (izkop/nasip, osončenost ob solsticijih, uporabni vrt).",
+                    "- Uradni sloji **DRSV** (poplave), **GeoZS** (plazljivost), **GJI** (komunalni vodi) in tekstualni **PIP** občinskega akta niso vključeni, zato je pred nakupom obvezna lokacijska informacija.",
+                    "",
+                    f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}",
+                ]
+            )
             return "\n".join(lines)
 
         kp_an = cr.get("analysis") or {}
         top5_3d = cr.get("top5_3d") or {}
         df_3d = top5_3d.get("summary_2d_vs_3d_df")
         cts = kp_an.get("counts_by_status") or {}
+        z_cnt = int(cts.get("ZELENA", 0) or 0)
+        res_m_kp = float(kp_an.get("raster_resolution_m") or ((bundle or {}).get("master_grid") or {}).get("resolution_m") or 30.0)
+        missing_regs = list(kp_an.get("missing_regimes_sl") or [])
+
+        title_hdr = (
+            f"### 🗺️ Celotna analiza občine, OPN, katastrskih parcel in 3D prerazvrstitev — {place}"
+            if is_full_pipe
+            else f"### 🏗️ 3D prerazvrstitev katastrskih parcel (Rang 2D vs. Rang 3D) — {place}"
+        )
         lines = [
-            f"### 🏗️ 3D prerazvrstitev katastrskih parcel (Rang 2D vs. Rang 3D) — {place}",
-            f"**Vir:** {cr.get('source_label', 'GURS KN')} · **Enaka referenčna hiša:** {hs_txt}",
-            (
-                f"**OPN pregled:** 🟢 ZELENA: **{cts.get('ZELENA', 0)}** · "
-                f"🟡 RUMENA: **{cts.get('RUMENA', 0)}** · 🔴 RDEČA: **{cts.get('RDEČA', 0)}** · "
-                f"⚪ SIVA: **{cts.get('SIVA', 0)}**"
-            ),
+            title_hdr,
+            f"**Vir parcel:** {cr.get('source_label', 'GURS KN')} ({cr.get('n_loaded', 0)} parcel) · **Enaka referenčna hiša:** {hs_txt}",
             "",
         ]
+
+        # Section 1: Municipality + MCDA + OPN context (always included in full pipeline or when available)
+        if is_full_pipe or mcda_result is not None or opn_result is not None:
+            lines.extend(_build_muni_mcda_opn_context_lines(bundle, mcda_result, opn_result, place))
+
+        # Section 2: GURS KN parcel classification summary
+        sec2_num = "2. " if (is_full_pipe or mcda_result is not None) else ""
+        lines.extend(
+            [
+                f"#### {sec2_num}Katastrske parcele (GURS KN) — pravna klasifikacija",
+                (
+                    f"- **Razredi OPN + omejitve:** 🟢 ZELENA: **{z_cnt}** · "
+                    f"🟡 RUMENA: **{cts.get('RUMENA', 0)}** · 🔴 RDEČA: **{cts.get('RDEČA', 0)}** · "
+                    f"⚪ SIVA: **{cts.get('SIVA', 0)}** (skupaj analiziranih **{cr.get('n_loaded', 0)}** parcel)."
+                ),
+                f"- **Upoštevane zahteve filtra:** {req_line}.",
+                "",
+            ]
+        )
+
+        # Section 3: 3D Re-ranking table summary + explicit interpretation
+        sec3_num = "3. " if (is_full_pipe or mcda_result is not None) else ""
         if df_3d is not None and not getattr(df_3d, "empty", True):
-            lines.append(f"#### 🔄 Rezultati 3D prerazvrstitve ({len(df_3d)} parcel)")
+            lines.append(f"#### {sec3_num}3D prerazvrstitev (Rang 2D vs. Rang 3D — {len(df_3d)} parcel)")
             rank_changes: list[str] = []
             _seen_r2_txt: set[str] = set()
             _seq_r2 = 0
+            n_fit_3d = 0
             for _, row in df_3d.iterrows():
                 pname = str(row.get("Parcela", "—"))
                 r2_raw = str(row.get("Rang 2D", "—")).strip()
@@ -2905,6 +3112,8 @@ def _format_cadastral_action_reply_sl(
                 else:
                     r2 = r2_raw
                 r3 = str(row.get("Rang 3D", "—"))
+                if r3.startswith("#"):
+                    n_fit_3d += 1
                 drk = str(row.get("Δ rang", "—"))
                 ew = str(row.get("Izkop / nasip [m³]", "—"))
                 sun = str(row.get("Sonce 21.12. / 21.6. [h]", "—"))
@@ -2919,17 +3128,33 @@ def _format_cadastral_action_reply_sl(
                     rank_changes.append(f"- **{pname}:** {rsn}")
             if rank_changes:
                 lines.append("")
-                lines.append("#### 📊 Obrazložitev sprememb uvrstitve (2D → 3D)")
+                lines.append("#### 📊 Obrazložitev sprememb uvrstitve in geometrijske zazidljivosti (2D → 3D)")
                 lines.extend(rank_changes[:5])
+            if n_fit_3d == 0:
+                lines.extend(
+                    [
+                        "",
+                        "#### 📐 Zakaj v 3D ni bilo mogoče umestiti želene hiše na nobeno parcelo?",
+                        (
+                            f"Čeprav so bile v 2D koraku izbrane pravno najprimernejše (**ZELENE**) parcele, nobena izmed njih v 3D preizkusu "
+                            f"ne omogoča postavitve tlorisa **{hs_w:.0f} × {hs_l:.0f} m** ob odmiku **{hs_sb:.1f} m** od parcelnih mej. "
+                            f"Takšna hiša z odmiki zahteva strnjen notranji zazidljivi pas vsaj **{env_w:.0f} × {env_l:.0f} m** "
+                            f"brez preseka z omejitvami (obstoječe stavbe, varovalni pasovi, strma pobočja ali nepravilna/ozka oblika parcele). "
+                            "To nazorno pokaže dodano vrednost 3D preveritve glede na samo 2D površino."
+                        ),
+                    ]
+                )
         else:
             msg_empty = str(top5_3d.get("message_sl") or "Nobena parcela ni izpolnjevala pogojev za 3D prerazvrstitev.")
+            lines.append(f"#### {sec3_num}3D prerazvrstitev (Rang 2D vs. Rang 3D)")
             lines.append(f"> ⚠️ {msg_empty}")
             zelena_recs = [r for r in (kp_an.get("records") or []) if r.get("legal_class") == "ZELENA"]
             if zelena_recs:
                 lines.append("")
                 lines.append(f"Pregled **{len(zelena_recs)}** pravno ZELENIH parcel:")
                 for zr in zelena_recs[:8]:
-                    ko_lbl = f"{zr.get('parcel_number', '—')} (K.O. {zr.get('ko_name', '—')})"
+                    ko_d = str(zr.get("ko_display") or zr.get("ko_name") or "—")
+                    ko_lbl = f"{zr.get('parcel_number', '—')} ({ko_d if ko_d.startswith('K.O.') else 'K.O. ' + ko_d})"
                     a_tot = float(zr.get("total_area_m2") or 0.0)
                     bld = zr.get("buildability") or {}
                     rsns = list(zr.get("requirement_failures_sl") or [])
@@ -2937,11 +3162,26 @@ def _format_cadastral_action_reply_sl(
                         rsns.append(str(bld["non_fit_reason_sl"]))
                     rsn_txt = "; ".join(rsns) if rsns else "Ni mogoče umestiti želene hiše ob danih odmikih."
                     lines.append(f"- **{ko_lbl}** ({a_tot:,.0f} m²): {rsn_txt}")
+
+        # Section 4: Background, limitations & next steps (always included!)
+        lim_reg_txt = ", ".join(missing_regs[:4]) if missing_regs else "uradne poplavne karte DRSV, plazljivost GeoZS, komunalni vodi GJI in tekstualni PIP"
         lines.extend(
             [
                 "",
+                "#### Ozadje metodologije in omejitve analize",
+                (
+                    f"- **Metodologija (D96/TM · EPSG:3794):** 2D ocena združuje 8 prostorskih kriterijev (naklon, osončenost, nevarnosti, "
+                    "komunalna bližina, ceste, storitve, oblika, stroški), 3D prerazvrstitev pa na vsako parcelo postavi enako hišo in preveri "
+                    "geometrijsko prileganje, izkop/nasip ter zimsko/poletno osončenost."
+                ),
+                (
+                    f"- **Omejitve podatkov:** Ločljivost uporabljenega rastra znaša **~{res_m_kp:.0f} m**, kar je pri manjših parcelah "
+                    f"informativne narave. Manjkajoči uradni sloji ({lim_reg_txt}) niso obravnavani kot odsotnost omejitev."
+                ),
+                "",
                 "#### Predlagani naslednji koraki",
-                f"- Odprite **Zavihek 5 → 🏡 Primerjava parcel** za podrobno 3D vizualizacijo in vnos nakupnih cen v **{place}**.",
+                f"- Odprite **Zavihek 5 → 🏡 Primerjava parcel** za pregled vseh {cr.get('n_loaded', 0)} parcel, prilagoditev mer hiše/odmika ali vnos nakupnih cen v **{place}**.",
+                f"- Pred nakupom pridobite uradno **lokacijsko informacijo** občine **{place}** in preverite potek priključkov (GJI).",
                 "",
                 f"> *Opomba:* {INFORMATIVE_DISCLAIMER_SL}",
             ]
@@ -3013,9 +3253,12 @@ def _format_cadastral_action_reply_sl(
         lines.append(f"#### 🟢 Pregled vseh {len(zelena_recs)} pravno ZELENIH parcel in natančni razlogi izločitve iz filtra")
         for zr in zelena_recs[:10]:
             pnum = str(zr.get("parcel_number") or "—")
-            ko_n = str(zr.get("ko_name") or "Ni podatka")
-            ko_c = str(zr.get("ko_code") or "")
-            ko_lbl = f"Parc. št. **{pnum}** (K.O. {ko_n}" + (f", {ko_c})" if (ko_c and ko_c != "Ni podatka") else ")")
+            ko_d = str(zr.get("ko_display") or "").strip()
+            if not ko_d:
+                ko_n = str(zr.get("ko_name") or "").strip()
+                ko_c = str(zr.get("ko_code") or "").strip()
+                ko_d = ko_n if (ko_n and ko_n != "Ni podatka") else (f"K.O. {ko_c}" if (ko_c and ko_c != "Ni podatka") else "Ni podatka")
+            ko_lbl = f"Parc. št. **{pnum}** ({ko_d if ko_d.startswith('K.O.') else 'K.O. ' + ko_d})" if ko_d != "Ni podatka" else f"Parc. št. **{pnum}**"
             a_tot = float(zr.get("total_area_m2") or 0.0)
             a_use = float(zr.get("usable_area_m2") or 0.0)
             sl_v = zr.get("mean_slope_deg")
@@ -3072,7 +3315,13 @@ def _generate_local_geonaselje_reply(
     action = str(route.get("action") or "chat_qa")
 
     if action in ("compare_cadastral_parcels", "rerank_parcels_3d"):
-        return _format_cadastral_action_reply_sl(cadastral_result, route, bundle)
+        return _format_cadastral_action_reply_sl(
+            cadastral_result,
+            route,
+            bundle,
+            mcda_result=mcda_result,
+            opn_result=opn_result,
+        )
 
     if action in ("compare_parcels", "check_house_fit", "optimize_house_orientation", "compare_slope_vs_flat"):
         return _format_parcel_action_reply_sl(action, parcel_result, route, bundle)
