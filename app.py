@@ -765,6 +765,8 @@ def _sync_mcda_state_from_result(mcda_res: dict[str, Any]) -> None:
     cands = mcda_res.get("candidate_sites") or []
     if cands:
         st.session_state["selected_candidate_site"] = cands[0]
+    if mcda_res.get("min_area_ha") is not None:
+        st.session_state["mcda_min_area_ha"] = round(max(0.1, min(5.0, float(mcda_res["min_area_ha"]))), 1)
 
 
 _init_session_state()
@@ -1791,9 +1793,9 @@ def _render_mcda_workspace_studio(bundle: dict[str, Any]) -> None:
 
         min_area_ha = st.slider(
             "Min. površina kandidatnega območja [ha]",
-            min_value=0.5,
+            min_value=0.1,
             max_value=5.0,
-            step=0.5,
+            step=0.1,
             key="mcda_min_area_ha",
         )
 
@@ -7110,9 +7112,13 @@ if active_ws == WORKSPACES[0]:
                 status_box.update(label=_done_lbl, state="complete", expanded=False)
             except Exception as exc:
                 status_box.update(label="Napaka med obdelavo", state="error", expanded=True)
-                st.error(f"Prišlo je do napake pri izvedbi analize: {exc}")
+                err_detail = f"{type(exc).__name__}: {exc}"
+                st.error(f"Prišlo je do napake pri izvedbi analize ({err_detail})")
                 reply = {
-                    "reply_md": "Analize ni bilo mogoče zaključiti. Preverite povezavo ali poskusite znova.",
+                    "reply_md": (
+                        f"Analize ni bilo mogoče zaključiti (**tehnični razlog:** `{err_detail}`). "
+                        "Preverite povezavo ali poskusite znova."
+                    ),
                     "used_model": "Lokalni analizator",
                     "api_tier": None,
                     "failover_note": "",

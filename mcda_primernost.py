@@ -459,11 +459,13 @@ def build_exclusion_mask(
     cell_area_ha = (res_m * res_m) / 10000.0
     total_area_ha = max(1e-6, h * w * cell_area_ha)
 
-    # Individual boolean layers (existing buildings get a conservative ~12 m / >= 1 px safety buffer)
+    # Individual boolean layers (existing OSM buildings get a conservative ~15 m buffer; WorldCover built-up ~12 m)
     b_osm = _get_raster_array(spatial_bundle, "existing_buildings_mask", fill_value=0.0) > 0.5
     b_wc = _get_raster_array(spatial_bundle, "builtup_mask", fill_value=0.0) > 0.5
-    mask_buildings_raw = b_osm | b_wc
-    mask_buildings = _buffer_existing_buildings_mask(mask_buildings_raw, res_m=res_m, buffer_m=12.0)
+    mask_buildings = (
+        _buffer_existing_buildings_mask(b_osm, res_m=res_m, buffer_m=15.0)
+        | _buffer_existing_buildings_mask(b_wc, res_m=res_m, buffer_m=12.0)
+    )
 
     w_wc = _get_raster_array(spatial_bundle, "water_mask", fill_value=0.0) > 0.5
     dist_w = _get_raster_array(spatial_bundle, "dist_water_m", fill_value=np.nan)
@@ -490,7 +492,7 @@ def build_exclusion_mask(
     )
 
     specs = (
-        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava (+varnostni pas ~12 m)", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings, "Kartografski / satelitski sloj (OSM / WorldCover)"),
+        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava (+varnostni pas ~15 m)", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings, "Kartografski / satelitski sloj (OSM / WorldCover)"),
         ("exclude_water", "Vodne površine (+15 m priobalni pas)", bool(cfg.get("exclude_water", True)), mask_water, "Kartografski / satelitski sloj (OSM / WorldCover)"),
         (
             "exclude_flood_zones",
@@ -594,11 +596,17 @@ def find_top_candidate_sites(
     if float(min_score) > 50.0:
         thresholds.append(50.0)
 
-    def _scan_zones(req_min_px: int, score_thresholds: list[float], is_fb: bool = False) -> tuple[list[dict[str, Any]], float]:
+    def _scan_zones(
+        req_min_px: int,
+        score_thresholds: list[float],
+        is_fb: bool = False,
+        valid_override: np.ndarray | None = None,
+    ) -> tuple[list[dict[str, Any]], float]:
+        eff_valid = valid if valid_override is None else valid_override
         found: list[dict[str, Any]] = []
         used_th = float(score_thresholds[0])
         for thresh in score_thresholds:
-            cand_mask = valid & (score_arr >= thresh)
+            cand_mask = eff_valid & (score_arr >= thresh)
             labeled, num_features = ndimage_label(cand_mask, structure=structure_8)
             zones: list[dict[str, Any]] = []
             if num_features > 0:
@@ -636,7 +644,14 @@ def find_top_candidate_sites(
         fb_thresholds = list(thresholds)
         if 35.0 not in fb_thresholds:
             fb_thresholds.append(35.0)
-        best_zones, used_threshold = _scan_zones(fb_min_px, fb_thresholds, is_fb=True)
+        # Prefer genuinely open pockets away from existing houses/courtyards before falling back to tighter margins
+        b_osm_fb = _get_raster_array(spatial_bundle, "existing_buildings_mask", fill_value=0.0) > 0.5
+        b_wc_fb = _get_raster_array(spatial_bundle, "builtup_mask", fill_value=0.0) > 0.5
+        bldg_courtyard_mask = _buffer_existing_buildings_mask(b_osm_fb | b_wc_fb, res_m=res_m, buffer_m=22.0)
+        valid_open_fb = valid & (~bldg_courtyard_mask)
+        best_zones, used_threshold = _scan_zones(fb_min_px, fb_thresholds, is_fb=True, valid_override=valid_open_fb)
+        if not best_zones:
+            best_zones, used_threshold = _scan_zones(fb_min_px, fb_thresholds, is_fb=True, valid_override=valid)
 
     if not best_zones:
         return []

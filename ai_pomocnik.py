@@ -733,8 +733,8 @@ def parse_cadastral_parcel_requirements(text: str) -> dict[str, Any]:
     elif re.search(r"\bpritlicn\w*\b", norm):
         out["floors"] = 1
 
-    # 4. Setback: "odmik 4 m", "odmiki 4,5 m", "min. odmik 4 m"
-    m_sb = re.search(r"odmik\w*[^0-9]{0,12}(\d+(?:[.,]\d+)?)\s*(?:m\b|metr\w*)", norm)
+    # 4. Setback: "odmik 4 m", "odmiki 4,5 m", "minimalni odmik od parcelnih mej 4 m"
+    m_sb = re.search(r"odmik\w*[^0-9]{0,28}(\d+(?:[.,]\d+)?)\s*(?:m\b|metr\w*)", norm)
     if m_sb:
         try:
             sb = float(m_sb.group(1).replace(",", "."))
@@ -766,6 +766,27 @@ def parse_cadastral_parcel_requirements(text: str) -> dict[str, Any]:
             pass
 
     return out
+
+
+def parse_min_candidate_area_ha(text: str) -> float | None:
+    """Extract requested minimum candidate area in hectares supporting both comma ('0,2 ha') and dot ('0.2 ha')."""
+    norm = _normalize_ascii(text)
+    patterns = (
+        r"(?:min(?:imaln\w*)?\.?\s+(?:povrsin\w*|velikost\w*)\s*(?:kandidat\w*(?:\s+obmocj\w*)?)?[^0-9]{0,12})(\d+(?:[.,]\d+)?)\s*ha\b",
+        r"(?:kandidat\w*\s+obmocj\w*[^0-9]{0,18})(\d+(?:[.,]\d+)?)\s*ha\b",
+        r"(?:vsaj|nad|>=|najmanj)\s*(\d+(?:[.,]\d+)?)\s*ha\b",
+        r"(?:povrsin\w*|velikost\w*|sklop\w*)[^0-9]{0,16}(\d+(?:[.,]\d+)?)\s*ha\b",
+    )
+    for pat in patterns:
+        m = re.search(pat, norm)
+        if m:
+            try:
+                val = float(m.group(1).replace(",", "."))
+                if 0.04 <= val <= 25.0:
+                    return round(val, 2)
+            except Exception:
+                continue
+    return None
 
 
 def _route_geonaselje_local(
@@ -1108,6 +1129,7 @@ def _route_geonaselje_local(
         "preset_name": preset_name,
         "parcel_preset": parcel_preset,
         "parcel_requirements": parsed_parcel_reqs,
+        "min_area_ha": parse_min_candidate_area_ha(message),
         "house_width_m": house_width_m,
         "house_length_m": house_length_m,
         "weights_override": weights_override,
@@ -1242,6 +1264,7 @@ def route_geonaselje_message(
             "preset_name": preset_name,
             "parcel_preset": local_route.get("parcel_preset", "uravnotezena_izbira"),
             "parcel_requirements": local_route.get("parcel_requirements") or {},
+            "min_area_ha": local_route.get("min_area_ha"),
             "house_width_m": local_route.get("house_width_m"),
             "house_length_m": local_route.get("house_length_m"),
             "weights_override": w_over,
@@ -1569,11 +1592,17 @@ def execute_geonaselje_plan(
         eff_typology = "A"
     eff_lod = str(route.get("lod_level") or active_lod_level or "LoD 2")
 
-    # Check whether active_mcda matches the requested mode, typology, and has no new weight/constraint overrides
+    req_min_area_ha = float(route["min_area_ha"]) if route.get("min_area_ha") is not None else 1.0
+    # Check whether active_mcda matches the requested mode, typology, min_area_ha, and has no new overrides
     has_mcda_overrides = bool(
         route.get("weights_override")
         or route.get("constraints_override")
         or (route.get("preset_name") and mcda_result is not None and route.get("preset_name") != mcda_result.get("preset_key"))
+        or (
+            route.get("min_area_ha") is not None
+            and mcda_result is not None
+            and abs(float(mcda_result.get("min_area_ha", 1.0)) - req_min_area_ha) > 0.01
+        )
     )
     mcda_mode_matches = bool(
         isinstance(mcda_result, dict)
@@ -1589,7 +1618,7 @@ def execute_geonaselje_plan(
         if need_mcda:
             if progress_cb is not None:
                 try:
-                    progress_cb(0.84, f"Izvajam večkriterijsko analizo primernosti (MCDA, Tip {eff_typology}) in iskanje kandidatnih območij...")
+                    progress_cb(0.84, f"Izvajam večkriterijsko analizo primernosti (MCDA, Tip {eff_typology}, min. {req_min_area_ha:.2g} ha)...")
                 except Exception:
                     pass
             preset_key = route.get("preset_name") or "balanced"
@@ -1608,7 +1637,7 @@ def execute_geonaselje_plan(
                 bundle,
                 weights=weights,
                 constraints=constraints,
-                min_area_ha=1.0,
+                min_area_ha=req_min_area_ha,
                 min_score=70.0,
                 top_n=5,
                 preset_key=preset_key if not (route.get("weights_override") or route.get("constraints_override")) else "custom",
@@ -2004,7 +2033,14 @@ def execute_geonaselje_plan(
                     progress_cb(0.88, "Samodejno pridobivam dejanske katastrske parcele (GURS KN) v D96/TM...")
                 except Exception:
                     pass
-            gurs_res = fetch_gurs_cadastral_parcels(fetch_bb, max_features=350, timeout_s=12.0)
+            try:
+                gurs_res = fetch_gurs_cadastral_parcels(fetch_bb, max_features=350, timeout_s=12.0)
+            except Exception as gurs_exc:
+                gurs_res = {
+                    "status": "error",
+                    "gdf": None,
+                    "warning_sl": f"Napaka pri povezavi s strežnikom GURS KN ({type(gurs_exc).__name__}: {gurs_exc}).",
+                }
             if gurs_res.get("status") == "ok" and gurs_res.get("gdf") is not None and not gurs_res["gdf"].empty:
                 kp_gdf_cur = gurs_res["gdf"]
                 kp_src_cur = str(gurs_res.get("source_label") or "GURS KN (samodejni prenos)")
@@ -2020,7 +2056,7 @@ def execute_geonaselje_plan(
 
         pr_dict = route.get("parcel_requirements") or {}
         req_obj = ParcelSearchRequirements(
-            purpose="enostanovanjska_hisa",
+            building_purpose="enostanovanjska_hisa",
             min_area_m2=float(pr_dict.get("min_area_m2") or 400.0),
             max_area_m2=float(pr_dict.get("max_area_m2") or 5000.0),
             min_usable_area_m2=float(pr_dict.get("min_area_m2") or 300.0) * 0.65,
@@ -2046,11 +2082,16 @@ def execute_geonaselje_plan(
                     progress_cb(0.92, f"Analiziram {len(kp_gdf_cur)} dejanskih katastrskih parcel (OPN, naklon, zazidljivost {req_obj.house_width_m:.0f}×{req_obj.house_length_m:.0f} m)...")
                 except Exception:
                     pass
+            eff_preset_kp = str(route.get("parcel_preset") or "uravnotezena_izbira")
+            if eff_preset_kp not in PARCEL_PRESET_SCENARIOS:
+                eff_preset_kp = "uravnotezena_izbira"
+            kp_weights = PARCEL_PRESET_SCENARIOS[eff_preset_kp]["weights"]
             kp_analysis_out = analyze_cadastral_parcels(
                 kp_gdf_cur,
                 bundle,
                 mcda_result=mcda_result,
                 requirements=req_obj,
+                weights=kp_weights,
                 app_mode=app_mode,
                 building_typology=eff_typology,
                 opn_gdf=opn_gdf,
@@ -2067,16 +2108,17 @@ def execute_geonaselje_plan(
                     kp_top5_3d_out = rerank_top_cadastral_parcels_3d(
                         kp_analysis_out,
                         bundle,
-                        requirements=req_obj,
+                        top_n=5,
+                        weights=kp_weights,
+                        preset_key=eff_preset_kp,
                         unit_assumptions=active_unit_assumptions or DEFAULT_UNIT_COST_ASSUMPTIONS,
                         app_mode=app_mode,
                         building_typology=eff_typology,
                         opn_gdf=opn_gdf,
-                        top_n=5,
                     )
                 except Exception:
                     kp_top5_3d_out = None
-            final_report = build_final_top5_cadastral_report(kp_analysis_out, kp_top5_3d_out)
+            final_report = build_final_top5_cadastral_report(kp_analysis_out, top5_3d_res=kp_top5_3d_out)
             kp_gdf_out = kp_gdf_cur
             kp_source_out = kp_src_cur
             cadastral_result = {
