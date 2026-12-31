@@ -1431,13 +1431,19 @@ def compare_parcels_2d_vs_3d(
         r["rank_delta"] = delta
         r["rank_change_sl"] = chg_txt
         r["change_reason_sl"] = "; ".join(reason_parts)
+        sc2_rc = f"{float(r['score_2d']):.1f}" if (r.get("score_2d") is not None and np.isfinite(float(r["score_2d"]))) else "—"
+        sc3_rc = (
+            f"{float(r['score_3d']):.1f}"
+            if (r.get("eligible_3d") and r.get("score_3d") is not None and np.isfinite(float(r["score_3d"])))
+            else "—"
+        )
         rank_changes.append(
             {
                 "Parcela": r["name"],
-                "Začetni rang (2D)": f"#{r2}" if r2 is not None else "Izključeno",
-                "Ocena 2D": r["score_2d"],
+                "Začetni rang (2D)": f"#{r2}" if r2 is not None else "—",
+                "Ocena 2D": sc2_rc,
                 "Končni rang (3D)": f"#{r3}" if r3 is not None else "Ni mogoče umestiti",
-                "Ocena 3D": r["score_3d"] if r["eligible_3d"] else 0.0,
+                "Ocena 3D": sc3_rc,
                 "Sprememba uvrstitve": chg_txt,
                 "Razlogi za spremembo": r["change_reason_sl"],
             }

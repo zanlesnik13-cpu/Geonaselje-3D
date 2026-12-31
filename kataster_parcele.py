@@ -656,8 +656,17 @@ def analyze_cadastral_parcels(
     arr_svc = np.asarray(rasters["dist_services_m"].values, dtype=np.float32) if (osm_svc_ok and rasters.get("dist_services_m") is not None) else None
     arr_builtup = np.asarray(rasters["dist_builtup_m"].values, dtype=np.float32) if rasters.get("dist_builtup_m") is not None else None
     arr_mcda = None
-    if mcda_result is not None and mcda_result.get("suitability_score") is not None:
-        arr_mcda = np.asarray(mcda_result["suitability_score"].values, dtype=np.float32)
+    arr_mcda_raw = None
+    if mcda_result is not None:
+        _sc_obj = mcda_result.get("suitability_score")
+        if _sc_obj is None:
+            _sc_obj = mcda_result.get("suitability")
+        if _sc_obj is not None:
+            arr_mcda = np.asarray(_sc_obj.values if hasattr(_sc_obj, "values") else _sc_obj, dtype=np.float32)
+        _raw_obj = mcda_result.get("suitability_raw_score") or mcda_result.get("suitability_unmasked")
+        if _raw_obj is not None:
+            arr_mcda_raw = np.asarray(_raw_obj.values if hasattr(_raw_obj, "values") else _raw_obj, dtype=np.float32)
+    cand_pockets = list((mcda_result or {}).get("candidate_sites") or (mcda_result or {}).get("candidates") or [])
 
     # Spatial index for existing OSM buildings (to compute exact existing built footprint on each parcel)
     ex_bldg_polys: list[Polygon] = []
@@ -760,6 +769,20 @@ def analyze_cadastral_parcels(
         aspect_mean, _, _ = _zonal_stats_in_poly(arr_aspect, poly, mg)
         solar_mean, _, _ = _zonal_stats_in_poly(arr_solar, poly, mg)
         mcda_mean, mcda_min, _ = _zonal_stats_in_poly(arr_mcda, poly, mg)
+        if mcda_mean is None and arr_mcda_raw is not None:
+            mcda_mean, mcda_min, _ = _zonal_stats_in_poly(arr_mcda_raw, poly, mg)
+        if mcda_mean is None and cand_pockets:
+            for _cp in cand_pockets:
+                _cg = _cp.get("geometry") or _cp.get("polygon_d96")
+                _cs = _cp.get("mean_score")
+                if _cg is not None and _cs is not None:
+                    try:
+                        if poly.intersects(_cg):
+                            mcda_mean = float(_cs)
+                            mcda_min = float(_cp.get("min_score", _cs))
+                            break
+                    except Exception:
+                        pass
         dist_roads_m, _, _ = _zonal_stats_in_poly(arr_roads, poly, mg)
         dist_svc_m, _, _ = _zonal_stats_in_poly(arr_svc, poly, mg)
         dist_bu_m, _, _ = _zonal_stats_in_poly(arr_builtup, poly, mg)
@@ -768,6 +791,10 @@ def analyze_cadastral_parcels(
         if is_partial_usable and usable_poly is not None:
             u_slope_mean, _, _ = _zonal_stats_in_poly(arr_slope, usable_poly, mg)
             u_mcda_mean, _, _ = _zonal_stats_in_poly(arr_mcda, usable_poly, mg)
+            if u_mcda_mean is None and arr_mcda_raw is not None:
+                u_mcda_mean, _, _ = _zonal_stats_in_poly(arr_mcda_raw, usable_poly, mg)
+            if u_mcda_mean is None:
+                u_mcda_mean = mcda_mean
             u_solar_mean, _, _ = _zonal_stats_in_poly(arr_solar, usable_poly, mg)
         else:
             u_slope_mean = slope_mean
@@ -848,13 +875,32 @@ def analyze_cadastral_parcels(
         solar_sc = max(0.0, min(100.0, float(eff_solar if eff_solar is not None else 60.0)))
         rank_score = round(0.45 * base_mcda + 0.25 * shape_sc + 0.15 * slope_sc + 0.15 * solar_sc, 1)
 
+        _ko_n_s = str(row["ko_name"] or "").strip()
+        _ko_c_s = str(row["ko_code"] or "").strip()
+        _has_ko_n = bool(_ko_n_s) and _ko_n_s != "Ni podatka"
+        _has_ko_c = bool(_ko_c_s) and _ko_c_s != "Ni podatka"
+        if _has_ko_n and _has_ko_c and _ko_n_s != _ko_c_s:
+            _ko_disp = f"{_ko_n_s} ({_ko_c_s})"
+        elif _has_ko_n:
+            _ko_disp = _ko_n_s
+        elif _has_ko_c:
+            _ko_disp = f"K.O. {_ko_c_s}"
+        else:
+            _ko_disp = "Ni podatka"
+        _p_disp_name = (
+            f"Parc. {row['parcel_number']} ({_ko_disp if _ko_disp.startswith('K.O.') else 'K.O. ' + _ko_disp})"
+            if _ko_disp != "Ni podatka"
+            else f"Parc. {row['parcel_number']}"
+        )
+
         records.append(
             {
                 "parcel_id": str(row["parcel_id"]),
                 "parcel_number": str(row["parcel_number"]),
-                "ko_code": str(row["ko_code"]),
-                "ko_name": str(row["ko_name"]),
-                "name": f"Parc. {row['parcel_number']} (K.O. {row['ko_name']})" if row["ko_name"] != "Ni podatka" else f"Parc. {row['parcel_number']}",
+                "ko_code": _ko_c_s or "Ni podatka",
+                "ko_name": _ko_n_s if _has_ko_n else (f"K.O. {_ko_c_s}" if _has_ko_c else "Ni podatka"),
+                "ko_display": _ko_disp,
+                "name": _p_disp_name,
                 "polygon_d96": poly,
                 "usable_poly_d96": usable_poly,
                 "total_area_m2": total_m2,
@@ -927,7 +973,7 @@ def analyze_cadastral_parcels(
             {
                 "Rang": rk if r["is_mode1_eligible"] else None,
                 "Parcela": r["parcel_number"],
-                "K.O.": f"{r['ko_name']} ({r['ko_code']})" if r["ko_code"] != "Ni podatka" else r["ko_name"],
+                "K.O.": r.get("ko_display") or (f"K.O. {r['ko_code']}" if (r["ko_name"] == "Ni podatka" and r["ko_code"] != "Ni podatka") else r["ko_name"]),
                 "Status OPN": r["legal_status_sl"],
                 "Površina [m²]": r["total_area_m2"],
                 "Uporabna [m²]": r["usable_area_m2"],
@@ -1572,6 +1618,8 @@ def rerank_top_cadastral_parcels_3d(
     rows_fin: list[dict[str, Any]] = []
     min_garden = float(reqs.get("min_garden_m2", 150.0))
 
+    seen_r2: set[int] = set()
+    seq_r2_fallback = 0
     for rec in comp["parcels_ordered_3d"]:
         meta = meta_by_name.get(rec["name"]) or {}
         p3 = rec["placement_3d"]
@@ -1598,9 +1646,23 @@ def rerank_top_cadastral_parcels_3d(
         rec["buildability"] = bld
 
         r2 = rec.get("rank_2d")
+        if r2 is not None:
+            r2_int = int(r2)
+            if r2_int in seen_r2:
+                seq_r2_fallback = max(seq_r2_fallback + 1, max(seen_r2) + 1)
+                r2_int = seq_r2_fallback
+            seen_r2.add(r2_int)
+            r2_txt = f"#{r2_int}"
+        else:
+            r2_txt = "—"
         r3 = rec.get("rank_3d")
         delta = rec.get("rank_delta")
         delta_txt = (f"+{delta}" if delta > 0 else str(delta)) if delta is not None else "—"
+
+        sc2_v = rec.get("score_2d")
+        sc3_v = rec.get("score_3d") if rec.get("eligible_3d") else None
+        sc2_txt = f"{float(sc2_v):.1f}" if (sc2_v is not None and np.isfinite(float(sc2_v))) else "—"
+        sc3_txt = f"{float(sc3_v):.1f}" if (sc3_v is not None and np.isfinite(float(sc3_v))) else "—"
 
         dr_txt = (
             f"{dr['route_length_m']:.0f} m (maks. {dr['max_slope_pct']:.1f} %)"
@@ -1610,11 +1672,11 @@ def rerank_top_cadastral_parcels_3d(
         rows_2d3d.append(
             {
                 "Parcela": rec["name"],
-                "Rang 2D": f"#{r2}" if r2 is not None else "Izključeno",
+                "Rang 2D": r2_txt,
                 "Rang 3D": f"#{r3}" if r3 is not None else "Ni mogoče umestiti",
                 "Δ rang": delta_txt,
-                "Ocena 2D": rec["score_2d"],
-                "Ocena 3D": rec["score_3d"] if rec["eligible_3d"] else None,
+                "Ocena 2D": sc2_txt,
+                "Ocena 3D": sc3_txt,
                 "Zazidljivost": p3["fit_status_sl"],
                 "Izkop / nasip [m³]": (
                     f"{p3['cut_m3']:.0f} / {p3['fill_m3']:.0f}" if p3["fits"] else "—"
@@ -1626,7 +1688,7 @@ def rerank_top_cadastral_parcels_3d(
                     if (p3["fits"] and sol.get("winter_sun_hours") is not None)
                     else "—"
                 ),
-                "Nezasenčenost [%]": p3.get("daily_unshaded_pct") if p3["fits"] else None,
+                "Nezasenčenost [%]": f"{float(p3['daily_unshaded_pct']):.0f} %" if (p3["fits"] and p3.get("daily_unshaded_pct") is not None) else "—",
                 "Uporabni vrt [m²]": p3.get("usable_garden_m2") if p3["fits"] else 0.0,
                 "Priprava zemljišča [€]": fmt_eur(c3["prep_cost_eur"]) if c3["prep_cost_eur"] is not None else "Ni podatka",
                 "Razlaga spremembe": rec["change_reason_sl"],
@@ -2099,9 +2161,17 @@ def build_final_top5_cadastral_report(
 
     for idx_u, (base_r, r3) in enumerate(selected_pairs, start=1):
         pnum = str(base_r.get("parcel_number") or "—")
-        ko_n = str(base_r.get("ko_name") or "Ni podatka")
-        ko_c = str(base_r.get("ko_code") or "")
-        ko_full = f"{pnum} · K.O. {ko_n}" + (f" ({ko_c})" if (ko_c and ko_c != "Ni podatka") else "")
+        ko_n = str(base_r.get("ko_name") or "").strip()
+        ko_c = str(base_r.get("ko_code") or "").strip()
+        ko_disp = str(base_r.get("ko_display") or "").strip()
+        if not ko_disp:
+            if ko_n and ko_n != "Ni podatka":
+                ko_disp = f"{ko_n} ({ko_c})" if (ko_c and ko_c != "Ni podatka" and ko_c not in ko_n) else ko_n
+            elif ko_c and ko_c != "Ni podatka":
+                ko_disp = f"K.O. {ko_c}"
+            else:
+                ko_disp = "Ni podatka"
+        ko_full = f"{pnum} · {ko_disp if ko_disp.startswith('K.O.') else 'K.O. ' + ko_disp}" if ko_disp != "Ni podatka" else pnum
 
         tot_m2 = float(base_r.get("total_area_m2") or 0.0)
         us_m2 = float(base_r.get("usable_area_m2") or 0.0)

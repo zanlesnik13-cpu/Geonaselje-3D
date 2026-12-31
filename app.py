@@ -4494,7 +4494,13 @@ def _render_cadastral_parcel_finder_panel(
                         top5_res = st.session_state.get("kp_top5_3d_res")
                         if top5_res is not None and top5_res.get("status") == "ok":
                             st.markdown("**Primerjava 2D ranga vs. 3D ranga (enaka hiša na vseh parcelah):**")
-                            st.dataframe(top5_res["summary_2d_vs_3d_df"], use_container_width=True, hide_index=True)
+                            _df_2d3d_show = top5_res["summary_2d_vs_3d_df"].copy()
+                            for _oc_col in ("Ocena 2D", "Ocena 3D", "Nezasenčenost [%]"):
+                                if _oc_col in _df_2d3d_show.columns:
+                                    _df_2d3d_show[_oc_col] = _df_2d3d_show[_oc_col].apply(
+                                        lambda v: "—" if (v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() in ("", "None", "nan")) else v
+                                    )
+                            st.dataframe(_df_2d3d_show, use_container_width=True, hide_index=True)
                             st.markdown("**Finančna primerjava dejanskih parcel (srednji scenarij):**")
                             st.dataframe(top5_res["financial_df"], use_container_width=True, hide_index=True)
                             if top5_res.get("cost_basis_sl"):
@@ -6604,12 +6610,37 @@ if active_ws == WORKSPACES[0]:
                     _pref_cols = [
                         c for c in (
                             "Parcela", "Rang 2D", "Rang 3D", "Δ rang",
+                            "Ocena 2D", "Ocena 3D",
                             "Izkop / nasip [m³]", "Sonce 21.12. / 21.6. [h]",
                             "Uporabni vrt [m²]", "Razlaga spremembe",
                         )
                         if c in df_rerank_ai.columns
                     ]
-                    _show_df_3d = df_rerank_ai[_pref_cols].rename(columns={"Δ rang": "Sprememba"}) if _pref_cols else df_rerank_ai
+                    _show_df_3d = (df_rerank_ai[_pref_cols].copy() if _pref_cols else df_rerank_ai.copy()).rename(columns={"Δ rang": "Sprememba"})
+                    if "Rang 2D" in _show_df_3d.columns:
+                        _seen_r2_ui: set[str] = set()
+                        _new_r2_ui: list[str] = []
+                        _seq_r2_ui = 0
+                        for _rv in _show_df_3d["Rang 2D"].tolist():
+                            _rs = str(_rv).strip()
+                            if _rs.startswith("#"):
+                                if _rs in _seen_r2_ui:
+                                    _seq_r2_ui += 1
+                                    while f"#{_seq_r2_ui}" in _seen_r2_ui:
+                                        _seq_r2_ui += 1
+                                    _rs = f"#{_seq_r2_ui}"
+                                _seen_r2_ui.add(_rs)
+                                _new_r2_ui.append(_rs)
+                            elif _rs in ("", "None", "nan", "Izključeno"):
+                                _new_r2_ui.append("—")
+                            else:
+                                _new_r2_ui.append(_rs)
+                        _show_df_3d["Rang 2D"] = _new_r2_ui
+                    for _oc_c in ("Ocena 2D", "Ocena 3D"):
+                        if _oc_c in _show_df_3d.columns:
+                            _show_df_3d[_oc_c] = _show_df_3d[_oc_c].apply(
+                                lambda v: "—" if (v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() in ("", "None", "nan")) else v
+                            )
                     st.dataframe(_show_df_3d, use_container_width=True, hide_index=True)
                 elif cr_msg.get("from_manual_parcels") and cr_msg.get("manual_comparison"):
                     _m_rows = []
@@ -6620,9 +6651,11 @@ if active_ws == WORKSPACES[0]:
                         _m_rows.append(
                             {
                                 "Parcela": _mr.get("name", "—"),
-                                "Rang 2D": f"#{_mr['rank_2d']}" if _mr.get("rank_2d") is not None else "Izključeno",
+                                "Rang 2D": f"#{_mr['rank_2d']}" if _mr.get("rank_2d") is not None else "—",
                                 "Rang 3D": f"#{_mr['rank_3d']}" if _mr.get("rank_3d") is not None else "Ni mogoče umestiti",
                                 "Sprememba": (f"+{_drk}" if _drk > 0 else str(_drk)) if _drk is not None else "—",
+                                "Ocena 2D": f"{float(_mr['score_2d']):.1f}" if _mr.get("score_2d") is not None else "—",
+                                "Ocena 3D": f"{float(_mr['score_3d']):.1f}" if (_mr.get("eligible_3d") and _mr.get("score_3d") is not None) else "—",
                                 "Izkop / nasip [m³]": f"{_p3.get('cut_m3', 0):.0f} / {_p3.get('fill_m3', 0):.0f}" if _p3.get("fits") else "—",
                                 "Sonce 21.12. / 21.6. [h]": (
                                     f"{_sol['winter_sun_hours']:.1f} / {_sol['summer_sun_hours']:.1f}"
@@ -6650,9 +6683,15 @@ if active_ws == WORKSPACES[0]:
                         _rsns_z = [str(x) for x in (_zr.get("requirement_failures_sl") or []) if x]
                         if _bld_z.get("non_fit_reason_sl") and _bld_z["non_fit_reason_sl"] not in _rsns_z:
                             _rsns_z.append(str(_bld_z["non_fit_reason_sl"]))
+                        _ko_z = str(_zr.get("ko_display") or "").strip()
+                        if not _ko_z:
+                            _kn_z = str(_zr.get("ko_name") or "").strip()
+                            _kc_z = str(_zr.get("ko_code") or "").strip()
+                            _ko_z = _kn_z if (_kn_z and _kn_z != "Ni podatka") else (f"K.O. {_kc_z}" if (_kc_z and _kc_z != "Ni podatka") else "Ni podatka")
+                        _ko_z_lbl = _ko_z if _ko_z.startswith("K.O.") else f"K.O. {_ko_z}"
                         _z_rows.append(
                             {
-                                "Parcelna št. / K.O.": f"{_zr.get('parcel_number', '—')} · K.O. {_zr.get('ko_name', '—')}",
+                                "Parcelna št. / K.O.": f"{_zr.get('parcel_number', '—')} · {_ko_z_lbl}",
                                 "Površina [m²]": round(float(_zr.get("total_area_m2") or 0.0), 0),
                                 "Uporabna [m²]": round(float(_zr.get("usable_area_m2") or 0.0), 0),
                                 "OPN status": str(_zr.get("legal_status_sl") or "🟢 ZELENA"),

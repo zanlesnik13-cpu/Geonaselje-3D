@@ -2886,9 +2886,24 @@ def _format_cadastral_action_reply_sl(
         if df_3d is not None and not getattr(df_3d, "empty", True):
             lines.append(f"#### 🔄 Rezultati 3D prerazvrstitve ({len(df_3d)} parcel)")
             rank_changes: list[str] = []
+            _seen_r2_txt: set[str] = set()
+            _seq_r2 = 0
             for _, row in df_3d.iterrows():
                 pname = str(row.get("Parcela", "—"))
-                r2 = str(row.get("Rang 2D", "—"))
+                r2_raw = str(row.get("Rang 2D", "—")).strip()
+                if r2_raw.startswith("#"):
+                    if r2_raw in _seen_r2_txt:
+                        _seq_r2 += 1
+                        while f"#{_seq_r2}" in _seen_r2_txt:
+                            _seq_r2 += 1
+                        r2 = f"#{_seq_r2}"
+                    else:
+                        r2 = r2_raw
+                    _seen_r2_txt.add(r2)
+                elif r2_raw in ("", "None", "nan", "Izključeno"):
+                    r2 = "—"
+                else:
+                    r2 = r2_raw
                 r3 = str(row.get("Rang 3D", "—"))
                 drk = str(row.get("Δ rang", "—"))
                 ew = str(row.get("Izkop / nasip [m³]", "—"))
