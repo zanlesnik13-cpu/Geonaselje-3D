@@ -19,7 +19,7 @@ import numpy as np
 import xarray as xr
 from pyproj import Transformer
 from rasterio.features import shapes as rasterio_shapes
-from scipy.ndimage import label as ndimage_label
+from scipy.ndimage import binary_dilation as ndimage_binary_dilation, label as ndimage_label
 from shapely.geometry import mapping, shape
 from shapely.ops import transform as shapely_transform, unary_union
 
@@ -426,6 +426,24 @@ def normalize_criteria(spatial_bundle: dict[str, Any]) -> dict[str, xr.DataArray
 # ---------------------------------------------------------------------------
 # 2. Hard Exclusion Constraints Mask & Breakdown
 # ---------------------------------------------------------------------------
+def _buffer_existing_buildings_mask(
+    raw_mask: np.ndarray,
+    res_m: float,
+    buffer_m: float = 12.0,
+) -> np.ndarray:
+    """Apply a conservative safety buffer (>= 1 pixel, ~10–15 m) around existing buildings/built-up land."""
+    mask_bool = np.asarray(raw_mask, dtype=bool)
+    if not np.any(mask_bool):
+        return mask_bool
+    radius_px = max(1, int(math.ceil(float(buffer_m) / max(1.0, float(res_m)))))
+    if radius_px == 1:
+        structure = np.ones((3, 3), dtype=bool)
+    else:
+        yy, xx = np.ogrid[-radius_px : radius_px + 1, -radius_px : radius_px + 1]
+        structure = (xx * xx + yy * yy) <= (radius_px * radius_px)
+    return ndimage_binary_dilation(mask_bool, structure=structure)
+
+
 def build_exclusion_mask(
     spatial_bundle: dict[str, Any],
     constraints: dict[str, Any] | None = None,
@@ -441,10 +459,11 @@ def build_exclusion_mask(
     cell_area_ha = (res_m * res_m) / 10000.0
     total_area_ha = max(1e-6, h * w * cell_area_ha)
 
-    # Individual boolean layers
+    # Individual boolean layers (existing buildings get a conservative ~12 m / >= 1 px safety buffer)
     b_osm = _get_raster_array(spatial_bundle, "existing_buildings_mask", fill_value=0.0) > 0.5
     b_wc = _get_raster_array(spatial_bundle, "builtup_mask", fill_value=0.0) > 0.5
-    mask_buildings = b_osm | b_wc
+    mask_buildings_raw = b_osm | b_wc
+    mask_buildings = _buffer_existing_buildings_mask(mask_buildings_raw, res_m=res_m, buffer_m=12.0)
 
     w_wc = _get_raster_array(spatial_bundle, "water_mask", fill_value=0.0) > 0.5
     dist_w = _get_raster_array(spatial_bundle, "dist_water_m", fill_value=np.nan)
@@ -471,7 +490,7 @@ def build_exclusion_mask(
     )
 
     specs = (
-        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings, "Kartografski / satelitski sloj (OSM / WorldCover)"),
+        ("exclude_existing_buildings", "Obstoječe stavbe in pozidava (+varnostni pas ~12 m)", bool(cfg.get("exclude_existing_buildings", True)), mask_buildings, "Kartografski / satelitski sloj (OSM / WorldCover)"),
         ("exclude_water", "Vodne površine (+15 m priobalni pas)", bool(cfg.get("exclude_water", True)), mask_water, "Kartografski / satelitski sloj (OSM / WorldCover)"),
         (
             "exclude_flood_zones",

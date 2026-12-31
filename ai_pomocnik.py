@@ -938,9 +938,14 @@ def _route_geonaselje_local(
     elif any(k in norm for k in ("enakonoc", "pomlad", "jesen", "marec", "equinox")):
         season = "equinox"
 
+    # Always prefer the true administrative municipality boundary polygon whenever a place is requested
+    # without an explicit custom radius (never fall back to a rectangular square box unless boundary lookup fails).
     full_municipality = (
         radius_m is None
-        and any(k in norm for k in ("celotna obcin", "celotno obcin", "celotni obcin", "vsa obcin", "meja obcin", "obcina ", "obcino ", "obcini "))
+        and (
+            detected_place is not None
+            or any(k in norm for k in ("celotna obcin", "celotno obcin", "celotni obcin", "vsa obcin", "meja obcin", "obcina ", "obcino ", "obcini "))
+        )
     )
 
     place_name = detected_place["name"] if detected_place else (active_label or "Šempeter–Vrtojba")
@@ -1100,7 +1105,9 @@ def route_geonaselje_message(
             "floors_override": local_route.get("floors_override", "auto"),
             "lod_level": local_route.get("lod_level"),
             "season": local_route["season"],
-            "full_municipality": local_route.get("full_municipality", False),
+            "full_municipality": bool(
+                rad_int is None and (resolved_place is not None or local_route.get("full_municipality", False))
+            ),
             "map_type": local_route.get("map_type", "mcda"),
             "language": lang,
             "router_engine": "gemini",
@@ -1153,6 +1160,9 @@ def execute_geonaselje_plan(
             "parcel_result": active_parcel_result,
             "cityjson_export": None,
             "map_export": None,
+            "municipality_boundary": None,
+            "cache_hits": ["prostorski podatki (D96/TM)"] if active_bundle is not None else [],
+            "reused_cache": bool(active_bundle is not None),
             "loaded_new": False,
             "ran_mcda": False,
             "ran_sensitivity": False,
@@ -1266,6 +1276,9 @@ def execute_geonaselje_plan(
             "parcel_result": pa_payload,
             "cityjson_export": None,
             "map_export": None,
+            "municipality_boundary": None,
+            "cache_hits": ["prostorski podatki (D96/TM)"] if active_bundle is not None else [],
+            "reused_cache": bool(active_bundle is not None),
             "loaded_new": False,
             "ran_mcda": False,
             "ran_sensitivity": False,
@@ -1283,15 +1296,26 @@ def execute_geonaselje_plan(
             "module_note": "",
         }
 
-    # Reuse active_bundle if same municipality & mode/radius are already loaded
-    want_full_muni = bool(route.get("full_municipality"))
+    def _same_municipality_match(place_dict: dict[str, Any], cur_bundle: dict[str, Any]) -> bool:
+        mg_c = cur_bundle.get("master_grid") or {}
+        p_key = str(place_dict.get("municipality_key") or "").strip().lower()
+        c_key = str(mg_c.get("municipality_key") or "").strip().lower()
+        if p_key and c_key and p_key == c_key:
+            return True
+        p_norm = _normalize_ascii(str(place_dict.get("name") or "")).replace("obcina ", "").replace("mestna obcina ", "").strip()
+        c_norm = _normalize_ascii(str(mg_c.get("municipality_label") or "")).replace("obcina ", "").replace("mestna obcina ", "").strip()
+        return bool(p_norm and c_norm and (p_norm == c_norm or p_norm in c_norm or c_norm in p_norm))
+
+    # Reuse active_bundle strictly whenever the same municipality & boundary/radius are already loaded
+    want_full_muni = bool(route.get("full_municipality")) or (place is not None and route.get("radius_m") is None)
     need_load = active_bundle is None
     if not need_load and place is not None:
-        cur_name = str(active_bundle.get("master_grid", {}).get("municipality_label") or "")
-        if _normalize_ascii(place["name"]) != _normalize_ascii(cur_name):
+        if not _same_municipality_match(place, active_bundle):
             need_load = True
     if not need_load and want_full_muni and not bool(active_bundle.get("master_grid", {}).get("is_full_municipality")):
-        need_load = True
+        # Only upgrade to full municipality if a new place was explicitly requested (not on follow-ups!)
+        if place is not None:
+            need_load = True
     if not need_load and route.get("radius_m"):
         cur_rad = float(active_bundle.get("master_grid", {}).get("radius_m") or 0)
         if abs(cur_rad - float(route["radius_m"])) > 150.0:
@@ -1299,6 +1323,8 @@ def execute_geonaselje_plan(
 
     bundle = active_bundle
     loaded_new = False
+    loaded_muni_boundary: dict[str, Any] | None = None
+    cache_hits: list[str] = []
     if need_load:
         if place is None:
             prof = MUNICIPALITY_PROFILES["sempeter_vrtojba"]
@@ -1314,18 +1340,30 @@ def execute_geonaselje_plan(
         eff_res = default_resolution_m
         eff_label = place["name"]
         eff_muni_key = place.get("municipality_key")
-        if want_full_muni:
+        eff_lat = float(place["lat"])
+        eff_lon = float(place["lon"])
+        # ALWAYS fetch true administrative municipality boundary polygon unless user asked for an explicit radius
+        if route.get("radius_m") is None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.08, f"Pridobivam uradno upravno mejo občine {place['name']} (poligon D96/TM)...")
+                except Exception:
+                    pass
             muni_b = fetch_slovenian_municipality_boundary(place["name"])
             if muni_b is not None:
+                loaded_muni_boundary = muni_b
                 aoi_poly_d96 = muni_b["polygon_d96"]
                 aoi_poly_wgs = muni_b["polygon_wgs84"]
                 eff_res = muni_b["recommended_res_m"]
                 eff_label = muni_b["name"]
                 eff_muni_key = muni_b.get("municipality_key") or eff_muni_key
+                if muni_b.get("centroid_wgs84"):
+                    eff_lat = float(muni_b["centroid_wgs84"][0])
+                    eff_lon = float(muni_b["centroid_wgs84"][1])
         rad = float(route.get("radius_m") or place.get("default_radius_m") or default_radius_m)
         bundle = load_all_spatial_factors(
-            lat=float(place["lat"]),
-            lon=float(place["lon"]),
+            lat=eff_lat,
+            lon=eff_lon,
             radius_m=rad,
             resolution_m=eff_res,
             municipality_key=eff_muni_key,
@@ -1336,6 +1374,14 @@ def execute_geonaselje_plan(
             aoi_polygon_wgs84=aoi_poly_wgs,
         )
         loaded_new = True
+    else:
+        cache_hits.append("prostorski podatki (D96/TM)")
+        if progress_cb is not None:
+            try:
+                cur_lbl = (bundle.get("master_grid") or {}).get("municipality_label", "")
+                progress_cb(0.45, f"⚡ Uporabljen predpomnilnik: prostorski sloji za {cur_lbl} so že naloženi.")
+            except Exception:
+                pass
 
     mcda_result = active_mcda if not loaded_new else None
     opn_result = active_opn if not loaded_new else None
@@ -1371,8 +1417,24 @@ def execute_geonaselje_plan(
         eff_typology = "A"
     eff_lod = str(route.get("lod_level") or active_lod_level or "LoD 2")
 
+    # Check whether active_mcda matches the requested mode, typology, and has no new weight/constraint overrides
+    has_mcda_overrides = bool(
+        route.get("weights_override")
+        or route.get("constraints_override")
+        or (route.get("preset_name") and mcda_result is not None and route.get("preset_name") != mcda_result.get("preset_key"))
+    )
+    mcda_mode_matches = bool(
+        isinstance(mcda_result, dict)
+        and str(mcda_result.get("mode") or app_mode) == str(app_mode)
+        and (
+            route.get("building_typology") is None
+            or str(mcda_result.get("building_typology") or eff_typology).upper() == eff_typology
+        )
+    )
+
     if action in {"run_mcda", "sensitivity_mcda", "compare_opn", "model_3d", "topological_check", "benchmark_top5_3d", "export_cityjson"} and bundle is not None:
-        if action == "run_mcda" or mcda_result is None:
+        need_mcda = (mcda_result is None) or (not mcda_mode_matches) or (action == "run_mcda" and (loaded_new or has_mcda_overrides))
+        if need_mcda:
             if progress_cb is not None:
                 try:
                     progress_cb(0.84, f"Izvajam večkriterijsko analizo primernosti (MCDA, Tip {eff_typology}) in iskanje kandidatnih območij...")
@@ -1403,39 +1465,70 @@ def execute_geonaselje_plan(
                 opn_gdf=opn_gdf,
             )
             ran_mcda = True
+            # Invalidate downstream OPN/3D when MCDA was recomputed
+            opn_result = None
+            model_3d_result = None
+        else:
+            cache_hits.append("MCDA")
+            if action == "run_mcda":
+                ran_mcda = True  # Show cached MCDA card cleanly without re-running!
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.84, "⚡ Uporabljen predpomnilnik: obstoječi rezultati MCDA so ponovno uporabljeni.")
+                except Exception:
+                    pass
 
     if action == "sensitivity_mcda" and bundle is not None and mcda_result is not None:
-        if progress_cb is not None:
-            try:
-                progress_cb(0.92, "Izvajam analizo občutljivosti MCDA (OAT ±20 % + 4 scenariji)...")
-            except Exception:
-                pass
-        base_w = mcda_result.get("weights_pct") or DEFAULT_WEIGHTS
-        base_c = mcda_result.get("constraints_used") or DEFAULT_CONSTRAINTS
-        cands = mcda_result.get("candidate_sites") or []
-        sensitivity_result = run_mcda_sensitivity_analysis(
-            bundle,
-            base_weights=base_w,
-            constraints=base_c,
-            base_candidates=cands,
-            perturbation_pct=20.0,
-        )
+        if sensitivity_result is None or ran_mcda:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.92, "Izvajam analizo občutljivosti MCDA (OAT ±20 % + 4 scenariji)...")
+                except Exception:
+                    pass
+            base_w = mcda_result.get("weights_pct") or DEFAULT_WEIGHTS
+            base_c = mcda_result.get("constraints_used") or DEFAULT_CONSTRAINTS
+            cands = mcda_result.get("candidate_sites") or []
+            sensitivity_result = run_mcda_sensitivity_analysis(
+                bundle,
+                base_weights=base_w,
+                constraints=base_c,
+                base_candidates=cands,
+                perturbation_pct=20.0,
+            )
+        else:
+            cache_hits.append("občutljivost MCDA")
         ran_sensitivity = True
 
     elif action == "compare_opn" and bundle is not None and mcda_result is not None:
-        if progress_cb is not None:
-            try:
-                progress_cb(0.95, "Izvajam primerjavo skladnosti in odstopanj z občinskim prostorskim načrtom (OPN)...")
-            except Exception:
-                pass
-        opn_result = run_opn_comparison(
-            bundle,
-            mcda_result,
-            opn_gdf=opn_gdf,
-            suitability_threshold=float(route.get("suitability_threshold", 65.0)),
-            include_mixed_cu=bool(route.get("include_mixed_cu", True)),
-            mode=app_mode,
+        req_thr = float(route.get("suitability_threshold", 65.0))
+        req_cu = bool(route.get("include_mixed_cu", True))
+        opn_matches = bool(
+            isinstance(opn_result, dict)
+            and not ran_mcda
+            and str(opn_result.get("mode") or app_mode) == str(app_mode)
+            and abs(float(opn_result.get("suitability_threshold", 65.0)) - req_thr) < 0.5
         )
+        if not opn_matches:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.95, "Izvajam primerjavo skladnosti in odstopanj z občinskim prostorskim načrtom (OPN)...")
+                except Exception:
+                    pass
+            opn_result = run_opn_comparison(
+                bundle,
+                mcda_result,
+                opn_gdf=opn_gdf,
+                suitability_threshold=req_thr,
+                include_mixed_cu=req_cu,
+                mode=app_mode,
+            )
+        else:
+            cache_hits.append("primerjava OPN")
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.95, "⚡ Uporabljen predpomnilnik: obstoječa primerjava z OPN je ponovno uporabljena.")
+                except Exception:
+                    pass
         ran_opn = True
 
     blocked_by_mode1 = False
@@ -1461,7 +1554,30 @@ def execute_geonaselje_plan(
                     "ni bilo mogoče določiti ustrezne lokacije za načrtovano stanovanjsko naselje."
                 )
         else:
-            need_gen = (action == "model_3d") or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
+            req_rank = max(1, int(route.get("candidate_rank", 1)))
+            req_season = str(route.get("season") or "winter")
+            m3d_matches = False
+            if (
+                isinstance(model_3d_result, dict)
+                and ("gen" in model_3d_result)
+                and ("eval" in model_3d_result)
+                and not ran_mcda
+            ):
+                prev_site = model_3d_result.get("site_info") or {}
+                prev_dp = model_3d_result.get("design_params") or {}
+                prev_rank = int(prev_site.get("rank", 1)) if isinstance(prev_site, dict) else 1
+                prev_mode = str(prev_dp.get("app_mode") or (model_3d_result.get("gen") or {}).get("app_mode") or d_params.app_mode)
+                prev_units = int(prev_dp.get("target_units", d_params.target_units))
+                prev_floors = str(prev_dp.get("floors_override", d_params.floors_override))
+                prev_season = str((model_3d_result.get("eval") or {}).get("season") or req_season)
+                m3d_matches = (
+                    prev_rank == req_rank
+                    and prev_mode == d_params.app_mode
+                    and prev_units == int(d_params.target_units)
+                    and prev_floors == str(d_params.floors_override)
+                    and prev_season == req_season
+                )
+            need_gen = (not m3d_matches) or (model_3d_result is None) or (not isinstance(model_3d_result, dict)) or ("gen" not in model_3d_result)
             if need_gen:
                 if progress_cb is not None:
                     try:
@@ -1469,7 +1585,6 @@ def execute_geonaselje_plan(
                     except Exception:
                         pass
                 cands = cands_chk
-                req_rank = max(1, int(route.get("candidate_rank", 1)))
                 site_info = cands[min(req_rank - 1, len(cands) - 1)] if cands else None
                 site_pip = None
                 if d_params.app_mode == "compliant" and site_info is not None and site_info.get("polygon_d96") is not None:
@@ -1479,7 +1594,6 @@ def execute_geonaselje_plan(
                     except Exception:
                         site_pip = None
                 d_params.pip_rule = site_pip
-                season = str(route.get("season") or "winter")
                 gen_b = generate_settlement_concepts(
                     site_info,
                     bundle,
@@ -1488,7 +1602,7 @@ def execute_geonaselje_plan(
                     app_mode=d_params.app_mode,
                     pip_rule=site_pip,
                 )
-                eval_b = evaluate_settlement_concepts(gen_b, bundle, season=season, hour=12.0)
+                eval_b = evaluate_settlement_concepts(gen_b, bundle, season=req_season, hour=12.0)
                 pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
                 if d_params.app_mode == "compliant" and not gen_b["concepts"][pref_c].get("is_permissible", True):
                     perm_cs = gen_b.get("permissible_concepts") or []
@@ -1525,6 +1639,17 @@ def execute_geonaselje_plan(
                 pref_c = route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
                 site_info = model_3d_result.get("site_info")
                 eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
+                model_3d_result = dict(model_3d_result)
+                model_3d_result["active_concept"] = pref_c
+                model_3d_result["lod_level"] = eff_lod
+                cache_hits.append("3D zasnova")
+                if action == "model_3d":
+                    ran_model_3d = True
+                if progress_cb is not None:
+                    try:
+                        progress_cb(0.92, "⚡ Uporabljen predpomnilnik: obstoječa 3D zasnova naselja je ponovno uporabljena.")
+                    except Exception:
+                        pass
 
             if not blocked_by_mode1 and action == "topological_check":
                 topology_result = run_topological_validation(
@@ -1656,6 +1781,9 @@ def execute_geonaselje_plan(
         "parcel_result": active_parcel_result,
         "cityjson_export": cityjson_export,
         "map_export": map_export,
+        "municipality_boundary": loaded_muni_boundary,
+        "cache_hits": cache_hits,
+        "reused_cache": bool(cache_hits),
         "loaded_new": loaded_new,
         "ran_mcda": ran_mcda,
         "ran_sensitivity": ran_sensitivity,
@@ -1691,6 +1819,17 @@ Pravila pisanja odgovora:
 6. **Brez podvajanja tabele kandidatov:** Uporabniški vmesnik neposredno pod karto že prikaže interaktivno tabelo vseh 5 kandidatnih območij — zato v besedilu **NE ponavljaj** velike Markdown tabele vseh 5 kandidatov! Namesto tega jedrnato ovrednoti **Top 3 izstopajoča območja** z njihovo lego (npr. **Območje #1 (1,4 km JV od centra)**), prednostmi, kompromisi (naklon vs. osončenost vs. storitve vs. gozd) in konkretnim urbanističnim priporočilom.
 7. **Primerjava z OPN:** Jasno predstavi vir OPN (uradni vs. informativni proxy), ključne metrične kazalnike (ha, %, IoU), glavne vzroke konfliktov ter urbanistično interpretacijo odstopanj (K1 kmetijska zemljišča, lastništvo, Natura 2000, kulturna dediščina, strateške prioritete občine).
 8. **Naslednji koraki:** Vsak analitični odgovor zaključi z **2–3 konkretnimi predlogi**, kaj lahko uporabnik naslednje vpraša v klepetu.
+"""
+
+_GEONASELJE_FOLLOWUP_PROMPT = """Si vrhunski slovenski geodet in urbanist v aplikaciji **GeoNaselje 3D** (D96/TM, EPSG:3794).
+To je **NADALJEVALNO VPRAŠANJE** v istem pogovoru in za isto občino, kjer sta geografski kontekst in splošna metodološka opozorila ŽE bila prikazana!
+
+STROGA PRAVILA ZA NADALJEVALNI ODGOVOR:
+1. Odgovori **neposredno, jedrnato in konkretno IZKLJUČNO na novo vprašanje uporabnika** (npr. primerjava z OPN, 3D zasnova naselja, analiza občutljivosti ali podrobnost o izbrani lokaciji).
+2. **STROGO NE PONAVLJAJ** uvodnega geografskega konteksta občine/doline, višinskega razpona, splošnega seznama virov podatkov ali dolgih splošnih metodoloških opozoril, ki so že bila povedana v prvem odgovoru!
+3. Uporabljaj IZKLJUČNO `###` in `####` naslove (nikoli `#` ali `##`), nikoli ne navajaj surovih imen Python spremenljivk ali JSON ključev in ne ponavljaj velikih tabel, ki so že prikazane v grafičnem vmesniku.
+4. Če je aktiven Način 2 (raziskovalni scenarij), dodaj zgolj eno kratko enovrstično opombo, da gre za hipotetični scenarij.
+5. Odgovor zaključi z 1–2 kratkima predlogoma za naslednji korak.
 """
 
 
@@ -2073,6 +2212,7 @@ def _generate_local_geonaselje_reply(
     module_note: str = "",
     app_mode: str = "compliant",
     blocked_by_mode1: bool = False,
+    is_followup: bool = False,
 ) -> str:
     """Clean, structured Slovenian urban-planning report when Gemini API key is not configured."""
     action = str(route.get("action") or "chat_qa")
@@ -2138,8 +2278,8 @@ def _generate_local_geonaselje_reply(
     mg = bundle["master_grid"]
     st = bundle.get("stats") or {}
     place = mg.get("municipality_label", "Izbrano območje")
-    geo_ctx = _geographic_context_sl(place, mg, st)
-    caveats = _methodological_caveats_sl(bundle, mcda_result=mcda_result, opn_result=opn_result)
+    geo_ctx = "" if is_followup else _geographic_context_sl(place, mg, st)
+    caveats = [] if is_followup else _methodological_caveats_sl(bundle, mcda_result=mcda_result, opn_result=opn_result)
 
     if action == "export_cityjson" and isinstance(cityjson_export, dict):
         v = cityjson_export.get("validation") or {}
@@ -2238,8 +2378,7 @@ def _generate_local_geonaselje_reply(
         )
         lines = [
             f"### 3D zasnova stanovanjskega naselja ({lod_lbl}) in primerjava 3 zasnov: {place}",
-            geo_ctx,
-            "",
+            *([geo_ctx, ""] if geo_ctx else [""]),
             (
                 f"Na območju **{gen_b['site_label']}** (**{gen_b['site_area_ha']:.2f} ha**, D96/TM) "
                 f"so bile izdelane in ovrednotene tri urbanistične zasnove pri sončnem kotu za **{season_lbl}**:"
@@ -2283,8 +2422,7 @@ def _generate_local_geonaselje_reply(
 
         lines = [
             f"### Primerjava skladnosti in odstopanj z OPN: {place}",
-            geo_ctx,
-            "",
+            *([geo_ctx, ""] if geo_ctx else [""]),
             "#### Ključni kazalniki skladnosti (D96/TM)",
             (
                 f"- **Skladno (OPN + Model):** **{m['concordant_ha']:.1f} ha** — model potrjuje "
@@ -2300,19 +2438,24 @@ def _generate_local_geonaselje_reply(
             lines.append("#### Izstopajoča območja neizkoriščenega potenciala")
             for p in pots[:3]:
                 lines.append(f"- **{p['label']}:** **{p['area_ha']:.2f} ha**, povprečna ocena **{p['mean_score']:.1f} / 100**.")
+        if caveats:
+            lines.extend(
+                [
+                    "",
+                    "#### Metodološke opombe in urbanistična presoja",
+                    *[f"- {cv}" for cv in caveats],
+                    "- Odstopanja so pričakovana, saj OPN upošteva tudi **varstvo najboljših kmetijskih zemljišč (K1)**, **lastništvo**, **Naturo 2000**, kulturno dediščino in dolgoročno strategijo občine.",
+                ]
+            )
         lines.extend(
             [
-                "",
-                "#### Metodološke opombe in urbanistična presoja",
-                *[f"- {cv}" for cv in caveats],
-                "- Odstopanja so pričakovana, saj OPN upošteva tudi **varstvo najboljših kmetijskih zemljišč (K1)**, **lastništvo**, **Naturo 2000**, kulturno dediščino in dolgoročno strategijo občine.",
                 "",
                 "#### Naslednji koraki",
                 "- *»Pripravi 300 DPI PDF karto skladnosti z OPN za poročilo«*",
                 "- *»Izdelaj 3D zasnovo naselja za kandidatno območje #1«*",
             ]
         )
-        return "\n".join(lines)
+        return "\n".join(ln for ln in lines if ln is not None)
 
     if isinstance(mcda_result, dict) and mcda_result.get("summary"):
         s = mcda_result["summary"]
@@ -2324,8 +2467,7 @@ def _generate_local_geonaselje_reply(
 
         lines = [
             f"### Večkriterijska analiza primernosti (MCDA): {place}",
-            geo_ctx,
-            "",
+            *([geo_ctx, ""] if geo_ctx else [""]),
             "#### Povzetek prostorske ocene (D96/TM)",
             f"- **Uteži kriterijev:** {weights_str}.",
             f"- **Trde omejitve:** Izključenih **{s['excluded_ha']:.1f} ha** (**{s['excluded_pct']:.1f} %** območja) — glavni razlogi: {excl_str}.",
@@ -2353,11 +2495,10 @@ def _generate_local_geonaselje_reply(
             lines.append("")
             lines.append("> Nobeno povezano območje ne presega minimalne površine; v zavihku **3. MCDA** lahko prilagodite uteži ali prag površine.")
 
+        if caveats:
+            lines.extend(["", "#### Metodološke opombe", *[f"- {cv}" for cv in caveats]])
         lines.extend(
             [
-                "",
-                "#### Metodološke opombe",
-                *[f"- {cv}" for cv in caveats],
                 "",
                 "#### Predlagani naslednji koraki",
                 "- *»Ponovi z izključitvijo gozdov«* (za izločitev gozdnatih pobočij)",
@@ -2370,8 +2511,7 @@ def _generate_local_geonaselje_reply(
     # Standard Part 1 spatial factors report
     lines = [
         f"### Prostorska ocena območja: {place}",
-        geo_ctx,
-        "",
+        *([geo_ctx, ""] if geo_ctx else [""]),
         "#### Ključne prostorske ugotovitve (D96/TM)",
         (
             f"- **Relief in nakloni:** Višinski razpon **{_fmt_num(st.get('elev_min_m'), 0, 'm')}–{_fmt_num(st.get('elev_max_m'), 0, 'm')}** "
@@ -2390,14 +2530,17 @@ def _generate_local_geonaselje_reply(
             f"- **Naravne omejitve:** Poplavno tveganje **{_fmt_num(st.get('pct_flood_risk_ge40'), 1, '%')}**, "
             f"plazljivost **{_fmt_num(st.get('pct_landslide_risk_ge40'), 1, '%')}**."
         ),
-        "",
-        "#### Metodološke opombe",
-        *[f"- {cv}" for cv in caveats],
-        "",
-        "#### Predlagani naslednji koraki",
-        "- *»Poišči najboljše lokacije za novo stanovanjsko naselje (MCDA)«*",
-        "- *»Ponovi z večjim poudarkom na osončenosti in brez gozdov«*",
     ]
+    if caveats:
+        lines.extend(["", "#### Metodološke opombe", *[f"- {cv}" for cv in caveats]])
+    lines.extend(
+        [
+            "",
+            "#### Predlagani naslednji koraki",
+            "- *»Poišči najboljše lokacije za novo stanovanjsko naselje (MCDA)«*",
+            "- *»Ponovi z večjim poudarkom na osončenosti in brez gozdov«*",
+        ]
+    )
 
     if module_note:
         lines.extend(["", f"> **Opomba:** {module_note}"])
@@ -2412,10 +2555,10 @@ _TYPOLOGY_DISPLAY_SL: dict[str, str] = {
 }
 
 
-def _is_narrative_incomplete(text: str) -> bool:
-    """Detect empty, overly short (< 180 chars), or mid-sentence truncated Gemini narratives."""
+def _is_narrative_incomplete(text: str, *, min_len: int = 180) -> bool:
+    """Detect empty, overly short, or mid-sentence truncated Gemini narratives."""
     s = (text or "").strip()
-    if len(s) < 180:
+    if len(s) < min_len:
         return True
     tail = s.rstrip(" \t\r\n*_`")
     if not tail:
@@ -2441,12 +2584,17 @@ def generate_geonaselje_reply(
     module_note: str = "",
     app_mode: str = "compliant",
     blocked_by_mode1: bool = False,
+    is_followup: bool = False,
     history: list[dict[str, Any]] | None = None,
     free_api_key: str | None = None,
     paid_api_key: str | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict[str, Any]:
-    """Generate a crisp urban-planning narrative via Gemini (Free->Paid failover) or clean local report."""
+    """Generate a crisp urban-planning narrative via Gemini (Free->Paid failover) or clean local report.
+
+    When ``is_followup=True``, strictly instructs Gemini (and local fallback) to answer ONLY the user's
+    new follow-up question concisely without repeating geographic context or methodological boilerplate.
+    """
     # Short-circuit Mode 1 legal/spatial refusals & deterministic parcel/export/check actions so numbers are 100% exact
     if blocked_by_mode1 or route.get("action") in (
         "ask_clarification",
@@ -2475,6 +2623,7 @@ def generate_geonaselje_reply(
                 module_note=module_note,
                 app_mode=app_mode,
                 blocked_by_mode1=blocked_by_mode1,
+                is_followup=is_followup,
             ),
             "used_model": "GeoNaselje 3D Pravna kontrola (Način 1)" if blocked_by_mode1 else "GeoNaselje 3D Usmerjevalnik",
             "api_tier": None,
@@ -2501,6 +2650,7 @@ def generate_geonaselje_reply(
                 module_note=module_note,
                 app_mode=app_mode,
                 blocked_by_mode1=blocked_by_mode1,
+                is_followup=is_followup,
             ),
             "used_model": "Lokalni analizator (brez API ključa)",
             "api_tier": None,
@@ -2517,9 +2667,9 @@ def generate_geonaselje_reply(
         model_3d_result=model_3d_result,
     )
     mode_banner = (
-        "AKTIVNI NAČIN DELOVANJA: Način 2 — Vrednotenje smiselnosti OPN (raziskovalni/hipotetični scenarij; OBVEZNO opozori, da prikazana pozidava ni pravna potrditev dopustnosti)."
+        "AKTIVNI NAČIN DELOVANJA: Način 2 — Vrednotenje smiselnosti OPN (raziskovalni/hipotetični scenarij)."
         if app_mode == "evaluate_opn"
-        else "AKTIVNI NAČIN DELOVANJA: Način 1 — Načrtovanje v skladu s prostorskimi akti (proxy OPN se NIKOLI ne sme obravnavati kot pravni dokaz; upoštevaj le preverjene uradne sloje in ZELENE površine)."
+        else "AKTIVNI NAČIN DELOVANJA: Način 1 — Načrtovanje v skladu s prostorskimi akti (upoštevaj le preverjene uradne sloje in ZELENE površine)."
     )
     eff_typo = str(
         route.get("building_typology")
@@ -2545,17 +2695,29 @@ def generate_geonaselje_reply(
             for m in history[-4:]
         )
 
+    sys_prompt = _GEONASELJE_FOLLOWUP_PROMPT if is_followup else _GEONASELJE_NARRATIVE_PROMPT
+    if is_followup:
+        closing_directive = (
+            "NADALJEVALNO VPRAŠANJE: Odgovori neposredno, jedrnato in zaključeno IZKLJUČNO na novo vprašanje uporabnika. "
+            "NE ponavljaj geografskega konteksta občine, višinskega razpona, seznama virov podatkov ali dolgih metodoloških opozoril, "
+            "ki so že bila prikazana v prvem odgovoru!"
+        )
+    else:
+        closing_directive = (
+            "Pripravi celovito, jedrnato in zaključeno strokovno urbanistično-geodetsko poročilo v slovenščini."
+        )
+
     user_prompt = (
         f"{mode_banner}\n"
         f"{typo_banner}\n\n"
         f"Vprašanje uporabnika: {message}\n\n"
         f"Izmerjeni prostorski podatki (D96/TM):\n{ctx_text}{note_block}\n\n"
         f"Nedavni pogovor:\n{recent_hist or 'Ni predhodnih sporočil.'}\n\n"
-        "Pripravi celovito, jedrnato in zaključeno strokovno urbanistično-geodetsko poročilo v slovenščini."
+        f"{closing_directive}"
     )
 
     payload = {
-        "systemInstruction": {"parts": [{"text": _GEONASELJE_NARRATIVE_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": sys_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.35,
@@ -2563,6 +2725,7 @@ def generate_geonaselje_reply(
         },
     }
 
+    min_expected_len = 90 if is_followup else 180
     try:
         res = _call_gemini_with_failover(
             payload,
@@ -2572,9 +2735,9 @@ def generate_geonaselje_reply(
             timeout=35,
         )
         reply_txt = str(res.get("text") or "").strip()
-        if _is_narrative_incomplete(reply_txt):
+        if _is_narrative_incomplete(reply_txt, min_len=min_expected_len):
             retry_payload = {
-                "systemInstruction": {"parts": [{"text": _GEONASELJE_NARRATIVE_PROMPT}]},
+                "systemInstruction": {"parts": [{"text": sys_prompt}]},
                 "contents": [
                     {
                         "role": "user",
@@ -2607,7 +2770,7 @@ def generate_geonaselje_reply(
             except Exception:
                 pass
 
-        if len(reply_txt) < 120:
+        if len(reply_txt) < (70 if is_followup else 120):
             reply_txt = _generate_local_geonaselje_reply(
                 route,
                 bundle,
@@ -2621,6 +2784,7 @@ def generate_geonaselje_reply(
                 module_note=module_note,
                 app_mode=app_mode,
                 blocked_by_mode1=blocked_by_mode1,
+                is_followup=is_followup,
             )
 
         return {
@@ -2643,6 +2807,7 @@ def generate_geonaselje_reply(
                 module_note=module_note,
                 app_mode=app_mode,
                 blocked_by_mode1=blocked_by_mode1,
+                is_followup=is_followup,
             ),
             "used_model": "Lokalni analizator (API nedosegljiv)",
             "api_tier": None,
@@ -2651,3 +2816,44 @@ def generate_geonaselje_reply(
             "focus_layer": route.get("focus_layer", "solar_index"),
             "blocked_by_mode1": False,
         }
+
+
+def is_duplicate_consecutive_prompt(
+    prompt: str,
+    messages: list[dict[str, Any]] | None = None,
+    last_prompt: str = "",
+    last_ts: float = 0.0,
+    now_ts: float | None = None,
+    window_s: float = 6.0,
+) -> bool:
+    """Detect consecutive duplicate user submissions (e.g. double-clicked follow-up button while busy)."""
+    import time as _time
+
+    norm_p = " ".join(str(prompt or "").strip().lower().split())
+    if not norm_p:
+        return True
+
+    cur_ts = float(_time.monotonic() if now_ts is None else now_ts)
+    norm_last = " ".join(str(last_prompt or "").strip().lower().split())
+    if norm_last and norm_last == norm_p and (cur_ts - float(last_ts or 0.0)) < float(window_s):
+        return True
+
+    msgs = list(messages or [])
+    if not msgs:
+        return False
+
+    # Unanswered identical trailing user message (double submit during rerun)
+    if msgs[-1].get("role") == "user":
+        last_u = " ".join(str(msgs[-1].get("content") or "").strip().lower().split())
+        if last_u == norm_p:
+            return True
+
+    # Identical to the immediately preceding user turn (even if assistant just replied)
+    for m in reversed(msgs):
+        if m.get("role") == "user":
+            prev_u = " ".join(str(m.get("content") or "").strip().lower().split())
+            if prev_u == norm_p:
+                return True
+            break
+    return False
+

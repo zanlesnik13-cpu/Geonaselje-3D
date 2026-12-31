@@ -11,6 +11,7 @@ AI-first modern architectural/geodetic Streamlit application operating strictly 
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any
 
@@ -49,7 +50,7 @@ def _refresh_stale_local_modules() -> None:
         ("map_overlay", ("build_interactive_cadastral_parcel_map",)),
         ("kartografija", ("render_cadastral_top5_pdf", "render_field_parcel_card_pdf")),
         ("sky_photo", ("analyze_sky_photo",)),
-        ("ai_pomocnik", ()),
+        ("ai_pomocnik", ("is_duplicate_consecutive_prompt",)),
     )
     for mod_name, required_attrs in _watched:
         mod = sys.modules.get(mod_name)
@@ -83,6 +84,7 @@ from ai_pomocnik import (
     format_model_tier_badge,
     generate_geonaselje_reply,
     get_gemini_api_keys,
+    is_duplicate_consecutive_prompt,
     resolve_gemini_model_id,
     route_geonaselje_message,
 )
@@ -606,6 +608,10 @@ def _init_session_state() -> None:
         "kp_cluster_res": None,
         "kp_parcel_prices": {},
         "kp_bundle_id": None,
+        # AI Assistant follow-up & duplicate-submission state
+        "ai_intro_shown_muni": "",
+        "ai_last_submitted_prompt": "",
+        "ai_last_submitted_ts": 0.0,
     }
     for k in CRITERIA_KEYS:
         defaults[f"mcda_w_{k}"] = int(round(DEFAULT_WEIGHTS[k]))
@@ -643,6 +649,9 @@ def _clear_mode_dependent_caches() -> None:
     st.session_state["kp_analysis_res"] = None
     st.session_state["kp_top5_3d_res"] = None
     st.session_state["kp_cluster_res"] = None
+    st.session_state["ai_intro_shown_muni"] = ""
+    st.session_state["ai_last_submitted_prompt"] = ""
+    st.session_state["ai_last_submitted_ts"] = 0.0
 
 
 def _switch_app_mode(new_mode: str) -> None:
@@ -672,8 +681,8 @@ def _build_session_elaborat_pdf(bundle: dict[str, Any]) -> tuple[bytes, str]:
     """Assemble and cache the complete formatted PDF elaborat from all completed session results."""
     slug = get_elaborat_municipality_slug(bundle)
     m3d_res = st.session_state.get("model_3d_result")
-    m3d_gen = m3d_res.get("generated") if isinstance(m3d_res, dict) else None
-    m3d_eval = m3d_res.get("evaluated") if isinstance(m3d_res, dict) else None
+    m3d_gen = (m3d_res.get("gen") or m3d_res.get("generated")) if isinstance(m3d_res, dict) else None
+    m3d_eval = (m3d_res.get("eval") or m3d_res.get("evaluated")) if isinstance(m3d_res, dict) else None
     bench_cache = st.session_state.get("_benchmark_top5_cache") or {}
     bench_latest = next(reversed(bench_cache.values()), None) if isinstance(bench_cache, dict) and bench_cache else None
     active_lod = str(st.session_state.get("ws5_lod_level") or "LoD 2")
@@ -6368,6 +6377,56 @@ active_model_id = resolve_gemini_model_id(
 # WORKSPACE 1: 🤖 1. AI Pomočnik (Default Active Workspace)
 # ---------------------------------------------------------------------------
 if active_ws == WORKSPACES[0]:
+    # Crisp AI Assistant header bar with cache indicator + "Nov klepet" button
+    _ai_has_msgs = bool(st.session_state["chat_messages"])
+    _ai_cur_bundle = st.session_state.get("spatial_bundle")
+    if _ai_has_msgs or _ai_cur_bundle is not None:
+        _hdr_c1, _hdr_c2, _hdr_c3 = st.columns([2.7, 0.95, 1.05], vertical_alignment="center")
+        with _hdr_c1:
+            if _ai_cur_bundle is not None:
+                _mg_ai = _ai_cur_bundle.get("master_grid") or {}
+                _muni_ai = _mg_ai.get("municipality_label") or st.session_state.get("aoi_label", "")
+                _cached_parts = ["D96/TM"]
+                if st.session_state.get("mcda_result") is not None:
+                    _cached_parts.append("MCDA")
+                if st.session_state.get("opn_result") is not None:
+                    _cached_parts.append("OPN")
+                if st.session_state.get("model_3d_result") is not None:
+                    _cached_parts.append("3D")
+                st.caption(
+                    f"⚡ Predpomnilnik aktiven za **{_muni_ai}** ({', '.join(_cached_parts)}) — "
+                    "nadaljnja vprašanja za to občino uporabijo shranjene sloje brez ponovnega prenosa."
+                )
+            else:
+                st.caption("🤖 AI Pomočnik GeoNaselje 3D — pripravljen za prostorsko analizo v D96/TM.")
+        with _hdr_c2:
+            if st.button(
+                "🗑️ Nov klepet",
+                key="btn_ai_new_chat",
+                help="Počisti zgodovino pogovora (ohrani naložene prostorske sloje v predpomnilniku).",
+                use_container_width=True,
+            ):
+                st.session_state["chat_messages"] = []
+                st.session_state["ai_intro_shown_muni"] = ""
+                st.session_state["ai_last_submitted_prompt"] = ""
+                st.session_state["ai_last_submitted_ts"] = 0.0
+                st.session_state.pop("pending_prompt", None)
+                st.rerun()
+        with _hdr_c3:
+            if st.button(
+                "🧹 Počisti tudi podatke",
+                key="btn_ai_clear_all",
+                help="Počisti pogovor in vse naložene prostorske sloje / analize iz seje.",
+                use_container_width=True,
+            ):
+                st.session_state["chat_messages"] = []
+                st.session_state["spatial_bundle"] = None
+                st.session_state["bundle_id"] = None
+                st.session_state["aoi_municipality_boundary"] = None
+                _clear_mode_dependent_caches()
+                st.session_state.pop("pending_prompt", None)
+                st.rerun()
+
     if not st.session_state["chat_messages"]:
         st.markdown(
             """
@@ -6392,275 +6451,346 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["pending_prompt"] = sprompt
                     st.rerun()
 
-    # Render conversation history
-    for m_idx, msg in enumerate(st.session_state["chat_messages"]):
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg["role"] == "assistant":
-                badge = format_model_tier_badge(msg.get("used_model"), msg.get("api_tier"))
-                note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
-                st.caption(f"{badge}{note}")
+    def _render_ai_assistant_body(msg: dict[str, Any], m_idx: int) -> None:
+        """Render assistant narrative, model/cache badge, and inline interactive result card (no nested expanders)."""
+        st.markdown(msg["content"])
+        badge = format_model_tier_badge(msg.get("used_model"), msg.get("api_tier"))
+        note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
+        cache_tag = ""
+        if msg.get("cache_hits"):
+            cache_tag = f" · ⚡ Predpomnilnik ({', '.join(msg['cache_hits'])})"
+        st.caption(f"{badge}{note}{cache_tag}")
 
-                if msg.get("action") == "ask_clarification":
-                    cl1, cl2, cl3 = st.columns(3)
-                    with cl1:
-                        if st.button("🏆 Šempeter–Vrtojba (MCDA)", key=f"clar_sv_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Šempetru–Vrtojbi"
-                            st.rerun()
-                    with cl2:
-                        if st.button("🏆 Ravne na Koroškem (MCDA)", key=f"clar_rk_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Ravnah na Koroškem"
-                            st.rerun()
-                    with cl3:
-                        if st.button("🏛️ Celotna občina Ajdovščina", key=f"clar_aj_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Analiziraj celotno občino Ajdovščina in poišči najboljše lokacije za stanovanjsko naselje"
-                            st.rerun()
-                elif msg.get("map_export") is not None:
-                    mexp = msg["map_export"]
-                    st.image(mexp["png_bytes"], use_container_width=True)
-                    me1, me2 = st.columns(2)
-                    with me1:
-                        st.download_button(
-                            "🖨️ Prenesi 300 DPI karto (.png)",
-                            data=mexp["png_bytes"],
-                            file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.png",
-                            mime="image/png",
-                            key=f"chat_mexp_png_{m_idx}",
-                            use_container_width=True,
-                        )
-                    with me2:
-                        st.download_button(
-                            "📄 Prenesi 300 DPI karto (.pdf)",
-                            data=mexp["pdf_bytes"],
-                            file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.pdf",
-                            mime="application/pdf",
-                            key=f"chat_mexp_pdf_{m_idx}",
-                            use_container_width=True,
-                        )
-                elif msg.get("cityjson_export") is not None:
-                    cjexp = msg["cityjson_export"]
-                    cjv = cjexp.get("validation") or {}
-                    cjc1, cjc2 = st.columns(2)
-                    with cjc1:
-                        st.download_button(
-                            f"🧊 Prenesi CityJSON v2.0 ({cjexp.get('lod_level', 'LoD 2')}, .city.json)",
-                            data=cjexp["cityjson_bytes"],
-                            file_name=cjexp.get("filename", "geonaselje.city.json"),
-                            mime="application/json",
-                            type="primary",
-                            key=f"chat_cj_dl_{m_idx}",
-                            use_container_width=True,
-                        )
-                    with cjc2:
-                        st.link_button(
-                            "🌐 Odpri v ninja.cityjson.org",
-                            url="https://ninja.cityjson.org/",
-                            use_container_width=True,
-                        )
-                    if cjv.get("is_valid"):
-                        st.success(
-                            f"✅ Veljaven CityJSON v2.0 · EPSG:3794 · {cjv.get('n_city_objects', 0)} objektov · "
-                            f"{cjv.get('n_vertices', 0)} oglišč · {cjv.get('n_semantic_surfaces', 0)} semantičnih ploskev."
-                        )
-                elif msg.get("benchmark_result") is not None:
-                    br = msg["benchmark_result"]
-                    st.dataframe(br["comparison_df"], use_container_width=True, hide_index=True)
-                    st.plotly_chart(build_benchmark_rank_chart(br), use_container_width=True)
-                    if st.button("🏙️ Odpri v 5. 3D Studio", key=f"chat_bench_ws5_{m_idx}", type="primary"):
-                        st.session_state["_jump_to_ws"] = WORKSPACES[4]
-                        st.rerun()
-                elif msg.get("sensitivity_result") is not None:
-                    sr = msg["sensitivity_result"]
-                    stab_rows = sr.get("candidate_stability") or []
-                    if stab_rows:
-                        st.dataframe(pd.DataFrame(stab_rows), use_container_width=True, hide_index=True)
-                    if st.button("⚖️ Odpri v 3. MCDA", key=f"chat_sens_ws3_{m_idx}", type="primary"):
-                        st.session_state["_jump_to_ws"] = WORKSPACES[2]
-                        st.rerun()
-                elif msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
-                    cur_b = st.session_state["spatial_bundle"]
-                    cur_mcda = st.session_state["mcda_result"]
-                    cur_m3d = st.session_state["model_3d_result"]
-                    cur_3id = st.session_state["model_3d_run_id"] or f"chat_3d_{m_idx}"
-                    _render_3d_viewer_fragment(
-                        cur_b,
-                        cur_mcda,
-                        cur_m3d["gen"],
-                        cur_m3d["eval"],
-                        cur_3id,
-                        default_concept=cur_m3d.get("active_concept", "A"),
-                        widget_prefix=f"chat_3d_{m_idx}",
-                        compact=True,
-                    )
-                    st.markdown("##### 📊 Primerjava zasnov (A, B, C)")
-                    st.dataframe(cur_m3d["eval"]["comparison_df"], use_container_width=True, hide_index=True)
-                    a3_1, a3_2, a3_3, a3_4, a3_5 = st.columns(5)
-                    with a3_1:
-                        if st.button("🏆 Top 5 v 3D", key=f"chat_3d_bench_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Primerjaj vseh 5 lokacij v 3D in preveri, ali je lokacija #1 še vedno najboljša"
-                            st.rerun()
-                    with a3_2:
-                        if st.button("🔍 Topološka kontrola", key=f"chat_3d_topo_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Zaženi topološko kontrolo 3D naselja"
-                            st.rerun()
-                    with a3_3:
-                        if st.button("🧊 Izvozi CityJSON v2.0", key=f"chat_3d_cj_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Izvozi 3D model v CityJSON v2.0"
-                            st.rerun()
-                    with a3_4:
-                        gj_b = export_concept_geojson(cur_m3d["gen"], concept_key=cur_m3d.get("active_concept", "A"))
-                        st.download_button(
-                            "💾 GeoJSON",
-                            data=gj_b,
-                            file_name=f"geonaselje_3d_{get_elaborat_municipality_slug(cur_b)}.geojson",
-                            mime="application/geo+json",
-                            key=f"dl_3d_gj_{m_idx}",
-                            use_container_width=True,
-                        )
-                    with a3_5:
-                        if st.button("🏙️ 5. 3D Studio", key=f"jump_3d_{m_idx}", type="primary", use_container_width=True):
-                            st.session_state["_jump_to_ws"] = WORKSPACES[4]
-                            st.rerun()
-                elif msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
-                    cur_b = st.session_state["spatial_bundle"]
-                    cur_mcda = st.session_state["mcda_result"]
-                    cur_opn = st.session_state["opn_result"]
-                    cur_orid = st.session_state["opn_run_id"] or f"chat_opn_{m_idx}"
-                    _render_opn_kpi_strip(cur_opn)
-                    _render_opn_map_fragment(
-                        cur_b,
-                        cur_mcda,
-                        cur_opn,
-                        cur_orid,
-                        widget_prefix=f"chat_opn_{m_idx}",
-                        default_opacity=0.60,
-                    )
-                    conc_tbl = pd.DataFrame(
-                        [
-                            {
-                                "Razred skladnosti": r["short_sl"],
-                                "Površina [ha]": r["area_ha"],
-                                "Delež [%]": r["pct_aoi"],
-                            }
-                            for r in cur_opn["class_rows"]
-                        ]
-                    )
-                    st.dataframe(conc_tbl, use_container_width=True, hide_index=True)
-                    qb1, qb2, qb3 = st.columns(3)
-                    with qb1:
-                        if st.button("🏙️ 3D zasnova", key=f"opn_to_3d_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
-                            st.rerun()
-                    with qb2:
-                        png_bytes = render_geonaselje_print_map(
-                            cur_b,
-                            mcda_result=cur_mcda,
-                            opn_result=cur_opn,
-                            map_type="opn",
-                            fmt="png",
-                        )
-                        st.download_button(
-                            "🖨️ 300 DPI karta OPN (.png)",
-                            data=png_bytes,
-                            file_name=f"geonaselje_opn_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
-                            mime="image/png",
-                            key=f"dl_opn_png_{m_idx}",
-                            use_container_width=True,
-                        )
-                    with qb3:
-                        if st.button("🏛️ Odpri v 4. OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
-                            st.session_state["_jump_to_ws"] = WORKSPACES[3]
-                            st.rerun()
-                elif msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
-                    cur_b = st.session_state["spatial_bundle"]
-                    cur_mcda = st.session_state["mcda_result"]
-                    cur_rid = st.session_state["mcda_run_id"] or f"chat_{m_idx}"
-                    _render_mcda_kpi_strip(cur_mcda)
-                    _render_mcda_map_fragment(
-                        cur_b,
-                        cur_mcda,
-                        cur_rid,
-                        widget_prefix=f"chat_mcda_{m_idx}",
-                    )
-                    if cur_mcda.get("candidate_sites"):
-                        st.markdown("##### 🎯 Najboljša kandidatna območja")
-                        st.dataframe(
-                            _build_candidates_dataframe(cur_mcda["candidate_sites"]),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
-                    mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
-                    with mc1:
-                        if st.button("🌲 Brez gozdov", key=f"mcda_noforest_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Ponovi z izključitvijo gozdov"
-                            st.rerun()
-                    with mc2:
-                        if st.button("📈 Občutljivost", key=f"mcda_sens_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Preveri občutljivost MCDA uteži"
-                            st.rerun()
-                    with mc3:
-                        if st.button("🏛️ Primerjaj OPN", key=f"mcda_opn_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = "Zdaj primerjaj te rezultate z OPN"
-                            st.rerun()
-                    with mc4:
-                        _req_u = msg.get("requested_units")
-                        _req_t = msg.get("requested_typology")
-                        if _req_u and _req_t:
-                            _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot (Tip {_req_t}) na #1"
-                            _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot (Zasnova {_req_t}) na kandidatnem območju #1"
-                        elif _req_u:
-                            _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot na #1"
-                            _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot na kandidatnem območju #1"
-                        elif _req_t:
-                            _btn_3d_lbl = f"🏙️ 3D (Tip {_req_t}) na #1"
-                            _btn_3d_prompt = f"Izdelaj 3D zasnovo (Zasnova {_req_t}) na kandidatnem območju #1"
-                        else:
-                            _btn_3d_lbl = "🏙️ 3D za #1"
-                            _btn_3d_prompt = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
-                        if st.button(_btn_3d_lbl, key=f"mcda_3d_{m_idx}", use_container_width=True):
-                            st.session_state["pending_prompt"] = _btn_3d_prompt
-                            st.rerun()
-                    with mc5:
-                        mcda_png = render_geonaselje_print_map(
-                            cur_b,
-                            mcda_result=cur_mcda,
-                            map_type="mcda",
-                            fmt="png",
-                        )
-                        st.download_button(
-                            "🖨️ 300 DPI (.png)",
-                            data=mcda_png,
-                            file_name=f"geonaselje_mcda_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
-                            mime="image/png",
-                            key=f"dl_mcda_png_{m_idx}",
-                            use_container_width=True,
-                        )
-                    with mc6:
-                        if st.button("⚖️ 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary", use_container_width=True):
-                            st.session_state["_jump_to_ws"] = WORKSPACES[2]
-                            st.rerun()
-                elif msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
-                    cur_b = st.session_state["spatial_bundle"]
-                    cur_bid = st.session_state["bundle_id"]
-                    _render_kpi_strip(cur_b)
-                    _render_interactive_factor_map(
-                        cur_b,
-                        cur_bid,
-                        default_layer=msg.get("focus_layer", "solar_index"),
-                        widget_prefix=f"chat_map_{m_idx}",
-                        enable_click_aoi=False,
-                    )
+        if msg.get("action") == "ask_clarification":
+            cl1, cl2, cl3 = st.columns(3)
+            with cl1:
+                if st.button("🏆 Šempeter–Vrtojba (MCDA)", key=f"clar_sv_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Šempetru–Vrtojbi"
+                    st.rerun()
+            with cl2:
+                if st.button("🏆 Ravne na Koroškem (MCDA)", key=f"clar_rk_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Poišči najboljše lokacije za novo stanovanjsko naselje v Ravnah na Koroškem"
+                    st.rerun()
+            with cl3:
+                if st.button("🏛️ Celotna občina Ajdovščina", key=f"clar_aj_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Analiziraj celotno občino Ajdovščina in poišči najboljše lokacije za stanovanjsko naselje"
+                    st.rerun()
+        elif msg.get("map_export") is not None:
+            mexp = msg["map_export"]
+            st.image(mexp["png_bytes"], use_container_width=True)
+            me1, me2 = st.columns(2)
+            with me1:
+                st.download_button(
+                    "🖨️ Prenesi 300 DPI karto (.png)",
+                    data=mexp["png_bytes"],
+                    file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.png",
+                    mime="image/png",
+                    key=f"chat_mexp_png_{m_idx}",
+                    use_container_width=True,
+                )
+            with me2:
+                st.download_button(
+                    "📄 Prenesi 300 DPI karto (.pdf)",
+                    data=mexp["pdf_bytes"],
+                    file_name=f"geonaselje_{mexp['map_type']}_{mexp['slug']}_300dpi.pdf",
+                    mime="application/pdf",
+                    key=f"chat_mexp_pdf_{m_idx}",
+                    use_container_width=True,
+                )
+        elif msg.get("cityjson_export") is not None:
+            cjexp = msg["cityjson_export"]
+            cjv = cjexp.get("validation") or {}
+            cjc1, cjc2 = st.columns(2)
+            with cjc1:
+                st.download_button(
+                    f"🧊 Prenesi CityJSON v2.0 ({cjexp.get('lod_level', 'LoD 2')}, .city.json)",
+                    data=cjexp["cityjson_bytes"],
+                    file_name=cjexp.get("filename", "geonaselje.city.json"),
+                    mime="application/json",
+                    type="primary",
+                    key=f"chat_cj_dl_{m_idx}",
+                    use_container_width=True,
+                )
+            with cjc2:
+                st.link_button(
+                    "🌐 Odpri v ninja.cityjson.org",
+                    url="https://ninja.cityjson.org/",
+                    use_container_width=True,
+                )
+            if cjv.get("is_valid"):
+                st.success(
+                    f"✅ Veljaven CityJSON v2.0 · EPSG:3794 · {cjv.get('n_city_objects', 0)} objektov · "
+                    f"{cjv.get('n_vertices', 0)} oglišč · {cjv.get('n_semantic_surfaces', 0)} semantičnih ploskev."
+                )
+        elif msg.get("benchmark_result") is not None:
+            br = msg["benchmark_result"]
+            st.dataframe(br["comparison_df"], use_container_width=True, hide_index=True)
+            st.plotly_chart(build_benchmark_rank_chart(br), use_container_width=True)
+            if st.button("🏙️ Odpri v 5. 3D Studio", key=f"chat_bench_ws5_{m_idx}", type="primary"):
+                st.session_state["_jump_to_ws"] = WORKSPACES[4]
+                st.rerun()
+        elif msg.get("sensitivity_result") is not None:
+            sr = msg["sensitivity_result"]
+            stab_rows = sr.get("candidate_stability") or []
+            if stab_rows:
+                st.dataframe(pd.DataFrame(stab_rows), use_container_width=True, hide_index=True)
+            if st.button("⚖️ Odpri v 3. MCDA", key=f"chat_sens_ws3_{m_idx}", type="primary"):
+                st.session_state["_jump_to_ws"] = WORKSPACES[2]
+                st.rerun()
+        elif msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
+            cur_b = st.session_state["spatial_bundle"]
+            cur_mcda = st.session_state["mcda_result"]
+            cur_m3d = st.session_state["model_3d_result"]
+            cur_3id = st.session_state["model_3d_run_id"] or f"chat_3d_{m_idx}"
+            _ai_3d_view = st.pills(
+                "Prikaz 3D rezultata",
+                options=["3d", "2d"],
+                default="3d",
+                format_func=lambda v: "🏙️ 3D model" if v == "3d" else "🗺️ 2D karta in sloji",
+                key=f"chat_3d_viewmode_{m_idx}",
+                label_visibility="collapsed",
+            ) or "3d"
+            if _ai_3d_view == "2d":
+                _act_ck = cur_m3d.get("active_concept", "A")
+                _loc_map_ai = build_3d_location_context_map(
+                    cur_m3d.get("site_info"),
+                    cur_m3d["gen"]["concepts"][_act_ck],
+                    cur_b,
+                    terrain_radius_m=700,
+                    gen_bundle=cur_m3d["gen"],
+                )
+                components.html(_loc_map_ai.get_root().render(), height=420, scrolling=False)
+            else:
+                _render_3d_viewer_fragment(
+                    cur_b,
+                    cur_mcda,
+                    cur_m3d["gen"],
+                    cur_m3d["eval"],
+                    cur_3id,
+                    default_concept=cur_m3d.get("active_concept", "A"),
+                    widget_prefix=f"chat_3d_{m_idx}",
+                    compact=True,
+                )
+            st.markdown("##### 📊 Primerjava zasnov (A, B, C)")
+            st.dataframe(cur_m3d["eval"]["comparison_df"], use_container_width=True, hide_index=True)
+            a3_1, a3_2, a3_3, a3_4, a3_5 = st.columns(5)
+            with a3_1:
+                if st.button("🏆 Top 5 v 3D", key=f"chat_3d_bench_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Primerjaj vseh 5 lokacij v 3D in preveri, ali je lokacija #1 še vedno najboljša"
+                    st.rerun()
+            with a3_2:
+                if st.button("🔍 Topološka kontrola", key=f"chat_3d_topo_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Zaženi topološko kontrolo 3D naselja"
+                    st.rerun()
+            with a3_3:
+                if st.button("🧊 Izvozi CityJSON v2.0", key=f"chat_3d_cj_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Izvozi 3D model v CityJSON v2.0"
+                    st.rerun()
+            with a3_4:
+                gj_b = export_concept_geojson(cur_m3d["gen"], concept_key=cur_m3d.get("active_concept", "A"))
+                st.download_button(
+                    "💾 GeoJSON",
+                    data=gj_b,
+                    file_name=f"geonaselje_3d_{get_elaborat_municipality_slug(cur_b)}.geojson",
+                    mime="application/geo+json",
+                    key=f"dl_3d_gj_{m_idx}",
+                    use_container_width=True,
+                )
+            with a3_5:
+                if st.button("🏙️ 5. 3D Studio", key=f"jump_3d_{m_idx}", type="primary", use_container_width=True):
+                    st.session_state["_jump_to_ws"] = WORKSPACES[4]
+                    st.rerun()
+        elif msg.get("show_opn") and st.session_state["spatial_bundle"] is not None and st.session_state["opn_result"] is not None:
+            cur_b = st.session_state["spatial_bundle"]
+            cur_mcda = st.session_state["mcda_result"]
+            cur_opn = st.session_state["opn_result"]
+            cur_orid = st.session_state["opn_run_id"] or f"chat_opn_{m_idx}"
+            _render_opn_kpi_strip(cur_opn)
+            _render_opn_map_fragment(
+                cur_b,
+                cur_mcda,
+                cur_opn,
+                cur_orid,
+                widget_prefix=f"chat_opn_{m_idx}",
+                default_opacity=0.60,
+            )
+            conc_tbl = pd.DataFrame(
+                [
+                    {
+                        "Razred skladnosti": r["short_sl"],
+                        "Površina [ha]": r["area_ha"],
+                        "Delež [%]": r["pct_aoi"],
+                    }
+                    for r in cur_opn["class_rows"]
+                ]
+            )
+            st.dataframe(conc_tbl, use_container_width=True, hide_index=True)
+            qb1, qb2, qb3 = st.columns(3)
+            with qb1:
+                if st.button("🏙️ 3D zasnova", key=f"opn_to_3d_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
+                    st.rerun()
+            with qb2:
+                png_bytes = render_geonaselje_print_map(
+                    cur_b,
+                    mcda_result=cur_mcda,
+                    opn_result=cur_opn,
+                    map_type="opn",
+                    fmt="png",
+                )
+                st.download_button(
+                    "🖨️ 300 DPI karta OPN (.png)",
+                    data=png_bytes,
+                    file_name=f"geonaselje_opn_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
+                    mime="image/png",
+                    key=f"dl_opn_png_{m_idx}",
+                    use_container_width=True,
+                )
+            with qb3:
+                if st.button("🏛️ Odpri v 4. OPN", key=f"jump_opn_{m_idx}", type="primary", use_container_width=True):
+                    st.session_state["_jump_to_ws"] = WORKSPACES[3]
+                    st.rerun()
+        elif msg.get("show_mcda") and st.session_state["spatial_bundle"] is not None and st.session_state["mcda_result"] is not None:
+            cur_b = st.session_state["spatial_bundle"]
+            cur_mcda = st.session_state["mcda_result"]
+            cur_rid = st.session_state["mcda_run_id"] or f"chat_{m_idx}"
+            _render_mcda_kpi_strip(cur_mcda)
+            _render_mcda_map_fragment(
+                cur_b,
+                cur_mcda,
+                cur_rid,
+                widget_prefix=f"chat_mcda_{m_idx}",
+            )
+            if cur_mcda.get("candidate_sites"):
+                st.markdown("##### 🎯 Najboljša kandidatna območja")
+                st.dataframe(
+                    _build_candidates_dataframe(cur_mcda["candidate_sites"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
+            with mc1:
+                if st.button("🌲 Brez gozdov", key=f"mcda_noforest_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Ponovi z izključitvijo gozdov"
+                    st.rerun()
+            with mc2:
+                if st.button("📈 Občutljivost", key=f"mcda_sens_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Preveri občutljivost MCDA uteži"
+                    st.rerun()
+            with mc3:
+                if st.button("🏛️ Primerjaj OPN", key=f"mcda_opn_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = "Zdaj primerjaj te rezultate z OPN"
+                    st.rerun()
+            with mc4:
+                _req_u = msg.get("requested_units")
+                _req_t = msg.get("requested_typology")
+                if _req_u and _req_t:
+                    _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot (Tip {_req_t}) na #1"
+                    _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot (Zasnova {_req_t}) na kandidatnem območju #1"
+                elif _req_u:
+                    _btn_3d_lbl = f"🏙️ 3D: {_req_u} enot na #1"
+                    _btn_3d_prompt = f"Izdelaj 3D zasnovo za {_req_u} enot na kandidatnem območju #1"
+                elif _req_t:
+                    _btn_3d_lbl = f"🏙️ 3D (Tip {_req_t}) na #1"
+                    _btn_3d_prompt = f"Izdelaj 3D zasnovo (Zasnova {_req_t}) na kandidatnem območju #1"
+                else:
+                    _btn_3d_lbl = "🏙️ 3D za #1"
+                    _btn_3d_prompt = "Izdelaj 3D zasnovo naselja za kandidatno območje #1"
+                if st.button(_btn_3d_lbl, key=f"mcda_3d_{m_idx}", use_container_width=True):
+                    st.session_state["pending_prompt"] = _btn_3d_prompt
+                    st.rerun()
+            with mc5:
+                mcda_png = render_geonaselje_print_map(
+                    cur_b,
+                    mcda_result=cur_mcda,
+                    map_type="mcda",
+                    fmt="png",
+                )
+                st.download_button(
+                    "🖨️ 300 DPI (.png)",
+                    data=mcda_png,
+                    file_name=f"geonaselje_mcda_{get_elaborat_municipality_slug(cur_b)}_300dpi.png",
+                    mime="image/png",
+                    key=f"dl_mcda_png_{m_idx}",
+                    use_container_width=True,
+                )
+            with mc6:
+                if st.button("⚖️ 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary", use_container_width=True):
+                    st.session_state["_jump_to_ws"] = WORKSPACES[2]
+                    st.rerun()
+        elif msg.get("show_bundle") and st.session_state["spatial_bundle"] is not None:
+            cur_b = st.session_state["spatial_bundle"]
+            cur_bid = st.session_state["bundle_id"]
+            _render_kpi_strip(cur_b)
+            _render_interactive_factor_map(
+                cur_b,
+                cur_bid,
+                default_layer=msg.get("focus_layer", "solar_index"),
+                widget_prefix=f"chat_map_{m_idx}",
+                enable_click_aoi=False,
+            )
+
+    # Group conversation history into logical turns: collapse older turns, keep the latest turn fully expanded
+    _chat_msgs = st.session_state["chat_messages"]
+    _turns: list[tuple[dict[str, Any] | None, dict[str, Any] | None, int]] = []
+    _ti = 0
+    while _ti < len(_chat_msgs):
+        if _chat_msgs[_ti].get("role") == "user":
+            _u_m = _chat_msgs[_ti]
+            if _ti + 1 < len(_chat_msgs) and _chat_msgs[_ti + 1].get("role") == "assistant":
+                _turns.append((_u_m, _chat_msgs[_ti + 1], _ti + 1))
+                _ti += 2
+            else:
+                _turns.append((_u_m, None, _ti))
+                _ti += 1
+        else:
+            _turns.append((None, _chat_msgs[_ti], _ti))
+            _ti += 1
+
+    for _t_idx, (_u_msg, _a_msg, _a_idx) in enumerate(_turns):
+        _is_latest = (_t_idx == len(_turns) - 1)
+        if not _is_latest:
+            _q_raw = str((_u_msg or {}).get("content") or "Prejšnje vprašanje").strip().replace("\n", " ")
+            _short_q = _q_raw if len(_q_raw) <= 72 else f"{_q_raw[:69]}..."
+            with st.expander(f"📜 Starejši odgovor: {_short_q}", expanded=False):
+                if _u_msg is not None:
+                    st.markdown(f"**Vprašanje:** {_u_msg['content']}")
+                    st.divider()
+                if _a_msg is not None:
+                    _render_ai_assistant_body(_a_msg, _a_idx)
+        else:
+            if _u_msg is not None:
+                with st.chat_message("user"):
+                    st.markdown(_u_msg["content"])
+            if _a_msg is not None:
+                with st.chat_message("assistant"):
+                    _render_ai_assistant_body(_a_msg, _a_idx)
 
     user_input = st.chat_input("Vprašajte npr.: »Izdelaj 3D zasnovo naselja v Šempetru–Vrtojbi in primerjaj 3 zasnove« ...")
     prompt_to_run = st.session_state.pop("pending_prompt", None) or user_input
 
     if prompt_to_run:
+        _now_ts = time.monotonic()
+        if is_duplicate_consecutive_prompt(
+            prompt_to_run,
+            messages=st.session_state["chat_messages"],
+            last_prompt=str(st.session_state.get("ai_last_submitted_prompt") or ""),
+            last_ts=float(st.session_state.get("ai_last_submitted_ts") or 0.0),
+            now_ts=_now_ts,
+            window_s=6.0,
+        ):
+            st.toast("Enako vprašanje je že bilo obdelano (podvojitev prezrta).", icon="⚡")
+            prompt_to_run = None
+
+    if prompt_to_run:
+        st.session_state["ai_last_submitted_prompt"] = prompt_to_run
+        st.session_state["ai_last_submitted_ts"] = time.monotonic()
         st.session_state["chat_messages"].append({"role": "user", "content": prompt_to_run})
         with st.chat_message("user"):
             st.markdown(prompt_to_run)
 
         with st.chat_message("assistant"):
-            status_box = st.status("AI Pomočnik analizira zahtevo in pripravlja prostorske sloje...", expanded=True)
+            status_box = st.status("AI Pomočnik analizira zahtevo in preverja predpomnilnik...", expanded=True)
             try:
                 route = route_geonaselje_message(
                     prompt_to_run,
@@ -6674,6 +6804,8 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["building_typology"] = str(route["building_typology"])
                 if route.get("target_units") is not None:
                     st.session_state["ws5_target_units"] = int(route["target_units"])
+                if route.get("lod_level") in ("LoD 0", "LoD 1", "LoD 2"):
+                    st.session_state["ws5_lod_level"] = str(route["lod_level"])
                 _route_typo_note = f" · Tip {route['building_typology']}" if route.get("building_typology") else ""
                 _route_units_note = f" · {route['target_units']} enot" if route.get("target_units") else ""
                 status_box.write(f"🧭 Usmeritev: **{route['place_name']}** (`{route['action']}`{_route_typo_note}{_route_units_note})")
@@ -6709,16 +6841,32 @@ if active_ws == WORKSPACES[0]:
                     progress_cb=lambda _pct, txt: status_box.write(f"⚙️ {txt}"),
                 )
 
-                if exec_res["bundle"] is not None and exec_res["loaded_new"]:
+                # Explicit cache vs fresh fetch status feedback
+                if exec_res.get("loaded_new"):
+                    status_box.write("🌐 Sveže naloženi prostorski sloji (D96/TM) sinhronizirani z vsemi zavihki.")
+                elif exec_res.get("reused_cache"):
+                    _ch_lbl = ", ".join(exec_res.get("cache_hits") or ["prostorski podatki"])
+                    status_box.write(f"⚡ Uporabljen predpomnilnik ({_ch_lbl}) — brez ponovnega prenosa slojev.")
+
+                # FULL STATE SYNC: immediately propagate AI results to shared session state for Workspaces 1-5
+                if exec_res.get("bundle") is not None and exec_res.get("loaded_new"):
                     st.session_state["spatial_bundle"] = exec_res["bundle"]
                     st.session_state["bundle_id"] = uuid.uuid4().hex[:10]
                     st.session_state["overlay_cache"] = {}
                     st.session_state["_model_3d_cache"] = {}
+                    st.session_state["_elaborat_pdf_cache"] = {}
                     mg_new = exec_res["bundle"]["master_grid"]
                     st.session_state["aoi_lat"] = mg_new["center_lat"]
                     st.session_state["aoi_lon"] = mg_new["center_lon"]
                     st.session_state["aoi_label"] = mg_new["municipality_label"]
                     st.session_state["aoi_municipality_key"] = mg_new["municipality_key"]
+                    st.session_state["aoi_boundary_mode"] = (
+                        "municipality" if mg_new.get("is_full_municipality") else "radius"
+                    )
+                    if exec_res.get("municipality_boundary") is not None:
+                        st.session_state["aoi_municipality_boundary"] = exec_res["municipality_boundary"]
+                    elif not mg_new.get("is_full_municipality"):
+                        st.session_state["aoi_municipality_boundary"] = None
                     # Sync sidebar area radio & boundary mode on next rerun so sidebar matches active AI analysis
                     mkey_new = mg_new.get("municipality_key")
                     if mkey_new == "sempeter_vrtojba":
@@ -6730,29 +6878,71 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["_sync_sidebar_boundary_mode"] = (
                         "municipality" if mg_new.get("is_full_municipality") else "radius"
                     )
+                    # Clear stale downstream results from previous municipality before writing new ones
+                    st.session_state["mcda_result"] = None
+                    st.session_state["opn_result"] = None
+                    st.session_state["model_3d_result"] = None
+                    st.session_state["permissibility_result"] = None
+                    st.session_state["mcda_sensitivity_result"] = None
+                    st.session_state["active_topology_report"] = None
 
-                if exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None:
+                if exec_res.get("building_typology") in ("A", "B", "C"):
+                    st.session_state["building_typology"] = str(exec_res["building_typology"])
+                if exec_res.get("target_units") is not None:
+                    st.session_state["ws5_target_units"] = int(exec_res["target_units"])
+
+                if exec_res.get("mcda_result") is not None and (
+                    exec_res.get("ran_mcda") or st.session_state.get("mcda_result") is None or exec_res.get("loaded_new")
+                ):
                     _sync_mcda_state_from_result(exec_res["mcda_result"])
-                    if exec_res.get("permissibility_result") is not None:
-                        st.session_state["permissibility_result"] = exec_res["permissibility_result"]
+                    _perm_new = exec_res.get("permissibility_result") or exec_res["mcda_result"].get("permissibility_result")
+                    if _perm_new is not None:
+                        st.session_state["permissibility_result"] = _perm_new
 
                 if exec_res.get("ran_sensitivity") and exec_res.get("sensitivity_result") is not None:
                     st.session_state["mcda_sensitivity_result"] = exec_res["sensitivity_result"]
 
-                if exec_res.get("ran_opn") and exec_res.get("opn_result") is not None:
+                if exec_res.get("opn_result") is not None and (
+                    exec_res.get("ran_opn") or st.session_state.get("opn_result") is None
+                ):
                     st.session_state["opn_result"] = exec_res["opn_result"]
                     st.session_state["opn_run_id"] = uuid.uuid4().hex[:10]
 
-                if exec_res.get("ran_model_3d") and exec_res.get("model_3d_result") is not None:
+                if exec_res.get("model_3d_result") is not None and (
+                    exec_res.get("ran_model_3d") or exec_res.get("ran_topology") or st.session_state.get("model_3d_result") is None
+                ):
                     st.session_state["model_3d_result"] = exec_res["model_3d_result"]
-                    st.session_state["model_3d_run_id"] = uuid.uuid4().hex[:10]
+                    if exec_res.get("ran_model_3d") or not st.session_state.get("model_3d_run_id"):
+                        st.session_state["model_3d_run_id"] = uuid.uuid4().hex[:10]
                     if exec_res["model_3d_result"].get("site_info"):
                         st.session_state["selected_candidate_site"] = exec_res["model_3d_result"]["site_info"]
-                elif exec_res.get("ran_topology") and exec_res.get("model_3d_result") is not None:
-                    st.session_state["model_3d_result"] = exec_res["model_3d_result"]
+                    if exec_res["model_3d_result"].get("lod_level"):
+                        st.session_state["ws5_lod_level"] = str(exec_res["model_3d_result"]["lod_level"])
+                    if exec_res["model_3d_result"].get("topology_report"):
+                        st.session_state["active_topology_report"] = exec_res["model_3d_result"]["topology_report"]
+
+                if exec_res.get("topology_result") is not None:
+                    st.session_state["active_topology_report"] = exec_res["topology_result"]
+
+                if exec_res.get("ran_benchmark") and exec_res.get("benchmark_result") is not None:
+                    st.session_state.setdefault("_benchmark_top5_cache", {})["ai_latest"] = exec_res["benchmark_result"]
 
                 if exec_res.get("ran_parcel_compare") and isinstance(exec_res.get("parcel_result"), dict) and exec_res["parcel_result"].get("comparison"):
                     st.session_state["pa_last_result"] = exec_res["parcel_result"]["comparison"]
+
+                # Concise follow-up detection: omit repeated geographic context & long boilerplate on follow-ups
+                _active_b_now = exec_res.get("bundle") or st.session_state.get("spatial_bundle")
+                _cur_muni_slug = (
+                    slugify_municipality_name((_active_b_now.get("master_grid") or {}).get("municipality_label", ""))
+                    if isinstance(_active_b_now, dict)
+                    else ""
+                )
+                _is_followup_turn = bool(
+                    (not exec_res.get("loaded_new"))
+                    and _cur_muni_slug
+                    and st.session_state.get("ai_intro_shown_muni") == _cur_muni_slug
+                    and len(st.session_state["chat_messages"]) >= 2
+                )
 
                 reply = generate_geonaselje_reply(
                     prompt_to_run,
@@ -6769,12 +6959,20 @@ if active_ws == WORKSPACES[0]:
                     module_note=exec_res.get("module_note", ""),
                     app_mode=str(st.session_state.get("app_mode", "compliant")),
                     blocked_by_mode1=bool(exec_res.get("blocked_by_mode1")),
+                    is_followup=_is_followup_turn,
                     history=st.session_state["chat_messages"][:-1],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
                     paid_api_key=st.session_state["gemini_api_key_paid"] or None,
                     model=active_model_id,
                 )
-                status_box.update(label="Analiza zaključena.", state="complete", expanded=False)
+                if _cur_muni_slug:
+                    st.session_state["ai_intro_shown_muni"] = _cur_muni_slug
+                _done_lbl = (
+                    "Analiza zaključena (⚡ uporabljen predpomnilnik)."
+                    if exec_res.get("reused_cache") and not exec_res.get("loaded_new")
+                    else "Analiza zaključena (🌐 sveži sloji sinhronizirani z zavihki 1–5)."
+                )
+                status_box.update(label=_done_lbl, state="complete", expanded=False)
             except Exception as exc:
                 status_box.update(label="Napaka med obdelavo", state="error", expanded=True)
                 st.error(f"Prišlo je do napake pri izvedbi analize: {exc}")
@@ -6785,7 +6983,7 @@ if active_ws == WORKSPACES[0]:
                     "failover_note": "",
                     "focus_layer": "solar_index",
                 }
-                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "cityjson_export": None, "map_export": None, "action": "chat_qa"}
+                exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "cityjson_export": None, "map_export": None, "cache_hits": [], "reused_cache": False, "action": "chat_qa"}
 
             show_bundle = exec_res.get("bundle") is not None and exec_res.get("action") != "ask_clarification"
             show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
@@ -6799,6 +6997,7 @@ if active_ws == WORKSPACES[0]:
                     "used_model": reply.get("used_model"),
                     "api_tier": reply.get("api_tier"),
                     "failover_note": reply.get("failover_note", ""),
+                    "cache_hits": list(exec_res.get("cache_hits") or []),
                     "focus_layer": reply.get("focus_layer", "solar_index"),
                     "map_export": exec_res.get("map_export"),
                     "cityjson_export": exec_res.get("cityjson_export"),
