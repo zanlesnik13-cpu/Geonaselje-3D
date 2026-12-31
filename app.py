@@ -6453,8 +6453,44 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["pending_prompt"] = sprompt
                     st.rerun()
 
+    def _trigger_ai_mode_rerun(target_mode: str, msg: dict[str, Any]) -> None:
+        """Switch between Mode 1 (with OPN) and Mode 2 (without OPN) and re-run using cached spatial_bundle."""
+        eff = "evaluate_opn" if target_mode == "evaluate_opn" else "compliant"
+        st.session_state["app_mode"] = eff
+        st.session_state["_sync_app_mode_widgets"] = eff
+        _clear_mode_dependent_caches()  # preserves spatial_bundle & bundle_id (zero re-downloading!)
+        cur_b_now = st.session_state.get("spatial_bundle") or {}
+        place_lbl = (
+            msg.get("place_name")
+            or (cur_b_now.get("master_grid") or {}).get("municipality_label")
+            or st.session_state.get("aoi_label")
+            or "izbrano območje"
+        )
+        req_t = msg.get("requested_typology") or st.session_state.get("building_typology")
+        req_u = msg.get("requested_units")
+        typo_part = f" za Tip {req_t}" if req_t in ("A", "B", "C") else ""
+        units_part = f" ({int(req_u)} enot)" if req_u else ""
+        if eff == "evaluate_opn":
+            st.session_state["pending_prompt"] = (
+                f"Ponovi analizo primernosti (MCDA) za {place_lbl}{typo_part}{units_part} brez upoštevanja OPN (Način 2)"
+            )
+        else:
+            st.session_state["pending_prompt"] = (
+                f"Ponovi analizo primernosti (MCDA) za {place_lbl}{typo_part}{units_part} z upoštevanjem uradnega OPN (Način 1)"
+            )
+        st.rerun()
+
     def _render_ai_assistant_body(msg: dict[str, Any], m_idx: int) -> None:
         """Render assistant narrative, model/cache badge, and inline interactive result card (no nested expanders)."""
+        _msg_mode = str(msg.get("app_mode") or st.session_state.get("app_mode", "compliant"))
+        if _msg_mode == "evaluate_opn" and msg.get("action") != "ask_clarification":
+            st.markdown(
+                "<div style='margin:0 0 0.45rem 0;'>"
+                "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 11px;border-radius:999px;"
+                "background:#FFFBEB;color:#92400E;border:1px solid #FDE68A;font-size:12px;font-weight:700;'>"
+                "ℹ️ Analiza brez OPN (Način 2 — raziskovalni scenarij)</span></div>",
+                unsafe_allow_html=True,
+            )
         st.markdown(msg["content"])
         badge = format_model_tier_badge(msg.get("used_model"), msg.get("api_tier"))
         note = f" · {msg['failover_note']}" if msg.get("failover_note") else ""
@@ -6670,7 +6706,7 @@ if active_ws == WORKSPACES[0]:
                     use_container_width=True,
                     hide_index=True,
                 )
-            mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
+            mc1, mc2, mc3, mc4, mc5, mc6, mc7 = st.columns([1.0, 1.0, 1.1, 1.25, 1.3, 1.0, 0.95])
             with mc1:
                 if st.button("🌲 Brez gozdov", key=f"mcda_noforest_{m_idx}", use_container_width=True):
                     st.session_state["pending_prompt"] = "Ponovi z izključitvijo gozdov"
@@ -6702,6 +6738,23 @@ if active_ws == WORKSPACES[0]:
                     st.session_state["pending_prompt"] = _btn_3d_prompt
                     st.rerun()
             with mc5:
+                if _msg_mode == "compliant":
+                    if st.button(
+                        "🔍 Prikaži še brez OPN",
+                        key=f"mcda_toggle_mode_{m_idx}",
+                        help="Ponovi analizo v Načinu 2 (brez omejitev OPN) z uporabo predpomnilnika.",
+                        use_container_width=True,
+                    ):
+                        _trigger_ai_mode_rerun("evaluate_opn", msg)
+                else:
+                    if st.button(
+                        "🏗️ Analiziraj z OPN (Način 1)",
+                        key=f"mcda_toggle_mode_{m_idx}",
+                        help="Ponovi analizo v Načinu 1 z upoštevanjem uradnega OPN (z uporabo predpomnilnika).",
+                        use_container_width=True,
+                    ):
+                        _trigger_ai_mode_rerun("compliant", msg)
+            with mc6:
                 mcda_png = render_geonaselje_print_map(
                     cur_b,
                     mcda_result=cur_mcda,
@@ -6716,7 +6769,7 @@ if active_ws == WORKSPACES[0]:
                     key=f"dl_mcda_png_{m_idx}",
                     use_container_width=True,
                 )
-            with mc6:
+            with mc7:
                 if st.button("⚖️ 3. MCDA", key=f"jump_mcda_{m_idx}", type="primary", use_container_width=True):
                     st.session_state["_jump_to_ws"] = WORKSPACES[2]
                     st.rerun()
@@ -6731,6 +6784,24 @@ if active_ws == WORKSPACES[0]:
                 widget_prefix=f"chat_map_{m_idx}",
                 enable_click_aoi=False,
             )
+            _mb1, _mb2 = st.columns([1.4, 2.0])
+            with _mb1:
+                if _msg_mode == "compliant":
+                    if st.button(
+                        "🔍 Prikaži še brez OPN",
+                        key=f"bundle_toggle_mode_{m_idx}",
+                        help="Izvedi analizo primernosti brez omejitev OPN (Način 2) na predpomnjenih slojih.",
+                        use_container_width=True,
+                    ):
+                        _trigger_ai_mode_rerun("evaluate_opn", msg)
+                else:
+                    if st.button(
+                        "🏗️ Analiziraj z OPN (Način 1)",
+                        key=f"bundle_toggle_mode_{m_idx}",
+                        help="Izvedi analizo primernosti z uradnim OPN (Način 1) na predpomnjenih slojih.",
+                        use_container_width=True,
+                    ):
+                        _trigger_ai_mode_rerun("compliant", msg)
 
     # Clean up any orphaned trailing user message left by an interrupted Streamlit rerun
     while st.session_state["chat_messages"] and st.session_state["chat_messages"][-1].get("role") == "user":
@@ -7020,6 +7091,9 @@ if active_ws == WORKSPACES[0]:
                     "benchmark_result": exec_res.get("benchmark_result") if exec_res.get("ran_benchmark") else None,
                     "requested_typology": exec_res.get("building_typology") or route.get("building_typology"),
                     "requested_units": exec_res.get("target_units") or route.get("target_units"),
+                    "app_mode": str(exec_res.get("app_mode") or st.session_state.get("app_mode", "compliant")),
+                    "place_name": str(route.get("place_name") or st.session_state.get("aoi_label") or ""),
+                    "blocked_by_mode1": bool(exec_res.get("blocked_by_mode1")),
                     "show_bundle": show_bundle,
                     "show_mcda": show_mcda,
                     "show_opn": show_opn,

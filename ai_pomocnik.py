@@ -401,6 +401,8 @@ def _call_gemini_with_failover(
                 text = _extract_gemini_text(body)
                 if not text:
                     raise ValueError("Empty text response from Gemini candidate.")
+                cands_raw = body.get("candidates") or []
+                finish_reason = str(cands_raw[0].get("finishReason") or "").strip().upper() if cands_raw else ""
 
                 notes_sl: list[str] = []
                 notes_en: list[str] = []
@@ -413,6 +415,7 @@ def _call_gemini_with_failover(
 
                 return {
                     "text": text,
+                    "finish_reason": finish_reason,
                     "used_model": actual_model,
                     "api_tier": tier_name,
                     "failover_note_sl": " · ".join(notes_sl),
@@ -823,7 +826,14 @@ def _route_geonaselje_local(
         action = "run_mcda"
     elif any(k in norm for k in ("3d", "zasnov", "postavit", "postavi", "modeliraj", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
         action = "model_3d"
-    elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "skladnost", "neizkoriscen", "konflikt")) or (
+    elif (
+        any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "skladnost", "neizkoriscen", "konflikt"))
+        and not (
+            any(k in norm for k in ("brez opn", "brez upostevanja opn", "z uradnim opn", "z upostevanjem uradnega opn", "nacin 1", "nacin 2"))
+            and any(k in norm for k in ("mcda", "primernost", "analiz", "ponovi"))
+            and "primerj" not in norm
+        )
+    ) or (
         "primerj" in norm and "lokacij" not in norm
     ):
         action = "compare_opn"
@@ -2606,17 +2616,85 @@ _TYPOLOGY_DISPLAY_SL: dict[str, str] = {
 }
 
 
-def _is_narrative_incomplete(text: str, *, min_len: int = 180) -> bool:
-    """Detect empty, overly short, or mid-sentence truncated Gemini narratives."""
+_VALID_SENTENCE_ENDINGS = (".", "!", "?", ":", ")")
+
+
+def _is_line_truncated(line: str) -> bool:
+    """Return True if a single non-empty Markdown line appears cut off mid-sentence or has unclosed bold ``**``."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.count("**") % 2 == 1:
+        return True
+    # Complete Markdown table rows are valid
+    if stripped.startswith("|") and stripped.endswith("|"):
+        return False
+    # Strip trailing formatting quotes/asterisks/backticks to inspect actual punctuation
+    tail = stripped.rstrip(" \t\r\n*_`\"»'")
+    if not tail:
+        return True
+    return tail[-1] not in _VALID_SENTENCE_ENDINGS
+
+
+def _is_narrative_incomplete(
+    text: str,
+    *,
+    min_len: int = 180,
+    finish_reason: str | None = None,
+) -> bool:
+    """Detect empty, overly short, MAX_TOKENS-cut, unclosed-bold, or mid-sentence truncated Gemini narratives."""
+    if str(finish_reason or "").strip().upper() == "MAX_TOKENS":
+        return True
     s = (text or "").strip()
     if len(s) < min_len:
         return True
-    tail = s.rstrip(" \t\r\n*_`")
-    if not tail:
+    if s.count("**") % 2 == 1:
         return True
-    if tail[-1] not in ".!?»\"')":
+    non_empty_lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if not non_empty_lines:
         return True
-    return False
+    return _is_line_truncated(non_empty_lines[-1])
+
+
+def _sanitize_truncated_markdown(text: str) -> str:
+    """Final safeguard: strip trailing truncated bullet/line and balance unclosed ``**`` so broken Markdown never renders."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+
+    lines = s.splitlines()
+    # Drop trailing empty lines
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    # Strip trailing incomplete line(s) (e.g. '2. **Omej analizo na območje v polmeru 2 km okoli')
+    # as long as we keep substantive content above it.
+    while len(lines) > 1 and _is_line_truncated(lines[-1]):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+
+    # Drop any orphaned Markdown heading left at the very end after removing an incomplete bullet
+    while len(lines) > 1 and lines[-1].strip().startswith("#"):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+
+    # Ensure every remaining line has balanced bold markers (**)
+    fixed_lines: list[str] = []
+    for ln in lines:
+        if ln.count("**") % 2 == 1:
+            # Remove the last dangling '**' marker cleanly rather than leaving broken bold across paragraphs
+            idx = ln.rfind("**")
+            ln = ln[:idx] + ln[idx + 2 :]
+        fixed_lines.append(ln)
+
+    cleaned = "\n".join(fixed_lines).strip()
+    # Final global check in case of multi-line bold span
+    if cleaned.count("**") % 2 == 1:
+        idx = cleaned.rfind("**")
+        cleaned = (cleaned[:idx] + cleaned[idx + 2 :]).strip()
+    return cleaned
 
 
 def generate_geonaselje_reply(
@@ -2755,7 +2833,8 @@ def generate_geonaselje_reply(
         )
     else:
         closing_directive = (
-            "Pripravi celovito, jedrnato in zaključeno strokovno urbanistično-geodetsko poročilo v slovenščini."
+            "Pripravi celovito, jedrnato in stavčno zaključeno strokovno urbanistično-geodetsko poročilo v slovenščini "
+            "(zaključi vse stavke, alineje in oznake **bold**)."
         )
 
     user_prompt = (
@@ -2772,7 +2851,7 @@ def generate_geonaselje_reply(
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.35,
-            "maxOutputTokens": 6144,
+            "maxOutputTokens": 8192,
         },
     }
 
@@ -2786,7 +2865,12 @@ def generate_geonaselje_reply(
             timeout=35,
         )
         reply_txt = str(res.get("text") or "").strip()
-        if _is_narrative_incomplete(reply_txt, min_len=min_expected_len):
+        first_incomplete = _is_narrative_incomplete(
+            reply_txt,
+            min_len=min_expected_len,
+            finish_reason=res.get("finish_reason"),
+        )
+        if first_incomplete:
             retry_payload = {
                 "systemInstruction": {"parts": [{"text": sys_prompt}]},
                 "contents": [
@@ -2795,15 +2879,16 @@ def generate_geonaselje_reply(
                         "parts": [
                             {
                                 "text": user_prompt
-                                + "\n\nPOMEMBNO: Prejšnji odgovor je bil prazen, prekratek ali prekinjen sredi stavka. "
-                                "Vrni celotno, jedrnato in stavčno zaključeno strokovno interpretacijo v slovenščini."
+                                + "\n\nPOMEMBNO: Prejšnji odgovor je bil prekinjen sredi stavka ali je imel nezaprte oznake **. "
+                                "Vrni nekoliko bolj zgoščeno, vendar POPOLNO in stavčno zaključeno interpretacijo v slovenščini "
+                                "(največ 2–3 kratke točke pod naslednjimi koraki, vsak stavek zaključen s piko, vse oznake ** zaprte)."
                             }
                         ],
                     }
                 ],
                 "generationConfig": {
                     "temperature": 0.3,
-                    "maxOutputTokens": 8192,
+                    "maxOutputTokens": 10240,
                 },
             }
             try:
@@ -2815,11 +2900,19 @@ def generate_geonaselje_reply(
                     timeout=35,
                 )
                 cand_txt = str(res2.get("text") or "").strip()
-                if len(cand_txt) >= len(reply_txt):
+                cand_incomplete = _is_narrative_incomplete(
+                    cand_txt,
+                    min_len=min_expected_len,
+                    finish_reason=res2.get("finish_reason"),
+                )
+                if (not cand_incomplete) or (len(cand_txt) >= len(reply_txt)):
                     res = res2
                     reply_txt = cand_txt
             except Exception:
                 pass
+
+        # Final safeguard: strip any trailing incomplete bullet/line and balance unclosed '**'
+        reply_txt = _sanitize_truncated_markdown(reply_txt)
 
         if len(reply_txt) < (70 if is_followup else 120):
             reply_txt = _generate_local_geonaselje_reply(
