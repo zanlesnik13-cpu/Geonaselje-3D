@@ -202,7 +202,7 @@ class SettlementDesignParams:
             ps = "balanced"
         am = "evaluate_opn" if str(self.app_mode) == "evaluate_opn" else "compliant"
         return SettlementDesignParams(
-            target_units=max(6, min(250, int(round(float(self.target_units))))),
+            target_units=max(1, min(250, int(round(float(self.target_units))))),
             max_site_area_ha=max(0.5, min(6.0, float(self.max_site_area_ha))),
             floors_override=fl,
             min_building_spacing_m=max(4.0, min(16.0, float(self.min_building_spacing_m))),
@@ -883,11 +883,20 @@ def _place_concept_buildings(
 
     road_w = 6.0
     if concept_key == "A":
+        if target_units == 1 and cap == 1 and prep_buildable is not None and not buildable_local.is_empty:
+            # Single-house request: place exactly 1 well-centered detached house inside buildable envelope
+            bc_pt = buildable_local.representative_point()
+            cand_center = box(bc_pt.x - bw * 0.5, bc_pt.y - bd * 0.5, bc_pt.x + bw * 0.5, bc_pt.y + bd * 0.5)
+            if prep_buildable.contains(cand_center) and _can_add_building(cand_center.area):
+                buildings_local.append(cand_center)
+                achieved_units += units_per_bldg
+                stopped_by_target = True
+
         step_x = bw + spacing_m
         row_gap = max(spacing_m + road_w, 14.0)
         step_y = bd + row_gap
         y = miny + bd * 0.5
-        while y + bd * 0.5 <= maxy + 1e-6:
+        while not stopped_by_target and y + bd * 0.5 <= maxy + 1e-6:
             if achieved_units >= target_units or len(buildings_local) >= cap:
                 stopped_by_target = achieved_units >= target_units
                 break
@@ -906,7 +915,7 @@ def _place_concept_buildings(
                     achieved_units += units_per_bldg
                     row_placed = True
                 x += step_x
-            if row_placed and not stopped_by_green and (y + bd * 0.5 + road_w + 2.0 <= maxy):
+            if row_placed and target_units > 1 and not stopped_by_green and (y + bd * 0.5 + road_w + 2.0 <= maxy):
                 rc = box(minx, y + bd * 0.5 + 2.0, maxx, y + bd * 0.5 + 2.0 + road_w).intersection(road_clip_poly)
                 if not rc.is_empty and rc.area > 30.0:
                     added_r = [rc] if rc.geom_type == "Polygon" else list(rc.geoms)
@@ -2012,15 +2021,27 @@ def evaluate_settlement_concepts(
     perm_keys = [k for k in evaluations if evaluations[k]["is_permissible"] and evaluations[k]["n_buildings"] > 0]
     if not perm_keys:
         perm_keys = [k for k in evaluations if evaluations[k]["is_permissible"]]
-    best_key = max(perm_keys, key=lambda k: evaluations[k]["composite_score"]) if perm_keys else next(iter(evaluations.keys()))
+    req_target_u = int((gen_bundle.get("design_params") or {}).get("target_units", 40))
+    if req_target_u <= 2 and "A" in perm_keys and evaluations["A"]["n_buildings"] > 0:
+        best_key = "A"
+    else:
+        best_key = max(perm_keys, key=lambda k: evaluations[k]["composite_score"]) if perm_keys else next(iter(evaluations.keys()))
     best_ev = evaluations[best_key]
     if best_ev["is_permissible"] and best_ev["n_buildings"] > 0:
-        reason_sl = (
-            f"Na podlagi urne analize osončenosti ({best_ev['daily_sun_hours']:.1f} h/dan oz. {best_ev['daily_unshaded_pct']:.0f} % "
-            f"nezasenčenih fasad), bilance zemeljskih del (izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³) "
-            f"in deleža zelenih površin ({best_ev['fzp_pct']:.1f} % FZP) dosega najvišjo skupno oceno "
-            f"**{best_ev['name_sl']}** ({best_ev['composite_score']:.1f} / 100)."
-        )
+        if req_target_u == 1 and best_key == "A":
+            reason_sl = (
+                f"Za zahtevo postavitve **1 enodružinske hiše** je neposredno izbrana **{best_ev['name_sl']}** "
+                f"(1 stavba / 1 stanovanje, {best_ev['daily_sun_hours']:.1f} h/dan sonca, "
+                f"izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³, "
+                f"{best_ev['fzp_pct']:.1f} % zelenih površin FZP, ocena **{best_ev['composite_score']:.1f} / 100**)."
+            )
+        else:
+            reason_sl = (
+                f"Na podlagi urne analize osončenosti ({best_ev['daily_sun_hours']:.1f} h/dan oz. {best_ev['daily_unshaded_pct']:.0f} % "
+                f"nezasenčenih fasad), bilance zemeljskih del (izkop {best_ev['cut_m3']:.0f} m³, nasip {best_ev['fill_m3']:.0f} m³) "
+                f"in deleža zelenih površin ({best_ev['fzp_pct']:.1f} % FZP) dosega najvišjo skupno oceno "
+                f"**{best_ev['name_sl']}** ({best_ev['composite_score']:.1f} / 100)."
+            )
     else:
         reason_sl = (
             "Na izbranem območju nobena izmed ocenjevanih urbanističnih zasnov ni omogočila skladne postavitve stavb "

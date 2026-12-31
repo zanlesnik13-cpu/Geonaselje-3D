@@ -568,7 +568,8 @@ def build_horizontal_colorbar_html(
         stops.append(f"rgb({int(r * 255)},{int(g * 255)},{int(b * 255)}) {frac * 100:.1f}%")
     gradient_css = f"linear-gradient(90deg, {', '.join(stops)})"
     vmid = 0.5 * (float(vmin) + float(vmax))
-    fmt = "{:.1f}" if abs(vmax - vmin) >= 5.0 else "{:.2f}"
+    is_int_range = abs(vmin - round(vmin)) < 1e-6 and abs(vmax - round(vmax)) < 1e-6 and abs(vmax - vmin) >= 5.0
+    fmt = "{:.0f}" if is_int_range else ("{:.1f}" if abs(vmax - vmin) >= 5.0 else "{:.2f}")
 
     if ticks:
         tick_spans = "".join(f"<span>{fmt.format(float(t))}</span>" for t in ticks)
@@ -576,13 +577,9 @@ def build_horizontal_colorbar_html(
         tick_spans = f"<span>{fmt.format(vmin)}</span><span>{fmt.format(vmid)}</span><span>{fmt.format(vmax)}</span>"
 
     return (
-        f'<div style="padding:8px 14px;margin:4px 0 8px 0;background:#FFFFFF;border:1px solid #CBD5E1;'
-        f'border-radius:8px;border-left:4px solid #0F766E;">'
-        f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">'
-        f'<span style="font-size:12px;font-weight:700;color:#0F172A;">{safe_label}{unit_str}</span>'
-        f'<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        f'font-size:11px;color:#475569;">{fmt.format(vmin)} → {fmt.format(vmax)}{unit_str}</span>'
-        f'</div>'
+        f'<div class="gn-colorbar-card" style="padding:8px 14px;margin:4px 0 8px 0;background:#FFFFFF;'
+        f'border:1px solid #CBD5E1;border-radius:8px;border-left:4px solid #0F766E;">'
+        f'<div style="font-size:12px;font-weight:700;color:#0F172A;margin-bottom:5px;">{safe_label}{unit_str}</div>'
         f'<div style="height:12px;width:100%;border-radius:4px;background:{gradient_css};'
         f'border:1px solid #CBD5E1;"></div>'
         f'<div style="display:flex;justify-content:space-between;margin-top:3px;'

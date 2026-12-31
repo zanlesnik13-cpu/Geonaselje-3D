@@ -1527,10 +1527,12 @@ def _render_mcda_map_fragment(
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     components.html(fmap.get_root().render(), height=480, scrolling=False)
 
+    legend_slot = st.empty()
     if sel_layer == "suitability_class":
-        _render_mcda_class_legend()
+        with legend_slot.container():
+            _render_mcda_class_legend()
     elif sel_layer == "exclusion_mask":
-        st.markdown(
+        legend_slot.markdown(
             "<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:7px 12px;margin-top:4px;font-size:12px;color:#334155;'>"
             "<span style='display:inline-block;width:12px;height:12px;background:#E11D48;border-radius:3px;margin-right:6px;vertical-align:middle;'></span>"
             "Izključeno območje (trda omejitev — gradnja ni dopustna)</div>",
@@ -1538,7 +1540,7 @@ def _render_mcda_map_fragment(
         )
     else:
         cmap = "YlGnBu" if sel_layer == "suitability_score" else "RdYlGn"
-        st.markdown(
+        legend_slot.markdown(
             build_horizontal_colorbar_html(
                 cmap_name=cmap,
                 vmin=0.0,
@@ -3467,10 +3469,10 @@ def _render_workspace_5_studio(
         with p1:
             target_units = st.slider(
                 "Ciljno št. stanovanj",
-                min_value=6,
+                min_value=1,
                 max_value=250,
-                value=max(6, min(250, int(st.session_state.get("ws5_target_units", 40)))),
-                step=2,
+                value=max(1, min(250, int(st.session_state.get("ws5_target_units", 40)))),
+                step=1,
                 key="ws5_target_units_sl",
             )
             st.session_state["ws5_target_units"] = int(target_units)
@@ -6730,6 +6732,10 @@ if active_ws == WORKSPACES[0]:
                 enable_click_aoi=False,
             )
 
+    # Clean up any orphaned trailing user message left by an interrupted Streamlit rerun
+    while st.session_state["chat_messages"] and st.session_state["chat_messages"][-1].get("role") == "user":
+        st.session_state["chat_messages"].pop()
+
     # Group conversation history into logical turns: collapse older turns, keep the latest turn fully expanded
     _chat_msgs = st.session_state["chat_messages"]
     _turns: list[tuple[dict[str, Any] | None, dict[str, Any] | None, int]] = []
@@ -6777,24 +6783,24 @@ if active_ws == WORKSPACES[0]:
             last_prompt=str(st.session_state.get("ai_last_submitted_prompt") or ""),
             last_ts=float(st.session_state.get("ai_last_submitted_ts") or 0.0),
             now_ts=_now_ts,
-            window_s=6.0,
+            window_s=3.0,
         ):
-            st.toast("Enako vprašanje je že bilo obdelano (podvojitev prezrta).", icon="⚡")
+            st.toast("Enako vprašanje je bilo ravnokar uspešno obdelano (dvojni klik prezrt).", icon="⚡")
             prompt_to_run = None
 
     if prompt_to_run:
-        st.session_state["ai_last_submitted_prompt"] = prompt_to_run
-        st.session_state["ai_last_submitted_ts"] = time.monotonic()
-        st.session_state["chat_messages"].append({"role": "user", "content": prompt_to_run})
+        # Render user prompt live WITHOUT mutating chat_messages yet so an interrupted rerun
+        # (e.g., changing a map layer mid-run) never leaves an orphaned turn or blocks re-running.
         with st.chat_message("user"):
             st.markdown(prompt_to_run)
 
         with st.chat_message("assistant"):
             status_box = st.status("AI Pomočnik analizira zahtevo in preverja predpomnilnik...", expanded=True)
+            route: dict[str, Any] = {"action": "chat_qa", "place_name": st.session_state.get("aoi_label", "Slovenija")}
             try:
                 route = route_geonaselje_message(
                     prompt_to_run,
-                    history=st.session_state["chat_messages"][:-1],
+                    history=st.session_state["chat_messages"],
                     active_bundle=st.session_state["spatial_bundle"],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
                     paid_api_key=st.session_state["gemini_api_key_paid"] or None,
@@ -6960,7 +6966,7 @@ if active_ws == WORKSPACES[0]:
                     app_mode=str(st.session_state.get("app_mode", "compliant")),
                     blocked_by_mode1=bool(exec_res.get("blocked_by_mode1")),
                     is_followup=_is_followup_turn,
-                    history=st.session_state["chat_messages"][:-1],
+                    history=st.session_state["chat_messages"],
                     free_api_key=st.session_state["gemini_api_key_free"] or None,
                     paid_api_key=st.session_state["gemini_api_key_paid"] or None,
                     model=active_model_id,
@@ -6985,14 +6991,23 @@ if active_ws == WORKSPACES[0]:
                 }
                 exec_res = {"bundle": st.session_state["spatial_bundle"], "ran_mcda": False, "ran_opn": False, "ran_model_3d": False, "ran_sensitivity": False, "ran_benchmark": False, "ran_topology": False, "cityjson_export": None, "map_export": None, "cache_hits": [], "reused_cache": False, "action": "chat_qa"}
 
+            _reply_md_clean = str((reply or {}).get("reply_md") or "").strip()
+            if not _reply_md_clean:
+                _reply_md_clean = (
+                    f"Analiza za **{route.get('place_name', 'izbrano območje')}** (`{exec_res.get('action', 'chat_qa')}`) "
+                    "je zaključena; podrobni kartografski in tabelarični rezultati so prikazani spodaj."
+                )
+
             show_bundle = exec_res.get("bundle") is not None and exec_res.get("action") != "ask_clarification"
             show_mcda = bool(exec_res.get("ran_mcda") and exec_res.get("mcda_result") is not None)
             show_opn = bool(exec_res.get("ran_opn") and exec_res.get("opn_result") is not None)
             show_3d = bool(exec_res.get("ran_model_3d") and exec_res.get("model_3d_result") is not None)
+            # Atomic commit of BOTH user prompt and completed assistant reply so latest turn ALWAYS renders expanded
+            st.session_state["chat_messages"].append({"role": "user", "content": prompt_to_run})
             st.session_state["chat_messages"].append(
                 {
                     "role": "assistant",
-                    "content": reply["reply_md"],
+                    "content": _reply_md_clean,
                     "action": exec_res.get("action", "chat_qa"),
                     "used_model": reply.get("used_model"),
                     "api_tier": reply.get("api_tier"),
@@ -7011,6 +7026,8 @@ if active_ws == WORKSPACES[0]:
                     "show_3d": show_3d,
                 }
             )
+            st.session_state["ai_last_submitted_prompt"] = prompt_to_run
+            st.session_state["ai_last_submitted_ts"] = time.monotonic()
             st.rerun()
 
 # ---------------------------------------------------------------------------

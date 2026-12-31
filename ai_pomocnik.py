@@ -821,7 +821,7 @@ def _route_geonaselje_local(
         action = "compare_parcels"
     elif is_find_parcel_in_muni:
         action = "run_mcda"
-    elif any(k in norm for k in ("3d", "zasnov", "postavit", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
+    elif any(k in norm for k in ("3d", "zasnov", "postavit", "postavi", "modeliraj", "volumen", "vizualizacij", "vrstne his", "vila blok", "enodruzinsk", "izkop")):
         action = "model_3d"
     elif any(k in norm for k in ("opn", "namensk", "stavbn", "zoning", "skladnost", "neizkoriscen", "konflikt")) or (
         "primerj" in norm and "lokacij" not in norm
@@ -891,11 +891,12 @@ def _route_geonaselje_local(
 
     m_units = re.search(
         r"\b(\d{1,3})\s*(?:stanovan\w*|enot\w*|units|vrstn\w*\s+his\w*|enodruzin\w*\s+his\w*|"
-        r"prostostojec\w*\s+his\w*|individualn\w*\s+his\w*|his\w*|vila\s*blok\w*|vecstanovan\w*|blok\w*|"
-        r"row[\s-]+house\w*|terraced\s+house\w*|detached\s+house\w*|house\w*)",
+        r"prostostojec\w*\s+his\w*|individualn\w*\s+his\w*|druzinsk\w*\s+his\w*|enostanovanjsk\w*\s+his\w*|"
+        r"his\w*|vila\s*blok\w*|vecstanovan\w*|blok\w*|"
+        r"row[\s-]+house\w*|terraced\s+house\w*|detached\s+house\w*|single[\s-]+family\s+house\w*|house\w*)",
         norm,
     )
-    target_units: int | None = int(m_units.group(1)) if m_units and 4 <= int(m_units.group(1)) <= 250 else None
+    target_units: int | None = int(m_units.group(1)) if m_units and 1 <= int(m_units.group(1)) <= 250 else None
 
     floors_override = "auto"
     if "p+3" in norm or "4 etaz" in norm:
@@ -920,8 +921,33 @@ def _route_geonaselje_local(
         building_typology = "B"
     elif any(k in norm for k in ("vila blok", "vilablok", "vecstanovan", "apartment", "blok", "zasnova c", "tip c", "tipologija c")):
         building_typology = "C"
-    elif any(k in norm for k in ("enodruzin", "druzinsk", "prostostojec", "individualn", "detached", "single-family", "zasnova a", "tip a", "tipologija a")):
+    elif any(k in norm for k in ("enodruzin", "druzinsk", "enostanovanjsk", "prostostojec", "individualn", "detached", "single-family", "zasnova a", "tip a", "tipologija a")):
         building_typology = "A"
+
+    # Explicit single-house request ("1 hiša", "ena hiša", "eno enodružinsko hišo", "individualna hiša")
+    _has_multi_settlement_cue = any(
+        k in norm for k in ("naselj", "sosesk", "vrstn", "vila blok", "vecstanovan", "blok", "zasnova b", "zasnova c")
+    )
+    _is_explicit_single_house = (
+        (target_units == 1 and building_typology in (None, "A"))
+        or (
+            target_units is None
+            and not _has_multi_settlement_cue
+            and (
+                bool(
+                    re.search(
+                        r"\b(?:en[aoe]|samostojn\w*|enodruzin\w*|individualn\w*|enostanovanjsk\w*|druzinsk\w*|single|one)\s+"
+                        r"(?:(?:enodruzin\w*|individualn\w*|enostanovanjsk\w*|druzinsk\w*|stanovanjsk\w*|prostostojec\w*)\s+)?his[aoe]\b",
+                        norm,
+                    )
+                )
+                or any(k in norm for k in ("1 hisa", "1 hiso", "1 enodruzinsk", "1 individualn", "ena hisa", "eno hiso", "single house", "one house"))
+            )
+        )
+    )
+    if _is_explicit_single_house:
+        building_typology = "A"
+        target_units = 1
 
     preferred_concept: str | None = building_typology
     if preferred_concept is None:
@@ -1603,16 +1629,26 @@ def execute_geonaselje_plan(
                     pip_rule=site_pip,
                 )
                 eval_b = evaluate_settlement_concepts(gen_b, bundle, season=req_season, hour=12.0)
-                pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
-                if d_params.app_mode == "compliant" and not gen_b["concepts"][pref_c].get("is_permissible", True):
-                    perm_cs = gen_b.get("permissible_concepts") or []
-                    if perm_cs:
+                if int(d_params.target_units) == 1:
+                    pref_c = "A"
+                else:
+                    pref_c = route.get("preferred_concept") or eval_b["recommended_key"]
+                if d_params.app_mode == "compliant" and (
+                    not gen_b["concepts"][pref_c].get("is_permissible", True)
+                    or len(gen_b["concepts"][pref_c].get("proposed_buildings") or []) == 0
+                ):
+                    perm_cs = [
+                        ck for ck in (gen_b.get("permissible_concepts") or [])
+                        if len(gen_b["concepts"][ck].get("proposed_buildings") or []) > 0
+                    ]
+                    if perm_cs and int(d_params.target_units) != 1 and not route.get("preferred_concept"):
                         pref_c = perm_cs[0]
                     else:
                         blocked_by_mode1 = True
                         model_3d_result = None
                         module_note = gen_b["concepts"][pref_c].get("inadmissible_reason_sl") or (
-                            "Izbrana tipologija naselja na tem območju po veljavnih prostorskih aktih ni dopustna."
+                            "Na izbranem območju nobena lokacija ne izpolnjuje pravnih in prostorskih pogojev "
+                            "(OPN/PIP ter odmiki) za postavitev zahtevane tipologije stavbe."
                         )
                 if not blocked_by_mode1:
                     topology_result = run_topological_validation(
@@ -1636,7 +1672,9 @@ def execute_geonaselje_plan(
             else:
                 gen_b = model_3d_result["gen"]
                 eval_b = model_3d_result["eval"]
-                pref_c = route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
+                pref_c = "A" if int(d_params.target_units) == 1 else (
+                    route.get("preferred_concept") or model_3d_result.get("active_concept") or eval_b["recommended_key"]
+                )
                 site_info = model_3d_result.get("site_info")
                 eff_lod = str(route.get("lod_level") or model_3d_result.get("lod_level") or eff_lod)
                 model_3d_result = dict(model_3d_result)
@@ -2438,6 +2476,19 @@ def _generate_local_geonaselje_reply(
             lines.append("#### Izstopajoča območja neizkoriščenega potenciala")
             for p in pots[:3]:
                 lines.append(f"- **{p['label']}:** **{p['area_ha']:.2f} ha**, povprečna ocena **{p['mean_score']:.1f} / 100**.")
+        if isinstance(mcda_result, dict):
+            excl_opn = [
+                b for b in (mcda_result.get("exclusion_breakdown") or [])
+                if b.get("enabled", True) and float(b.get("area_ha", 0) or 0) > 0
+            ]
+            if excl_opn:
+                lines.append("")
+                lines.append("#### Glavne zaznane prostorske in pravne omejitve")
+                for ex_row in excl_opn[:5]:
+                    src_t = f" *({ex_row['source_type_sl']})*" if ex_row.get("source_type_sl") else ""
+                    lines.append(
+                        f"- **{ex_row['label_sl']}:** **{float(ex_row['area_ha']):.1f} ha** ({float(ex_row.get('pct_aoi', 0.0)):.1f} % območja){src_t}"
+                    )
         if caveats:
             lines.extend(
                 [
@@ -2824,36 +2875,42 @@ def is_duplicate_consecutive_prompt(
     last_prompt: str = "",
     last_ts: float = 0.0,
     now_ts: float | None = None,
-    window_s: float = 6.0,
+    window_s: float = 3.0,
 ) -> bool:
-    """Detect consecutive duplicate user submissions (e.g. double-clicked follow-up button while busy)."""
+    """Detect rapid accidental double-clicks ONLY when the prior identical prompt completed with an assistant reply.
+
+    Never blocks re-running a prompt if the previous attempt was interrupted (e.g. user changed a map layer
+    while AI was running) or produced no non-empty assistant answer, or if >= ``window_s`` (default 3.0 s) elapsed.
+    """
     import time as _time
 
     norm_p = " ".join(str(prompt or "").strip().lower().split())
     if not norm_p:
         return True
 
-    cur_ts = float(_time.monotonic() if now_ts is None else now_ts)
-    norm_last = " ".join(str(last_prompt or "").strip().lower().split())
-    if norm_last and norm_last == norm_p and (cur_ts - float(last_ts or 0.0)) < float(window_s):
-        return True
-
     msgs = list(messages or [])
-    if not msgs:
+    if len(msgs) < 2:
         return False
 
-    # Unanswered identical trailing user message (double submit during rerun)
-    if msgs[-1].get("role") == "user":
-        last_u = " ".join(str(msgs[-1].get("content") or "").strip().lower().split())
-        if last_u == norm_p:
-            return True
+    # Previous turn MUST have completed with a non-empty assistant reply directly after the identical user prompt
+    last_msg = msgs[-1]
+    prev_msg = msgs[-2]
+    if last_msg.get("role") != "assistant" or prev_msg.get("role") != "user":
+        return False
+    if not str(last_msg.get("content") or "").strip():
+        return False
 
-    # Identical to the immediately preceding user turn (even if assistant just replied)
-    for m in reversed(msgs):
-        if m.get("role") == "user":
-            prev_u = " ".join(str(m.get("content") or "").strip().lower().split())
-            if prev_u == norm_p:
-                return True
-            break
-    return False
+    prev_u = " ".join(str(prev_msg.get("content") or "").strip().lower().split())
+    if prev_u != norm_p:
+        return False
+
+    # Must also be within the short accidental double-click window (< 3.0 s)
+    cur_ts = float(_time.monotonic() if now_ts is None else now_ts)
+    norm_last = " ".join(str(last_prompt or "").strip().lower().split())
+    if not norm_last or norm_last != norm_p:
+        return False
+    if float(last_ts or 0.0) <= 0.0:
+        return False
+    return (cur_ts - float(last_ts)) < float(window_s)
+
 
