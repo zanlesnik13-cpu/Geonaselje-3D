@@ -6589,16 +6589,84 @@ if active_ws == WORKSPACES[0]:
             if st.button("⚖️ Odpri v 3. MCDA", key=f"chat_sens_ws3_{m_idx}", type="primary"):
                 st.session_state["_jump_to_ws"] = WORKSPACES[2]
                 st.rerun()
-        elif isinstance(msg.get("cadastral_result"), dict) and not msg["cadastral_result"].get("fetch_failed") and msg["cadastral_result"].get("analysis") is not None:
+        elif isinstance(msg.get("cadastral_result"), dict) and not msg["cadastral_result"].get("fetch_failed") and (
+            msg["cadastral_result"].get("analysis") is not None or msg["cadastral_result"].get("manual_comparison") is not None
+        ):
             cr_msg = msg["cadastral_result"]
             final_rep_ai = cr_msg.get("final_report") or {}
+            top5_3d_ai = cr_msg.get("top5_3d") or {}
+            df_rerank_ai = top5_3d_ai.get("summary_2d_vs_3d_df")
             top_df_ai = final_rep_ai.get("table_df")
-            if top_df_ai is not None and not top_df_ai.empty:
+
+            if cr_msg.get("is_rerank_3d"):
+                if df_rerank_ai is not None and not getattr(df_rerank_ai, "empty", True):
+                    st.markdown("##### 🏗️ 3D prerazvrstitev parcel (Rang 2D vs. Rang 3D)")
+                    _pref_cols = [
+                        c for c in (
+                            "Parcela", "Rang 2D", "Rang 3D", "Δ rang",
+                            "Izkop / nasip [m³]", "Sonce 21.12. / 21.6. [h]",
+                            "Uporabni vrt [m²]", "Razlaga spremembe",
+                        )
+                        if c in df_rerank_ai.columns
+                    ]
+                    _show_df_3d = df_rerank_ai[_pref_cols].rename(columns={"Δ rang": "Sprememba"}) if _pref_cols else df_rerank_ai
+                    st.dataframe(_show_df_3d, use_container_width=True, hide_index=True)
+                elif cr_msg.get("from_manual_parcels") and cr_msg.get("manual_comparison"):
+                    _m_rows = []
+                    for _mr in cr_msg["manual_comparison"].get("parcels_ordered_3d") or []:
+                        _p3 = _mr.get("placement_3d") or {}
+                        _sol = _p3.get("solstice") or {}
+                        _drk = _mr.get("rank_delta")
+                        _m_rows.append(
+                            {
+                                "Parcela": _mr.get("name", "—"),
+                                "Rang 2D": f"#{_mr['rank_2d']}" if _mr.get("rank_2d") is not None else "Izključeno",
+                                "Rang 3D": f"#{_mr['rank_3d']}" if _mr.get("rank_3d") is not None else "Ni mogoče umestiti",
+                                "Sprememba": (f"+{_drk}" if _drk > 0 else str(_drk)) if _drk is not None else "—",
+                                "Izkop / nasip [m³]": f"{_p3.get('cut_m3', 0):.0f} / {_p3.get('fill_m3', 0):.0f}" if _p3.get("fits") else "—",
+                                "Sonce 21.12. / 21.6. [h]": (
+                                    f"{_sol['winter_sun_hours']:.1f} / {_sol['summer_sun_hours']:.1f}"
+                                    if (_p3.get("fits") and _sol.get("winter_sun_hours") is not None)
+                                    else "—"
+                                ),
+                                "Uporabni vrt [m²]": round(float(_p3.get("usable_garden_m2", 0.0)), 0) if _p3.get("fits") else 0.0,
+                            }
+                        )
+                    if _m_rows:
+                        st.markdown("##### 🏗️ 3D prerazvrstitev parcel (Rang 2D vs. Rang 3D)")
+                        st.dataframe(pd.DataFrame(_m_rows), use_container_width=True, hide_index=True)
+            elif top_df_ai is not None and not top_df_ai.empty:
                 st.markdown("##### 🏆 Top 5 katastrskih parcel (2D → 3D)")
                 st.dataframe(top_df_ai, use_container_width=True, hide_index=True)
+            elif cr_msg.get("analysis") is not None:
+                _z_recs = [
+                    r for r in (cr_msg["analysis"].get("records") or [])
+                    if r.get("legal_class") == "ZELENA"
+                ]
+                if _z_recs:
+                    _z_rows = []
+                    for _zr in _z_recs[:15]:
+                        _bld_z = _zr.get("buildability") or {}
+                        _rsns_z = [str(x) for x in (_zr.get("requirement_failures_sl") or []) if x]
+                        if _bld_z.get("non_fit_reason_sl") and _bld_z["non_fit_reason_sl"] not in _rsns_z:
+                            _rsns_z.append(str(_bld_z["non_fit_reason_sl"]))
+                        _z_rows.append(
+                            {
+                                "Parcelna št. / K.O.": f"{_zr.get('parcel_number', '—')} · K.O. {_zr.get('ko_name', '—')}",
+                                "Površina [m²]": round(float(_zr.get("total_area_m2") or 0.0), 0),
+                                "Uporabna [m²]": round(float(_zr.get("usable_area_m2") or 0.0), 0),
+                                "OPN status": str(_zr.get("legal_status_sl") or "🟢 ZELENA"),
+                                "Naklon [°]": round(float(_zr["mean_slope_deg"]), 1) if _zr.get("mean_slope_deg") is not None else None,
+                                "Osončenost": round(float(_zr["mean_solar_index"]), 0) if _zr.get("mean_solar_index") is not None else None,
+                                "Razlog neizpolnjevanja zahtev": "; ".join(_rsns_z) if _rsns_z else "Izločena po strogem filtru",
+                            }
+                        )
+                    st.markdown(f"##### 🟢 Pravno ZELENE parcele po OPN ({len(_z_recs)}) — razlogi izločitve iz strogega filtra")
+                    st.dataframe(pd.DataFrame(_z_rows), use_container_width=True, hide_index=True)
+
             cur_b_kp = st.session_state.get("spatial_bundle")
             kp_gdf_ai = st.session_state.get("kp_loaded_gdf")
-            if cur_b_kp is not None and kp_gdf_ai is not None and not kp_gdf_ai.empty:
+            if cur_b_kp is not None and kp_gdf_ai is not None and not kp_gdf_ai.empty and cr_msg.get("analysis") is not None:
                 try:
                     kp_map_ai = build_interactive_cadastral_parcel_map(
                         kp_gdf_ai,
@@ -6613,7 +6681,8 @@ if active_ws == WORKSPACES[0]:
                 except Exception:
                     pass
             if st.button("🏡 Odpri parcele v 5. 3D Studio", key=f"chat_kp_ws5_{m_idx}", type="primary"):
-                st.session_state["ws5_submode"] = "parcels"
+                st.session_state["ws5_submode"] = "parcel_compare"
+                st.session_state["ws5_submode_pills"] = "parcel_compare"
                 st.session_state["_jump_to_ws"] = WORKSPACES[4]
                 st.rerun()
         elif msg.get("show_3d") and st.session_state["spatial_bundle"] is not None and st.session_state["model_3d_result"] is not None:
@@ -6958,6 +7027,7 @@ if active_ws == WORKSPACES[0]:
                     active_unit_assumptions=st.session_state.get("pa_unit_assumptions"),
                     active_kp_gdf=st.session_state.get("kp_loaded_gdf"),
                     active_kp_source_label=str(st.session_state.get("kp_source_label") or ""),
+                    active_kp_analysis=st.session_state.get("kp_analysis_res"),
                     opn_gdf=st.session_state.get("opn_uploaded_gdf"),
                     uploaded_files=uploaded_files,
                     default_radius_m=float(st.session_state["aoi_radius_m"]),
